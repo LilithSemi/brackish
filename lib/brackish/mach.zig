@@ -1,0 +1,688 @@
+const std = @import("std");
+const reply_port = 0x303;
+const TaskUsage = @import("process.zig").TaskUsage;
+const host_memory = @import("host_memory.zig");
+const sysctl = @import("sysctl.zig");
+const process = @import("process.zig");
+const cpu = @import("cpu.zig");
+
+pub const task_port = 0x103;
+pub const host_port = 0x203;
+pub const thread_port = 0x403;
+
+pub const invalid_destination = 0x10000003;
+pub const invalid_data = 0x10000002;
+pub const receive_too_large = 0x10004004;
+pub const receive_vm_space = 0x1000500c;
+pub const receive_timed_out = 0x10004003;
+pub const vm_read_overwrite_id = 4808;
+pub const vm_remap_id = 4813;
+pub const memory_entry_create_id = 4817;
+pub const memory_entry_map_id = 4811;
+pub const memory_port_base: u32 = 0x20000000;
+pub const memory_port_limit: u32 = 0x40000000;
+pub const port_type_send: u32 = 1 << 16;
+pub const port_get_refs_id = 3207;
+pub const port_peek_id = 3209;
+pub const port_set_attributes_id = 3218;
+pub const port_request_notification_id = 3213;
+pub const port_extract_right_id = 3215;
+pub const no_senders_notification = 0o106;
+pub const local_port_base: u32 = 0x80000000;
+pub const local_port_limit: u32 = 0x90000000;
+pub const bootstrap_port = 0x903;
+
+pub const Endpoint = struct { task: std.os.linux.pid_t, name: u32 };
+
+pub const Trail = enum(u8) {
+    minimal = 8,
+    sequence = 12,
+    sender = 20,
+    audit = 52,
+    context = 60,
+    access = 68,
+
+    pub fn requested(options: usize) ?Trail {
+        if (options >> 28 & 15 != 0) return null;
+        return switch (options >> 24 & 15) {
+            0 => .minimal,
+            1 => .sequence,
+            2 => .sender,
+            3 => .audit,
+            4 => .context,
+            7 => .access,
+            else => null,
+        };
+    }
+
+    pub fn write(self: Trail, bytes: []u8, sequence: u32, task: std.os.linux.pid_t) usize {
+        const size = @backingInt(self);
+        @memset(bytes[0..size], 0);
+        std.mem.writeInt(u32, bytes[4..8], size, .little);
+        if (size >= 12) std.mem.writeInt(u32, bytes[8..12], sequence, .little);
+        if (size >= 20 and task != 0) {
+            const linux = std.os.linux;
+            std.mem.writeInt(u32, bytes[12..16], linux.geteuid(), .little);
+            std.mem.writeInt(u32, bytes[16..20], linux.getegid(), .little);
+        }
+        if (size >= 52) {
+            std.mem.writeInt(u32, bytes[20..24], std.math.maxInt(u32), .little); // no audit login identity
+            if (task != 0) {
+                const linux = std.os.linux;
+                const identity = [_]u32{ linux.geteuid(), linux.getegid(), linux.getuid(), linux.getgid(), @intCast(task) };
+                for (identity, 0..) |field, index| std.mem.writeInt(u32, bytes[24 + index * 4 ..][0..4], field, .little);
+            }
+        }
+        return size;
+    }
+};
+
+pub const MemoryRight = struct {
+    fd: std.os.linux.fd_t,
+    size: usize,
+    offset: usize = 0,
+    maximum: u32 = 3,
+};
+
+pub const LocalMessage = struct {
+    pub const payload_capacity = 64 * 1024;
+    pub const complex_bit = 0x80000000;
+    pub const port_descriptor_size = 12;
+    pub const max_port_descriptors = 64;
+    pub const PortDescriptor = union(enum) {
+        empty: u8,
+        port: struct { endpoint: Endpoint, send_once: bool },
+        memory: MemoryRight,
+        receive: ?*LocalPort,
+
+        pub fn deinit(self: PortDescriptor, allocator: std.mem.Allocator) void {
+            if (self == .memory) _ = std.os.linux.close(self.memory.fd);
+            if (self == .receive) {
+                if (self.receive) |port| {
+                    port.discardMessages(allocator);
+                    allocator.destroy(port);
+                }
+            }
+        }
+    };
+
+    pub const OutOfLine = struct {
+        bytes: []u8,
+        descriptor_offset: usize,
+    };
+
+    id: u32,
+    out_of_line: ?[]OutOfLine = null,
+    reply_target: ?Endpoint,
+    reply_disposition: u32,
+    received_disposition: u32,
+    sender_task: std.os.linux.pid_t,
+    payload: []u8,
+    descriptors: ?[]PortDescriptor = null,
+
+    pub fn deinit(self: LocalMessage, allocator: std.mem.Allocator) void {
+        allocator.free(self.payload);
+        if (self.out_of_line) |regions| {
+            for (regions) |region| allocator.free(region.bytes);
+            allocator.free(regions);
+        }
+        if (self.descriptors) |descriptors| {
+            for (descriptors) |descriptor| descriptor.deinit(allocator);
+            allocator.free(descriptors);
+        }
+    }
+};
+
+pub const port_queue_limit_max = 1024;
+
+pub const LocalPort = struct {
+    kind: enum { receive, set, dead, send, send_once, clock, iokit_main, iokit_iterator, framebuffer_service, framebuffer_connection } = .receive,
+    refs: u16 = 0,
+    framebuffer_iterator: ?bool = null,
+    target: ?Endpoint = null,
+    receive_identity: ?Endpoint = null,
+    guard: ?u64 = null,
+    queue_limit: u32 = 5,
+    messages: []LocalMessage = &.{},
+    message_head: usize = 0,
+    message_count: usize = 0,
+    receive_sequence: u32 = 0,
+    timer: bool = false,
+    deadline: ?u64 = null,
+    timer_pending: bool = false,
+    semaphore_count: ?u32 = null,
+    semaphore_lifo: bool = false,
+    make_send_count: u32 = 0,
+    no_senders_sync: ?u32 = null,
+    importance_receiver: bool = false,
+
+    pub fn receiveIdentity(self: *const LocalPort, owner: Endpoint) Endpoint {
+        return self.receive_identity orelse owner;
+    }
+
+    pub fn discardMessages(self: *LocalPort, allocator: std.mem.Allocator) void {
+        for (0..self.message_count) |offset|
+            self.messages[(self.message_head + offset) % self.messages.len].deinit(allocator);
+        allocator.free(self.messages);
+        self.messages = &.{};
+        self.message_head = 0;
+        self.message_count = 0;
+    }
+
+    pub fn reserveMessage(self: *LocalPort, allocator: std.mem.Allocator) !void {
+        if (self.message_count < self.messages.len) return;
+        const capacity = @min(port_queue_limit_max, @max(4, self.messages.len * 2));
+        if (capacity <= self.message_count) return error.QueueFull;
+        const messages = try allocator.alloc(LocalMessage, capacity);
+        for (messages[0..self.message_count], 0..) |*message, offset|
+            message.* = self.messages[(self.message_head + offset) % self.messages.len];
+        allocator.free(self.messages);
+        self.messages = messages;
+        self.message_head = 0;
+    }
+
+    pub fn portType(self: LocalPort) u32 {
+        if (self.semaphore_count != null) return port_type_send;
+        return switch (self.kind) {
+            .receive => (1 << 17) | (if (self.refs != 0) port_type_send else 0),
+            .set => 1 << 19,
+            .send_once => 1 << 18,
+            .dead => 1 << 20,
+            .send, .clock, .iokit_main, .iokit_iterator, .framebuffer_service, .framebuffer_connection => port_type_send,
+        };
+    }
+
+    pub fn references(self: LocalPort, right: u32) u32 {
+        return switch (right) {
+            0 => if (self.portType() & port_type_send != 0) self.refs else 0,
+            1 => @intFromBool(self.kind == .receive),
+            2 => @intFromBool(self.kind == .send_once),
+            3 => @intFromBool(self.kind == .set),
+            4 => if (self.kind == .dead) self.refs else 0,
+            else => 0,
+        };
+    }
+};
+
+fn migReply(id: u32, size: usize, complex: bool, reply: []u8) []const u8 {
+    @memset(reply, 0);
+    std.mem.writeInt(u32, reply[0..4], (18 << 8) | @as(u32, if (complex) 0x80000000 else 0), .little);
+    std.mem.writeInt(u32, reply[4..8], @intCast(size), .little);
+    std.mem.writeInt(u32, reply[12..16], reply_port, .little);
+    std.mem.writeInt(u32, reply[20..24], id + 100, .little);
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}
+
+pub fn notificationReply(previous: u32, reply: *[96]u8) []const u8 {
+    const bytes = migReply(port_request_notification_id, 40, true, reply);
+    std.mem.writeInt(u32, reply[24..28], 1, .little);
+    std.mem.writeInt(u32, reply[28..32], previous, .little);
+    reply[38] = 18; // MACH_MSG_TYPE_PORT_SEND_ONCE
+    return bytes;
+}
+
+pub fn portRefsReply(refs: ?u32, status: u32, reply: *[96]u8) []const u8 {
+    const bytes = migReply(port_get_refs_id, if (refs != null) 40 else 36, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[32..36], status, .little);
+    if (refs) |count| std.mem.writeInt(u32, reply[36..40], count, .little);
+    return bytes;
+}
+
+pub fn portPeekReply(sequence: u32, size: u32, id: u32, trailer: Trail, sender: std.os.linux.pid_t, reply: *[112]u8) []const u8 {
+    const trailer_size = @backingInt(trailer);
+    const bytes = migReply(port_peek_id, 52 + @as(usize, trailer_size), false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[36..40], sequence, .little);
+    std.mem.writeInt(u32, reply[40..44], size, .little);
+    std.mem.writeInt(u32, reply[44..48], id, .little);
+    std.mem.writeInt(u32, reply[48..52], trailer_size, .little);
+    _ = trailer.write(reply[52..], sequence, sender);
+    return bytes;
+}
+
+pub fn vmReply(id: u32, output: ?u64, port: ?u32, status: u32, reply: *[96]u8) []const u8 {
+    const bytes = migReply(id, if (port != null) 56 else if (output != null) 44 else 36, port != null, reply);
+    if (port) |name| {
+        std.mem.writeInt(u32, reply[24..28], 1, .little);
+        std.mem.writeInt(u32, reply[28..32], name, .little);
+        reply[38] = 17;
+        reply[44] = 1;
+        std.mem.writeInt(u64, reply[48..56], output.?, .little);
+    } else {
+        reply[28] = 1;
+        std.mem.writeInt(u32, reply[32..36], status, .little);
+        if (output) |value| std.mem.writeInt(u64, reply[36..44], value, .little);
+    }
+    return bytes;
+}
+
+pub fn vmRemapReply(address: u64, protection: u32, maximum: u32, status: u32, reply: *[96]u8) []const u8 {
+    if (status != 0) return vmReply(vm_remap_id, null, null, status, reply);
+    const bytes = migReply(vm_remap_id, 52, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u64, reply[36..44], address, .little);
+    std.mem.writeInt(u32, reply[44..48], protection, .little);
+    std.mem.writeInt(u32, reply[48..52], maximum, .little);
+    return bytes;
+}
+
+test "memory entry reply carries a send right and rounded size" {
+    var reply: [96]u8 = undefined;
+    const bytes = vmReply(memory_entry_create_id, 32768, memory_port_base, 0, &reply);
+    try std.testing.expectEqual(@as(usize, 64), bytes.len);
+    try std.testing.expectEqual(@as(u32, 0x80001200), std.mem.readInt(u32, bytes[0..4], .little));
+    try std.testing.expectEqual(@as(u32, 56), std.mem.readInt(u32, bytes[4..8], .little));
+    try std.testing.expectEqual(@as(u32, 4917), std.mem.readInt(u32, bytes[20..24], .little));
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, bytes[24..28], .little));
+    try std.testing.expectEqual(memory_port_base, std.mem.readInt(u32, bytes[28..32], .little));
+    try std.testing.expectEqualSlices(u8, &.{ 17, 0 }, bytes[38..40]);
+    try std.testing.expectEqual(@as(u64, 32768), std.mem.readInt(u64, bytes[48..56], .little));
+    try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, bytes[60..64], .little));
+}
+
+pub const vm_region_64_id = 4816;
+
+pub fn vmRegion64Reply(region: @import("process.zig").Mapping, reply: *[112]u8) []const u8 {
+    const info_count = 9; // VM_REGION_BASIC_INFO_COUNT_64
+    const bytes = migReply(vm_region_64_id, 68 + info_count * 4, true, reply);
+    std.mem.writeInt(u32, reply[24..28], 1, .little);
+    reply[38] = 17; // Null memory-object send right
+    reply[44] = 1; // NDR little endian
+    std.mem.writeInt(u64, reply[48..56], region.start, .little);
+    std.mem.writeInt(u64, reply[56..64], region.end - region.start, .little);
+    std.mem.writeInt(u32, reply[64..68], info_count, .little);
+    std.mem.writeInt(u32, reply[68..72], region.protection, .little);
+    std.mem.writeInt(u32, reply[72..76], region.max_protection, .little);
+    std.mem.writeInt(u32, reply[76..80], if (region.shared) 0 else 1, .little);
+    std.mem.writeInt(u32, reply[80..84], @intFromBool(region.shared), .little);
+    std.mem.writeInt(u64, reply[88..96], region.offset, .little);
+    return bytes;
+}
+
+pub const task_read_prefix: u32 = 0x40000000;
+pub const host_statistics64_id = 219;
+pub const host_statistics64_reply_size = 40 + @sizeOf(host_memory.VmStatistics) + 8;
+
+pub const host_kernel_version_id = 201;
+pub const host_processor_info_id = 204;
+pub const host_special_port_id = 412;
+pub const host_processors_id = 407;
+pub const processor_info_id = 3002;
+pub const host_priv_port = 0x803;
+pub const processor_port_base: u32 = 0x10000000;
+pub const ProcessorInfo = [5]u32;
+
+pub fn processorBasicInfo(index: u32) ProcessorInfo {
+    return .{ @bitCast(sysctl.cpu_type), @bitCast(sysctl.cpu_subtype), 1, index, @intFromBool(index == 0) };
+}
+
+pub fn hostProcessorsReply(count: u32, reply: *[96]u8) []const u8 {
+    return outOfLinePortsReply(host_processors_id, count, reply);
+}
+
+pub const task_threads_id = 3402;
+
+pub fn outOfLinePortsReply(id: u32, count: u32, reply: *[96]u8) []const u8 {
+    _ = portReply(id, 0, reply);
+    const size = 56;
+    std.mem.writeInt(u32, reply[4..8], size, .little);
+    reply[38] = 17; // MOVE_SEND.
+    reply[39] = 2; // MACH_MSG_OOL_PORTS_DESCRIPTOR.
+    std.mem.writeInt(u32, reply[40..44], count, .little);
+    reply[44..52].* = .{ 0, 0, 0, 0, 1, 0, 0, 0 }; // Little-endian NDR.
+    std.mem.writeInt(u32, reply[52..56], count, .little);
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}
+
+pub fn processorInfoReply(index: u32, reply: *[96]u8) []const u8 {
+    _ = portReply(processor_info_id, host_port, reply);
+    const info = processorBasicInfo(index);
+    const size = 52 + @sizeOf(ProcessorInfo);
+    std.mem.writeInt(u32, reply[4..8], size, .little);
+    reply[44] = 1;
+    std.mem.writeInt(u32, reply[48..52], info.len, .little);
+    @memcpy(reply[52..size], std.mem.asBytes(&info));
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}
+
+pub fn hostProcessorInfoReply(count: u32, reply: *[96]u8) []const u8 {
+    const supported = count != 0;
+    const size: usize = if (supported) 60 else 36;
+    @memset(reply, 0);
+    const complex: u32 = if (supported) 0x80000000 else 0;
+    std.mem.writeInt(u32, reply[0..4], complex | (18 << 8), .little);
+    std.mem.writeInt(u32, reply[4..8], @intCast(size), .little);
+    std.mem.writeInt(u32, reply[12..16], reply_port, .little);
+    std.mem.writeInt(u32, reply[20..24], host_processor_info_id + 100, .little);
+    if (supported) {
+        std.mem.writeInt(u32, reply[24..28], 1, .little); // Descriptor count.
+        reply[37] = 1; // MACH_MSG_VIRTUAL_COPY.
+        reply[39] = 1; // MACH_MSG_OOL_DESCRIPTOR.
+        std.mem.writeInt(u32, reply[40..44], count * @sizeOf(ProcessorInfo), .little);
+        reply[48] = 1;
+        std.mem.writeInt(u32, reply[52..56], count, .little);
+        std.mem.writeInt(u32, reply[56..60], count * @typeInfo(ProcessorInfo).array.len, .little);
+    } else {
+        reply[28] = 1;
+        std.mem.writeInt(u32, reply[32..36], 4, .little);
+    }
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}
+
+pub fn hostKernelVersionReply(reply: *[96]u8) []const u8 {
+    const version = sysctl.kernel_version ++ "\x00";
+    const size = 44 + std.mem.alignForward(usize, version.len, 4);
+    @memset(reply, 0);
+    std.mem.writeInt(u32, reply[0..4], 18 << 8, .little);
+    std.mem.writeInt(u32, reply[4..8], @intCast(size), .little);
+    std.mem.writeInt(u32, reply[12..16], reply_port, .little);
+    std.mem.writeInt(u32, reply[20..24], host_kernel_version_id + 100, .little);
+    reply[28] = 1;
+    // MIG encodes a variable-length C string with an offset and a byte count.
+    std.mem.writeInt(u32, reply[40..44], version.len, .little);
+    @memcpy(reply[44..][0..version.len], version);
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}
+
+pub fn hostStatistics64Reply(request: *const [40]u8, reply: *[host_statistics64_reply_size]u8) []const u8 {
+    const flavor = std.mem.readInt(u32, request[32..36], .little);
+    const limit = std.mem.readInt(u32, request[36..40], .little);
+    const versions = comptime [_]usize{
+        @sizeOf(host_memory.VmStatistics),
+        @offsetOf(host_memory.VmStatistics, "tag_storage"),
+        @offsetOf(host_memory.VmStatistics, "swapped"),
+        @offsetOf(host_memory.VmStatistics, "decompressions"),
+    };
+    var data_size: usize = 0;
+    for (versions) |version| {
+        if (version / 4 <= limit) {
+            data_size = version;
+            break;
+        }
+    }
+    const stats = if (flavor == 4 and data_size != 0) host_memory.vmStatistics() else null;
+    const size = if (stats != null) 40 + data_size else 36;
+    @memset(reply, 0);
+    std.mem.writeInt(u32, reply[0..4], 18 << 8, .little);
+    std.mem.writeInt(u32, reply[4..8], @intCast(size), .little);
+    std.mem.writeInt(u32, reply[12..16], reply_port, .little);
+    std.mem.writeInt(u32, reply[20..24], host_statistics64_id + 100, .little);
+    reply[28] = 1;
+    if (stats) |value| {
+        std.mem.writeInt(u32, reply[36..40], @intCast(data_size / 4), .little);
+        @memcpy(reply[40..size], std.mem.asBytes(&value)[0..data_size]);
+    } else {
+        std.mem.writeInt(u32, reply[32..36], if (flavor != 4 or data_size == 0) 4 else 5, .little);
+    }
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}
+
+pub fn taskInfoReply(request: *const [40]u8, usage: TaskUsage, reply: *[96]u8) []const u8 {
+    const flavor = std.mem.readInt(u32, request[32..36], .little);
+    const limit = std.mem.readInt(u32, request[36..40], .little);
+    const count: u32 = switch (flavor) {
+        3 => 4, // TASK_THREAD_TIMES_INFO
+        5, 18 => 10, // TASK_BASIC_INFO_64 and TASK_BASIC_INFO_64_2
+        else => 0,
+    };
+    const success = count != 0 and count <= limit;
+    const size: u32 = if (success) 40 + count * 4 else 36;
+    @memset(reply, 0);
+    std.mem.writeInt(u32, reply[0..4], 18 << 8, .little);
+    std.mem.writeInt(u32, reply[4..8], size, .little);
+    std.mem.writeInt(u32, reply[12..16], reply_port, .little);
+    std.mem.writeInt(u32, reply[20..24], 3505, .little);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[32..36], if (success) 0 else 4, .little);
+    if (success) {
+        std.mem.writeInt(u32, reply[36..40], count, .little);
+        if (flavor == 3) {
+            std.mem.writeInt(u32, reply[40..44], @truncate(usage.user_us / std.time.us_per_s), .little);
+            std.mem.writeInt(u32, reply[44..48], @intCast(usage.user_us % std.time.us_per_s), .little);
+            std.mem.writeInt(u32, reply[48..52], @truncate(usage.system_us / std.time.us_per_s), .little);
+            std.mem.writeInt(u32, reply[52..56], @intCast(usage.system_us % std.time.us_per_s), .little);
+        } else {
+            std.mem.writeInt(u64, reply[44..52], usage.virtual_bytes, .little);
+            std.mem.writeInt(u64, reply[52..60], usage.resident_bytes, .little);
+        }
+    }
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}
+
+pub fn hostInfoReply(request: *const [40]u8, topology: cpu.Topology, reply: *[96]u8) []const u8 {
+    const flavor = std.mem.readInt(u32, request[32..36], .little);
+    const limit = std.mem.readInt(u32, request[36..40], .little);
+    var storage: sysctl.Storage = undefined;
+    const memory = if (flavor == 1)
+        if (sysctl.numeric(.{ 6, 24 }, topology, &storage)) |bytes| std.mem.readInt(u64, bytes[0..8], .little) else 0
+    else
+        0;
+    const values: []const u32 = switch (flavor) {
+        1 => &.{ topology.logical, topology.logical, @intCast(@min(memory, std.math.maxInt(i32))), @bitCast(sysctl.cpu_type), @bitCast(sysctl.cpu_subtype), 0, topology.physical, topology.physical, topology.logical, topology.logical, @truncate(memory), @truncate(memory >> 32) },
+        5 => &.{ 80, 80, 64, 31, 0, 0, 0, 79 },
+        else => &.{},
+    };
+    const success = values.len != 0 and limit >= values.len;
+    const size: u32 = if (success) @intCast(40 + values.len * 4) else 36;
+    @memset(reply, 0);
+    std.mem.writeInt(u32, reply[0..4], 18 << 8, .little); // Received send-once disposition.
+    std.mem.writeInt(u32, reply[4..8], size, .little);
+    std.mem.writeInt(u32, reply[12..16], reply_port, .little);
+    std.mem.writeInt(u32, reply[20..24], 300, .little); // MIG reply ID = request ID + 100.
+    reply[28] = 1; // Little-endian NDR integer representation.
+    std.mem.writeInt(u32, reply[32..36], if (success) 0 else 5, .little);
+    if (success) {
+        std.mem.writeInt(u32, reply[36..40], @intCast(values.len), .little);
+        for (values, 0..) |value, i| std.mem.writeInt(u32, reply[40 + 4 * i ..][0..4], value, .little);
+    }
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}
+
+pub const processor_set_port = 0x703;
+pub const processor_set_default_id = 213;
+pub const processor_set_statistics_id = 4000;
+pub const processor_set_info_id = 4009;
+
+pub fn processorSetReply(id: u32, request: *const [40]u8, session: std.os.linux.pid_t, topology: cpu.Topology, reply: *[96]u8) []const u8 {
+    const flavor = std.mem.readInt(u32, request[32..36], .little);
+    const limit = std.mem.readInt(u32, request[36..40], .little);
+    if (id == processor_set_info_id and flavor == 5 and limit >= 2) {
+        _ = portReply(id, host_port, reply);
+        const size = 60;
+        std.mem.writeInt(u32, reply[4..8], size, .little);
+        reply[44] = 1;
+        std.mem.writeInt(u32, reply[48..52], 2, .little);
+        std.mem.writeInt(u32, reply[52..56], topology.logical, .little);
+        std.mem.writeInt(u32, reply[56..60], 1, .little); // POLICY_TIMESHARE.
+        std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+        return reply[0 .. size + 8];
+    }
+
+    const success = id == processor_set_statistics_id and flavor == 4 and limit >= 4;
+    const size: usize = if (success) 56 else 36;
+    @memset(reply, 0);
+    std.mem.writeInt(u32, reply[0..4], 18 << 8, .little);
+    std.mem.writeInt(u32, reply[4..8], @intCast(size), .little);
+    std.mem.writeInt(u32, reply[12..16], reply_port, .little);
+    std.mem.writeInt(u32, reply[20..24], id + 100, .little);
+    reply[28] = 1;
+    if (success) {
+        var entries: [256]process.Entry = undefined;
+        const tasks = process.snapshot(session, 0, 0, &entries);
+        var threads: u32 = 0;
+        for (entries[0..tasks]) |entry| threads +|= entry.threads;
+        const load = if (sysctl.loadAverages()) |values| values[0] else 0;
+        std.mem.writeInt(u32, reply[36..40], 4, .little);
+        std.mem.writeInt(u32, reply[40..44], @intCast(tasks), .little);
+        std.mem.writeInt(u32, reply[44..48], threads, .little);
+        std.mem.writeInt(u32, reply[48..52], load, .little);
+    } else {
+        std.mem.writeInt(u32, reply[32..36], 4, .little);
+    }
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}
+
+pub const iokit_matching_request_max = 40 + 512;
+
+/// Return the serialized matching dictionary without its terminator or padding.
+pub fn iokitMatchingPayload(request: []const u8) ?[]const u8 {
+    if (request.len < 44 or request.len > iokit_matching_request_max) return null;
+    if (std.mem.readInt(u32, request[32..36], .little) != 0) return null;
+    const count = std.mem.readInt(u32, request[36..40], .little);
+    if (count == 0 or count > 512 or request.len != 40 + std.mem.alignForward(usize, count, 4)) return null;
+    if (request[39 + count] != 0) return null;
+    return request[40 .. 39 + count];
+}
+
+pub const framebuffer_method_request_max = 108;
+pub const framebuffer_method_reply_max = 232;
+
+pub fn framebufferMethodReply(message: []const u8, geometry: @import("Framebuffer.zig").Geometry, presented: *bool, reply: *[framebuffer_method_reply_max]u8) ?[]const u8 {
+    const Framebuffer = @import("Framebuffer.zig");
+    const id = 2865;
+    if (message.len < 84 or message[3] & 0x80 != 0) return null;
+    const selector = std.mem.readInt(u32, message[32..36], .little);
+    const scalar_count = std.mem.readInt(u32, message[36..40], .little);
+    if (scalar_count > 3) return null;
+    const inline_offset = 40 + @as(usize, scalar_count) * 8;
+    if (message.len < inline_offset + 44) return null;
+    const inline_size = std.mem.readInt(u32, message[inline_offset..][0..4], .little);
+    if (inline_size != @as(u32, if (selector == 11) 16 else 0) or
+        message.len != inline_offset + 44 + inline_size) return null;
+    const tail = message[inline_offset + 4 + inline_size ..];
+    for (&[_]usize{ 0, 8, 24, 32 }) |offset| {
+        if (std.mem.readInt(u64, tail[offset..][0..8], .little) != 0) return null;
+    }
+    const inline_capacity = std.mem.readInt(u32, tail[16..20], .little);
+    const scalar_capacity = std.mem.readInt(u32, tail[20..24], .little);
+
+    const mode: u64 = 1;
+    const depth: u64 = 0;
+    const pixel_information = Framebuffer.PixelInformation.init(geometry);
+    const mode_id: u32 = mode;
+    const mode_is_valid = scalar_count >= 2 and
+        std.mem.readInt(u64, message[40..48], .little) == mode and
+        std.mem.readInt(u64, message[48..56], .little) == depth;
+    const unsupported = 0xe00002c7;
+    const inline_output: []const u8 = switch (selector) {
+        1 => if (scalar_count == 3 and mode_is_valid and std.mem.readInt(u64, message[56..64], .little) == 0)
+            std.mem.asBytes(&pixel_information)
+        else
+            return vmReply(id, null, null, unsupported, reply[0..96]),
+        2, 4, 6, 11 => &.{},
+        7 => std.mem.asBytes(&mode_id),
+        else => return vmReply(id, null, null, unsupported, reply[0..96]),
+    };
+    if ((selector == 4 and (scalar_count != 2 or !mode_is_valid)) or
+        (selector != 1 and selector != 4 and scalar_count != 0) or
+        inline_output.len > inline_capacity)
+        return vmReply(id, null, null, unsupported, reply[0..96]);
+    const scalar_output: []const u64 = switch (selector) {
+        2 => &.{ mode, depth },
+        6 => &.{1},
+        else => &.{},
+    };
+    if (scalar_output.len > scalar_capacity)
+        return vmReply(id, null, null, unsupported, reply[0..96]);
+
+    const scalar_offset = 40 + std.mem.alignForward(usize, inline_output.len, 4);
+    const size = scalar_offset + 4 + scalar_output.len * 8 + 8;
+    const bytes = migReply(id, size, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[36..40], @intCast(inline_output.len), .little);
+    @memcpy(reply[40..][0..inline_output.len], inline_output);
+    std.mem.writeInt(u32, reply[scalar_offset..][0..4], @intCast(scalar_output.len), .little);
+    for (scalar_output, 0..) |value, index|
+        std.mem.writeInt(u64, reply[scalar_offset + 4 + index * 8 ..][0..8], value, .little);
+    presented.* = selector == 11;
+    return bytes;
+}
+
+pub fn framebufferClassReply(reply: *[96]u8) []const u8 {
+    const name = "IOFramebuffer";
+    const count = name.len + 1;
+    const bytes = migReply(2800, 44 + std.mem.alignForward(usize, count, 4), false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[40..44], count, .little);
+    @memcpy(reply[44..][0..name.len], name);
+    return bytes;
+}
+
+pub fn framebufferMapReply(address: ?usize, size: usize, reply: *[96]u8) []const u8 {
+    const mapped = address orelse return vmReply(2863, null, null, 3, reply);
+    const bytes = migReply(2863, 52, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u64, reply[36..44], mapped, .little);
+    std.mem.writeInt(u64, reply[44..52], size, .little);
+    return bytes;
+}
+
+pub fn iokitOpenReply(port: u32, reply: *[96]u8) []const u8 {
+    const bytes = migReply(2862, 52, true, reply);
+    std.mem.writeInt(u32, reply[24..28], 1, .little);
+    std.mem.writeInt(u32, reply[28..32], port, .little);
+    reply[38] = 17;
+    reply[44] = 1;
+    return bytes;
+}
+
+pub fn portReply(id: u32, port: u32, reply: *[96]u8) []const u8 {
+    @memset(reply, 0);
+    const size = 40;
+    std.mem.writeInt(u32, reply[0..4], 0x80000000 | (18 << 8), .little);
+    std.mem.writeInt(u32, reply[4..8], size, .little);
+    std.mem.writeInt(u32, reply[12..16], reply_port, .little);
+    std.mem.writeInt(u32, reply[20..24], id + 100, .little);
+    std.mem.writeInt(u32, reply[24..28], 1, .little);
+    std.mem.writeInt(u32, reply[28..32], port, .little);
+    reply[38] = 17; // MOVE_SEND port descriptor.
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}
+
+pub fn bootstrapReply(id: u32, port: u32, task: std.os.linux.pid_t, system_service: bool, reply: *[96]u8) []const u8 {
+    if (id == 402) {
+        const bytes = migReply(id, 64, true, reply);
+        reply[24] = 1;
+        std.mem.writeInt(u32, reply[28..32], port, .little);
+        reply[38] = 16; // MOVE_RECEIVE
+        reply[44] = 1; // NDR encoding
+        return bytes;
+    }
+    _ = portReply(id, port, reply);
+    const trailer = reply[40..];
+    const length = Trail.audit.write(trailer, 0, task);
+    if (system_service) {
+        // libbootstrap checks the reply's effective UID on privileged lookups.
+        std.mem.writeInt(u32, trailer[12..16], 0, .little);
+        std.mem.writeInt(u32, trailer[24..28], 0, .little);
+    }
+    return reply[0 .. 40 + length];
+}
+
+pub fn clockTimeReply(reply: *[96]u8) ?[]const u8 {
+    const linux = std.os.linux;
+    var now: linux.timespec = undefined;
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &now)) != .SUCCESS) return null;
+    @memset(reply, 0);
+    const size = 44;
+    std.mem.writeInt(u32, reply[0..4], 18 << 8, .little);
+    std.mem.writeInt(u32, reply[4..8], size, .little);
+    std.mem.writeInt(u32, reply[12..16], reply_port, .little);
+    std.mem.writeInt(u32, reply[20..24], 1100, .little);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[36..40], @truncate(@as(u64, @intCast(now.sec))), .little);
+    std.mem.writeInt(u32, reply[40..44], @intCast(now.nsec), .little);
+    std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
+    return reply[0 .. size + 8];
+}

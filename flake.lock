@@ -1,0 +1,238 @@
+{
+  "nodes": {
+    "corecrypto-src": {
+      "flake": false,
+      "locked": {
+        "path": "./external/corecrypto",
+        "type": "path"
+      },
+      "original": {
+        "path": "./external/corecrypto",
+        "type": "path"
+      },
+      "parent": [
+        "puredarwin"
+      ]
+    },
+    "flakever": {
+      "locked": {
+        "lastModified": 1763450705,
+        "narHash": "sha256-TUSrRfT76OAXty9A4fXlOOfVfJGDglFQs06b8b+f5NY=",
+        "owner": "numinit",
+        "repo": "flakever",
+        "rev": "a69629e4133fbcdf3c7aae477bd6687bb19e0778",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numinit",
+        "repo": "flakever",
+        "type": "github"
+      }
+    },
+    "iig-tools": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2"
+      },
+      "locked": {
+        "lastModified": 1787755283,
+        "narHash": "sha256-MFc/y46GA3eolVC68nQT+2i8WGZ7R9/Ra3ux3lNJUEo=",
+        "owner": "PureDarwin",
+        "repo": "iig-tools",
+        "rev": "28010c688caab7eb5400b9c98faa5b1e538e0108",
+        "type": "github"
+      },
+      "original": {
+        "owner": "PureDarwin",
+        "repo": "iig-tools",
+        "type": "github"
+      }
+    },
+    "kc-tools": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_3"
+      },
+      "locked": {
+        "lastModified": 1791899900,
+        "narHash": "sha256-0liDlxLN8AE592SZNqpYcGEKTjjV9k2+/LfRCrQC/MI=",
+        "owner": "PureDarwin",
+        "repo": "kc-tools",
+        "rev": "05e5ed6a42533cfc4330559484e74b6dedeae51e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "PureDarwin",
+        "ref": "xnu-12377",
+        "repo": "kc-tools",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1795839350,
+        "narHash": "sha256-733D7L+x/G/YS+bER+N+MVz1/XbM9rvtroj60CciMNo=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "ea608d1ce4288a286e18afd8d2314bb86b54fa10",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1783703440,
+        "narHash": "sha256-O3/YajjWo001VUIgD8BwaRdSNLUFe7nZ1qV5TwhRBcw=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "8f0500b9660505dc3cb647775fe9a978a74b5283",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_3": {
+      "locked": {
+        "lastModified": 1764667669,
+        "narHash": "sha256-7WUCZfmqLAssbDqwg9cUDAXrSoXN79eEEq17qhTNM/Y=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "418468ac9527e799809c900eda37cbff999199b6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_4": {
+      "locked": {
+        "lastModified": 1784432872,
+        "narHash": "sha256-n3gKTBIV4ZA5VQpUakffBe3KGu4+mhPoA34rrqS0GkA=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "fd1462031fdee08f65fd0b4c6b64e22239a77870",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_5": {
+      "locked": {
+        "lastModified": 1764667669,
+        "narHash": "sha256-7WUCZfmqLAssbDqwg9cUDAXrSoXN79eEEq17qhTNM/Y=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "418468ac9527e799809c900eda37cbff999199b6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "pd-sb-key": {
+      "flake": false,
+      "locked": {
+        "path": "./nix/secureboot/no-key",
+        "type": "path"
+      },
+      "original": {
+        "path": "./nix/secureboot/no-key",
+        "type": "path"
+      },
+      "parent": [
+        "puredarwin"
+      ]
+    },
+    "puredarwin": {
+      "inputs": {
+        "corecrypto-src": "corecrypto-src",
+        "iig-tools": "iig-tools",
+        "kc-tools": "kc-tools",
+        "nixpkgs": "nixpkgs_4",
+        "pd-sb-key": "pd-sb-key",
+        "xnu-loader": "xnu-loader"
+      },
+      "locked": {
+        "lastModified": 1795915119,
+        "narHash": "sha256-zyxOkhNJKRLfytJEJNRzmcHQNYmq9y50jufEP2S50SM=",
+        "ref": "chock-linux-brackish",
+        "rev": "e54ebf05165d743bd803675ee652923f1f0bd5fa",
+        "revCount": 1441,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/LilithSemi/PureDarwin.git"
+      },
+      "original": {
+        "ref": "chock-linux-brackish",
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/LilithSemi/PureDarwin.git"
+      }
+    },
+    "root": {
+      "inputs": {
+        "flakever": "flakever",
+        "nixpkgs": "nixpkgs",
+        "puredarwin": "puredarwin",
+        "treefmt-nix": "treefmt-nix"
+      }
+    },
+    "treefmt-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795615686,
+        "narHash": "sha256-/C0FK2Fwq0aWE/GADYyYbAIdQeGfYBbWMin3tfks1NA=",
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "rev": "b7b56d3c8833016c650ca542b1230e6130299741",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "type": "github"
+      }
+    },
+    "xnu-loader": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_5"
+      },
+      "locked": {
+        "lastModified": 1792426596,
+        "narHash": "sha256-wIoUvHjCV2TXM/4uVChr+av77hMlsRHJB5AFLostA4U=",
+        "owner": "PureDarwin",
+        "repo": "xnu-loader",
+        "rev": "2e0ccce2bd88eec1194e78eaeb46a91601478555",
+        "type": "github"
+      },
+      "original": {
+        "owner": "PureDarwin",
+        "ref": "xnu-12377",
+        "repo": "xnu-loader",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

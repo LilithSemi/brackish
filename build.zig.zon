@@ -1,0 +1,32 @@
+.{
+    .name = .brackish,
+    .version = "0.1.0",
+    .fingerprint = 0x7d7b2b3d565bb67d,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .prism = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/prism#e1ac8f3cdab2329ace461a51e55ed5f6aa650212",
+            .hash = "prism-0.1.0-PSE12EHvOwA1nCuYPs_447LTiTAfkMIf3NaN-OhCDUQ6",
+        },
+        .lattice = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/lattice#dae3d9da3021eba3b11f20b6c74d4c2edeb4783f",
+            .hash = "lattice-0.1.0-TdtxHMtBCwD3i5FvWXWXL9-41JlRB2o4Snp4Swhe2wa0",
+        },
+        .chorus = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/chorus#c3a5035f016539b0a1e6c1c7eb7a53e05425ad70",
+            .hash = "chorus-0.1.0-qNUYzAonSACOWL1Ld5NpREaDO6at4jnFSk9EZQh_TIid",
+        },
+        .palisade = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/palisade#e5fd39a1d48b7978cc0e1f2875a2ec1b98338788",
+            .hash = "palisade-0.1.0-kI7k7xGHCAA9RFUj0igON1aI3xNzK1333FrKjqPrrXI0",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "lib",
+        "src",
+        "README.md",
+        "LICENSE",
+    },
+}

@@ -1,0 +1,23 @@
+const std = @import("std");
+
+pub const Environment = @import("brackish/Environment.zig");
+pub const Executable = @import("brackish/Executable.zig");
+pub const Account = @import("brackish/Account.zig");
+pub const AudioOutput = @import("brackish/AudioOutput.zig");
+pub const Framebuffer = @import("brackish/Framebuffer.zig");
+pub const DesktopInput = @import("brackish/DesktopInput.zig");
+pub const exec_argv0 = @import("brackish/startup.zig").exec_argv0;
+pub const restoreExecTrace = @import("brackish/ExecHandoff.zig").restore;
+
+test {
+    std.testing.refAllDecls(AudioOutput);
+    _ = DesktopInput;
+    _ = Framebuffer;
+    _ = @import("brackish/tests.zig");
+    _ = @import("brackish/startup.zig");
+    _ = @import("brackish/trace.zig");
+    _ = @import("brackish/sandbox_profile.zig");
+    _ = @import("brackish/descriptor_notification.zig");
+    _ = @import("brackish/MachMemoryBacking.zig");
+    _ = @import("brackish/TraceMemory.zig");
+}

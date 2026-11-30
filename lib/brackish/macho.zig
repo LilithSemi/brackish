@@ -1,0 +1,238 @@
+const std = @import("std");
+const linux = std.os.linux;
+const macho = std.macho;
+const builtin = @import("builtin");
+const guest_cpu = switch (builtin.cpu.arch) {
+    .aarch64 => macho.CPU_TYPE_ARM64,
+    .x86_64 => macho.CPU_TYPE_X86_64,
+    else => @compileError("Brackish requires AArch64 or x86_64"),
+};
+const guest_subtype: i32 = if (builtin.cpu.arch == .aarch64) 0 else macho.CPU_SUBTYPE_X86_64_ALL;
+
+pub const Image = struct {
+    memory: []u8,
+    header_address: usize,
+    dylinker_path: ?[:0]const u8,
+    entry: ?usize,
+
+    pub fn deinit(self: Image) void {
+        _ = linux.munmap(self.memory.ptr, self.memory.len);
+    }
+};
+
+const Segment = struct {
+    address: usize,
+    end: usize,
+    file_offset: usize,
+    file_size: usize,
+    protection: linux.PROT,
+    is_text: bool,
+    sections: []const u8,
+};
+
+fn read(comptime T: type, bytes: []const u8) !T {
+    if (bytes.len < @sizeOf(T)) return error.TruncatedMachO;
+    return std.mem.bytesToValue(T, bytes[0..@sizeOf(T)]);
+}
+
+fn nativeSlice(bytes: []const u8) ![]const u8 {
+    if (bytes.len < 4) return error.TruncatedMachO;
+    const magic = std.mem.readInt(u32, bytes[0..4], .big);
+    const endian: std.builtin.Endian = switch (magic) {
+        macho.FAT_MAGIC, macho.FAT_MAGIC_64 => .big,
+        macho.FAT_CIGAM, macho.FAT_CIGAM_64 => .little,
+        else => return bytes,
+    };
+    const wide = magic == macho.FAT_MAGIC_64 or magic == macho.FAT_CIGAM_64;
+    const entry_size: usize = if (wide) 32 else 20;
+    if (bytes.len < 8) return error.TruncatedMachO;
+    const count = std.mem.readInt(u32, bytes[4..8], endian);
+    if (count == 0 or count > (bytes.len - 8) / entry_size) return error.InvalidUniversalMachO;
+    const table_end = 8 + @as(usize, count) * entry_size;
+    var matching_cpu = false;
+    var cursor: usize = 8;
+    while (cursor < table_end) : (cursor += entry_size) {
+        const entry = bytes[cursor..][0..entry_size];
+        if (std.mem.readInt(i32, entry[0..4], endian) != guest_cpu) continue;
+        matching_cpu = true;
+        if (std.mem.readInt(i32, entry[4..8], endian) & 0x00ffffff != guest_subtype) continue;
+        const offset: u64 = if (wide) std.mem.readInt(u64, entry[8..16], endian) else std.mem.readInt(u32, entry[8..12], endian);
+        const size: u64 = if (wide) std.mem.readInt(u64, entry[16..24], endian) else std.mem.readInt(u32, entry[12..16], endian);
+        const align_offset: usize = if (wide) 24 else 16;
+        const shift = std.mem.readInt(u32, entry[align_offset..][0..4], endian);
+        if (offset < table_end or offset > bytes.len or size < @sizeOf(macho.mach_header_64) or size > bytes.len - offset or
+            shift >= 63 or offset & ((@as(u64, 1) << @intCast(shift)) - 1) != 0) return error.InvalidUniversalMachO;
+        return bytes[offset..][0..size];
+    }
+    return if (matching_cpu) error.UnsupportedCpuSubtype else error.GuestArchitectureMismatch;
+}
+
+pub fn load(allocator: std.mem.Allocator, file: []const u8, filetype: u32) !Image {
+    const bytes = try nativeSlice(file);
+    const header = try read(macho.mach_header_64, bytes);
+    if (header.magic != macho.MH_MAGIC_64 or header.filetype != filetype) return error.UnsupportedMachO;
+    if (header.cputype != guest_cpu) return error.GuestArchitectureMismatch;
+    if (header.cpusubtype & 0x00ffffff != guest_subtype)
+        return error.UnsupportedCpuSubtype;
+    if (filetype == macho.MH_EXECUTE and header.flags & macho.MH_PIE == 0) return error.PositionIndependentGuestRequired;
+
+    const payload = bytes[@sizeOf(macho.mach_header_64)..];
+    if (header.sizeofcmds > payload.len) return error.TruncatedMachO;
+    var commands = payload[0..header.sizeofcmds];
+    const page_size = std.heap.pageSize();
+    var segments: std.ArrayList(Segment) = .empty;
+    defer segments.deinit(allocator);
+    var thread_pc: ?usize = null;
+    var dylinker_path: ?[:0]const u8 = null;
+    var low: usize = std.math.maxInt(usize);
+    var high: usize = 0;
+
+    for (0..header.ncmds) |_| {
+        const header_cmd = try read(macho.load_command, commands);
+        if (header_cmd.cmdsize < @sizeOf(macho.load_command) or header_cmd.cmdsize % 8 != 0 or header_cmd.cmdsize > commands.len)
+            return error.InvalidLoadCommand;
+        const command = commands[0..header_cmd.cmdsize];
+        commands = commands[header_cmd.cmdsize..];
+        switch (header_cmd.cmd) {
+            .SEGMENT_64 => {
+                const seg = try read(macho.segment_command_64, command);
+                const name = std.mem.sliceTo(&seg.segname, 0);
+                const protection: u32 = @bitCast(seg.initprot);
+                if (std.mem.eql(u8, name, "__PAGEZERO")) {
+                    if (seg.vmaddr != 0 or seg.filesize != 0 or protection != 0) return error.InvalidSegment;
+                    continue;
+                }
+                if (seg.vmsize == 0 and seg.filesize == 0) continue;
+                if (seg.vmaddr % page_size != 0 or seg.filesize > seg.vmsize or seg.fileoff > bytes.len or seg.filesize > bytes.len - seg.fileoff)
+                    return error.InvalidSegment;
+                if (protection > 7 or protection & 6 == 6) return error.InvalidSegment;
+                const section_bytes = @as(usize, seg.nsects) * @sizeOf(macho.section_64);
+                const section_table = command[@sizeOf(macho.segment_command_64)..];
+                if (section_bytes > section_table.len) return error.TruncatedMachO;
+                const end = try std.math.add(usize, seg.vmaddr, seg.vmsize);
+                const page_end = (try std.math.add(usize, end, page_size - 1)) & ~(page_size - 1);
+                for (segments.items) |previous| {
+                    if (seg.vmaddr < previous.end and previous.address < page_end) return error.OverlappingSegments;
+                }
+                try segments.append(allocator, .{
+                    .address = seg.vmaddr,
+                    .end = page_end,
+                    .file_offset = seg.fileoff,
+                    .file_size = seg.filesize,
+                    .protection = @bitCast(protection),
+                    .is_text = std.mem.eql(u8, name, "__TEXT"),
+                    .sections = section_table[0..section_bytes],
+                });
+                low = @min(low, seg.vmaddr);
+                high = @max(high, page_end);
+            },
+            .LOAD_DYLINKER => {
+                if (filetype != macho.MH_EXECUTE or dylinker_path != null) return error.InvalidDylinkerCommand;
+                const dylinker = try read(macho.dylinker_command, command);
+                if (dylinker.name < @sizeOf(macho.dylinker_command) or dylinker.name >= command.len)
+                    return error.InvalidDylinkerCommand;
+                const name = command[dylinker.name..];
+                const end = std.mem.indexOfScalar(u8, name, 0) orelse return error.InvalidDylinkerCommand;
+                if (end == 0 or name[0] != '/') return error.InvalidDylinkerCommand;
+                dylinker_path = name[0..end :0];
+            },
+            .UNIXTHREAD => if (filetype == macho.MH_DYLINKER) {
+                if (thread_pc != null) return error.DuplicateEntryPoint;
+                thread_pc = try threadEntry(command);
+            },
+            else => {},
+        }
+    }
+    if (commands.len != 0 or high <= low) return error.InvalidImageLayout;
+    if (high - low > 1024 * 1024 * 1024) return error.GuestImageTooLarge;
+    const header_bytes = @sizeOf(macho.mach_header_64) + @as(usize, header.sizeofcmds);
+    const header_offset = for (segments.items) |seg| {
+        if (seg.is_text and seg.protection.READ and seg.file_offset == 0 and seg.file_size >= header_bytes)
+            break seg.address - low;
+    } else return error.MissingMachHeaderSegment;
+    const entry_offset = if (thread_pc) |pc| for (segments.items) |seg| {
+        if (seg.protection.EXEC and pc >= seg.address and pc - seg.address < seg.file_size)
+            break pc - low;
+    } else return error.InvalidEntryPoint else null;
+
+    const result = mapImage(high - low);
+    if (linux.errno(result) != .SUCCESS) return error.MapFailed;
+    const memory = @as([*]u8, @ptrFromInt(result))[0 .. high - low];
+    errdefer _ = linux.munmap(memory.ptr, memory.len);
+    for (segments.items) |seg| {
+        const start = seg.address - low;
+        const mapped = memory[start .. seg.end - low];
+        if (linux.errno(linux.mprotect(mapped.ptr, mapped.len, .{ .READ = true, .WRITE = true })) != .SUCCESS)
+            return error.ProtectFailed;
+        @memcpy(mapped[0..seg.file_size], bytes[seg.file_offset..][0..seg.file_size]);
+        if (builtin.cpu.arch == .aarch64 and seg.protection.EXEC)
+            try translateArmTsdReads(seg, mapped[0..seg.file_size]);
+        if (linux.errno(linux.mprotect(mapped.ptr, mapped.len, seg.protection)) != .SUCCESS)
+            return error.ProtectFailed;
+    }
+    return .{
+        .memory = memory,
+        .header_address = result + header_offset,
+        .dylinker_path = if (dylinker_path) |path| blk: {
+            const offset = header_offset + (@intFromPtr(path.ptr) - @intFromPtr(bytes.ptr));
+            break :blk memory[offset..][0..path.len :0];
+        } else null,
+        .entry = if (entry_offset) |offset| result + offset else null,
+    };
+}
+
+fn mapImage(length: usize) usize {
+    const arm = builtin.cpu.arch == .aarch64;
+    const flags: linux.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED_NOREPLACE = arm };
+    if (!arm) return linux.mmap(null, length, .{}, flags, -1, 0);
+
+    // ARM64 Darwin's Objective-C ISA encoding stores pointers in 36 bits.
+    var address: usize = 0x100000000;
+    while (address < 0x400000000) : (address += length) {
+        const result = linux.mmap(@ptrFromInt(address), length, .{}, flags, -1, 0);
+        if (linux.errno(result) != .EXIST) return result;
+    }
+    return @bitCast(-@as(isize, @backingInt(linux.E.NOMEM)));
+}
+
+fn translateArmTsdReads(seg: Segment, contents: []u8) !void {
+    var sections = seg.sections;
+    while (sections.len != 0) : (sections = sections[@sizeOf(macho.section_64)..]) {
+        const section = try read(macho.section_64, sections);
+        if (section.attrs() & macho.S_ATTR_PURE_INSTRUCTIONS == 0 or section.isZerofill()) continue;
+        if (section.addr < seg.address) return error.InvalidSection;
+        const offset = section.addr - seg.address;
+        if (offset > contents.len or section.size > contents.len - offset or
+            section.offset != seg.file_offset + offset or offset % 4 != 0 or section.size % 4 != 0)
+            return error.InvalidSection;
+
+        // Keep the destination register and use Linux's writable user TLS register.
+        const code = contents[offset..][0..section.size];
+        var i: usize = 0;
+        while (i < code.len) : (i += 4) {
+            const instruction = std.mem.readInt(u32, code[i..][0..4], .little);
+            if (translatedArmTsdRead(instruction)) |translated|
+                std.mem.writeInt(u32, code[i..][0..4], translated, .little);
+        }
+    }
+}
+
+fn threadEntry(command: []const u8) !usize {
+    const arm = builtin.cpu.arch == .aarch64;
+    const state = command[@sizeOf(macho.load_command)..];
+    const flavor = try read(u32, state);
+    const count = try read(u32, state[4..]);
+    if (flavor != (if (arm) @as(u32, 6) else 4) or count != (if (arm) @as(u32, 68) else 42) or state.len != 8 + count * 4)
+        return error.InvalidThreadState;
+    // ARM_THREAD_STATE64 stores PC after x0…x30 and SP.
+    // x86_THREAD_STATE64 stores RIP after the 16 general-purpose registers.
+    const offset = 8 + 8 * (if (arm) @as(usize, 32) else 16);
+    const pc = try read(u64, state[offset..]);
+    if (arm and pc % 4 != 0) return error.InvalidEntryPoint;
+    return pc;
+}
+
+pub fn translatedArmTsdRead(instruction: u32) ?u32 {
+    if (instruction & 0xffffffe0 != 0xd53bd060) return null;
+    return 0xd53bd040 | (instruction & 31);
+}
