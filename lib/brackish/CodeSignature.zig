@@ -1,6 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const macho = std.macho;
+const arm_sha1 = @import("ArmSha1.zig");
 
 /// Check the primary CodeDirectory's page hashes. This establishes coverage,
 /// without making a trust decision about the signer.
@@ -58,15 +59,34 @@ fn verifyDirectory(fd: linux.fd_t, slice_offset: u64, blob_offset: u64, start: u
     const page_size = if (page_shift == 0) limit else @as(u64, 1) << @intCast(page_shift);
     if ((limit - 1) / page_size + 1 != slots) return null;
 
+    const fast_sha1 = hash_type == 1 and arm_sha1.available();
+    // Read consecutive CodeDirectory hashes together while keeping memory bounded.
+    const batch_slots = 64;
+    var expected_hashes: [batch_slots * 48]u8 = undefined;
+    var code: [64 * 1024]u8 = undefined;
+    const pages_per_read = if (page_shift == 0) 1 else code.len / page_size;
     for (0..slots) |index| {
+        const slot = index % batch_slots;
+        if (slot == 0) {
+            const batch_size = @min(batch_slots, slots - index) * hash_size;
+            if (!readAt(fd, start + hashes + index * hash_size, expected_hashes[0..batch_size])) return null;
+        }
+        const expected = expected_hashes[slot * hash_size ..][0..hash_size];
         const offset = index * page_size;
         const amount = @min(page_size, limit - offset);
         const code_at = slice_offset + offset;
-        const hash_at = start + hashes + index * hash_size;
+        const page_in_batch = index % pages_per_read;
+        const bytes = if (page_shift != 0) bytes: {
+            if (page_in_batch == 0) {
+                const batch_size = @min(code.len, limit - offset);
+                if (!readAt(fd, code_at, code[0..batch_size])) return null;
+            }
+            break :bytes code[page_in_batch * page_size ..][0..amount];
+        } else null;
         const valid = switch (hash_type) {
-            1 => verifyPage(std.crypto.hash.Sha1, fd, code_at, amount, hash_at, hash_size),
-            2, 3 => verifyPage(std.crypto.hash.sha2.Sha256, fd, code_at, amount, hash_at, hash_size),
-            4 => verifyPage(std.crypto.hash.sha2.Sha384, fd, code_at, amount, hash_at, hash_size),
+            1 => verifyPage(std.crypto.hash.Sha1, fd, code_at, amount, bytes, expected, fast_sha1),
+            2, 3 => verifyPage(std.crypto.hash.sha2.Sha256, fd, code_at, amount, bytes, expected, false),
+            4 => verifyPage(std.crypto.hash.sha2.Sha384, fd, code_at, amount, bytes, expected, false),
             else => unreachable,
         };
         if (!valid) return null;
@@ -74,20 +94,34 @@ fn verifyDirectory(fd: linux.fd_t, slice_offset: u64, blob_offset: u64, start: u
     return limit;
 }
 
-fn verifyPage(comptime Hash: type, fd: linux.fd_t, start: u64, length: u64, hash_at: u64, hash_size: usize) bool {
-    var hasher = Hash.init(.{});
-    var buffer: [16384]u8 = undefined;
-    var cursor: u64 = 0;
-    while (cursor < length) {
-        const chunk = buffer[0..@min(buffer.len, length - cursor)];
-        if (!readAt(fd, start + cursor, chunk)) return false;
-        hasher.update(chunk);
-        cursor += chunk.len;
+fn verifyPage(comptime Hash: type, fd: linux.fd_t, start: u64, length: u64, page: ?[]const u8, expected: []const u8, fast_sha1: bool) bool {
+    if (page) |bytes| {
+        const digest = if (arm_sha1.supported_arch and Hash == std.crypto.hash.Sha1 and fast_sha1)
+            arm_sha1.hash(bytes)
+        else digest: {
+            var result: [Hash.digest_length]u8 = undefined;
+            Hash.hash(bytes, &result, .{});
+            break :digest result;
+        };
+        return std.mem.eql(u8, expected, digest[0..expected.len]);
     }
-    var expected: [Hash.digest_length]u8 = undefined;
-    const digest = hasher.finalResult();
-    return readAt(fd, hash_at, expected[0..hash_size]) and
-        std.mem.eql(u8, expected[0..hash_size], digest[0..hash_size]);
+    var buffer: [16384]u8 = undefined;
+    const digest = if (arm_sha1.supported_arch and Hash == std.crypto.hash.Sha1 and fast_sha1 and length <= buffer.len) digest: {
+        const bytes = buffer[0..length];
+        if (!readAt(fd, start, bytes)) return false;
+        break :digest arm_sha1.hash(bytes);
+    } else digest: {
+        var hasher = Hash.init(.{});
+        var cursor: u64 = 0;
+        while (cursor < length) {
+            const chunk = buffer[0..@min(buffer.len, length - cursor)];
+            if (!readAt(fd, start + cursor, chunk)) return false;
+            hasher.update(chunk);
+            cursor += chunk.len;
+        }
+        break :digest hasher.finalResult();
+    };
+    return std.mem.eql(u8, expected, digest[0..expected.len]);
 }
 
 fn word(bytes: *const [4]u8) u32 {
