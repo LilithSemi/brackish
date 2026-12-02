@@ -229,6 +229,9 @@
                     pdArm.swiftRuntime
                     pdArm.framework-compat
                   ]
+                  ++ lib.optional (pdArm ? swiftSupplemental) pdArm.swiftSupplemental
+                  ++ lib.optional (pdArm ? swiftFoundation) pdArm.swiftFoundation
+                  ++ lib.optional (pdArm ? swiftFoundationOverlay) pdArm.swiftFoundationOverlay
                   ++ lib.optional (pdArm ? quartz) pdArm.quartz
                   ++ lib.optional (pdArm ? quicklookui) (pdArm.quicklookui.override { appkit = pdArm.appkit-msm; })
                   ++ lib.optional (pdArm ? securityinterface) (
@@ -248,6 +251,7 @@
                   ++ lib.optional (pdArm ? mediaaccessibility) pdArm.mediaaccessibility
                   ++ lib.optional (pdArm ? corewlan) pdArm.corewlan
                   ++ lib.optional (pdArm ? coreml) pdArm.coreml
+                  ++ lib.optional (pdArm ? mslc-pd) pdArm.mslc-pd
                   ++ lib.optional (pdArm ? kerberos) pdArm.kerberos
                   ++ lib.optional (pdArm ? openal) pdArm.openal
                   ++ lib.optional (pdArm ? certificates-bundle) pdArm.certificates-bundle
@@ -290,6 +294,13 @@
                     ln -sfnT ../../System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL \
                       "$out/usr/lib/libOpenGL.dylib"
                   fi
+                  iosurface="$out/System/Library/Frameworks/IOSurface.framework"
+                  if [ -f "$iosurface/Versions/A/IOSurface" ]; then
+                    ln -sfnT Versions/A/IOSurface "$iosurface/IOSurface"
+                    if [ -d "$iosurface/Versions/Current" ] && [ ! -L "$iosurface/Versions/Current" ]; then
+                      ln -sfnT ../A/IOSurface "$iosurface/Versions/Current/IOSurface"
+                    fi
+                  fi
                 '';
                 # Argon materializes framework directories that are symlinks
                 # in the base packages. Merge them without following links.
@@ -307,7 +318,7 @@
               })
             else
               cocoa.systemTree;
-          withDarwinEtc =
+          withDarwinPaths =
             tree:
             tree.overrideAttrs (old: {
               postInstall = (old.postInstall or "") + ''
@@ -319,15 +330,23 @@
                   mv -T "$out/etc" "$out/private/etc"
                   ln -sT private/etc "$out/etc"
                 fi
+                # Keep the runtime directory on the canonical Darwin path
+                # used by sandbox rules for sockets such as mDNSResponder.
+                if [ -d "$out/var/run" ] && [ ! -L "$out/var/run" ] &&
+                   [ ! -e "$out/private/var/run" ] && [ ! -L "$out/private/var/run" ]; then
+                  mkdir -p "$out/private/var"
+                  mv -T "$out/var/run" "$out/private/var/run"
+                  ln -sT ../private/var/run "$out/var/run"
+                fi
               '';
             });
         in
         {
           default = pkgs.brackish;
 
-          puredarwin-rootfs = withDarwinEtc minimal.systemTree;
-          puredarwin-graphical-rootfs = withDarwinEtc graphical.systemTree;
-          puredarwin-cocoa-rootfs = withDarwinEtc cocoaTree;
+          puredarwin-rootfs = withDarwinPaths minimal.systemTree;
+          puredarwin-graphical-rootfs = withDarwinPaths graphical.systemTree;
+          puredarwin-cocoa-rootfs = withDarwinPaths cocoaTree;
         }
       );
 
