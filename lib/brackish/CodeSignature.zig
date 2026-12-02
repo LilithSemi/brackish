@@ -45,7 +45,7 @@ fn verifyDirectory(fd: linux.fd_t, slice_offset: u64, blob_offset: u64, start: u
     }
     if (limit == 0 or limit > blob_offset) return null;
 
-    const hash_size = directory[36];
+    const hash_size: usize = directory[36];
     const hash_type = directory[37];
     const expected_size: u8 = switch (hash_type) {
         1, 3 => 20,
@@ -140,4 +140,41 @@ fn readAt(fd: linux.fd_t, offset: u64, bytes: []u8) bool {
         consumed += count;
     }
     return true;
+}
+
+test "verify a code directory with more than 255 bytes of page hashes" {
+    const page_size = 256;
+    const pages = 65;
+    const Hash = std.crypto.hash.sha2.Sha256;
+    const code_size = page_size * pages;
+    const directory_size = 44 + pages * Hash.digest_length;
+    const blob_size = 20 + directory_size;
+    var file: [code_size + blob_size]u8 = @splat(0);
+    const blob = file[code_size..];
+    std.mem.writeInt(u32, blob[0..4], macho.CSMAGIC_EMBEDDED_SIGNATURE, .big);
+    std.mem.writeInt(u32, blob[4..8], blob_size, .big);
+    std.mem.writeInt(u32, blob[8..12], 1, .big);
+    std.mem.writeInt(u32, blob[16..20], 20, .big);
+    const directory = blob[20..];
+    std.mem.writeInt(u32, directory[0..4], macho.CSMAGIC_CODEDIRECTORY, .big);
+    std.mem.writeInt(u32, directory[4..8], directory_size, .big);
+    std.mem.writeInt(u32, directory[16..20], 44, .big);
+    std.mem.writeInt(u32, directory[28..32], pages, .big);
+    std.mem.writeInt(u32, directory[32..36], code_size, .big);
+    directory[36] = Hash.digest_length;
+    directory[37] = 2;
+    directory[39] = 8;
+    var digest: [Hash.digest_length]u8 = undefined;
+    Hash.hash(file[0..page_size], &digest, .{});
+    for (0..pages) |index| {
+        @memcpy(directory[44 + index * digest.len ..][0..digest.len], &digest);
+    }
+    const opened = linux.memfd_create("brackish-signature-test", linux.MFD.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(opened));
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    try std.testing.expectEqual(file.len, linux.write(fd, &file, file.len));
+    try std.testing.expectEqual(@as(?u64, code_size), coveredLength(fd, 0, code_size, blob_size));
+    try std.testing.expectEqual(@as(usize, 1), linux.pwrite(fd, "x", 1, code_size - 1));
+    try std.testing.expectEqual(@as(?u64, null), coveredLength(fd, 0, code_size, blob_size));
 }
