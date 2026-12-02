@@ -120,11 +120,12 @@ fn childMain(init: std.process.Init, workspace: [:0]const u8, args: []const [:0]
     if (socket_pipe != null and socket == null) linux.exit(125);
     const path = if (args.len > 1) args[1] else "/bin/sh";
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    var threaded: std.Io.Threaded = .init_single_threaded;
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
     const code = runOverlay(threaded.io(), arena.allocator(), workspace, args[0], path, args[@min(2, args.len)..], socket, init.environ_map, framebuffer_session) catch |err| blk: {
         writeDiagnostic(threaded.io(), "brackish: {s}: {s}\n", .{ path, @errorName(err) });
         break :blk 1;
     };
+    threaded.deinit();
     linux.exit(code);
 }
 
@@ -206,15 +207,21 @@ fn runOverlay(io: std.Io, allocator: std.mem.Allocator, workspace: [:0]const u8,
     defer environment.deinit();
     if (framebuffer_session != null) try brackish.DesktopInput.mountDevices(environment.root.handle, workspace);
     var bus_path: [linux.PATH_MAX]u8 = undefined;
-    if (sessionBusSocket(io, env, &bus_path)) |bus| try environment.mountSessionBus(bus);
+    const host_bus = sessionBusSocket(io, env, &bus_path);
+    if (host_bus) |bus| try environment.mountSessionBus(bus);
     const audio = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ workspace, brackish.AudioOutput.socket_name }, 0);
     if (isSocket(io, audio)) try environment.mountAudio(audio);
     if (account) |user| try user.mountHome(environment.root.handle);
-    const resolver = if (std.mem.eql(u8, path, resolver_path)) null else Resolver.start(&environment);
+    // A launchd session starts its own resolver from its job configuration.
+    const resolver = if (std.mem.eql(u8, path, resolver_path) or std.mem.eql(u8, path, "/sbin/launchd"))
+        null
+    else
+        Resolver.start(&environment);
     defer if (resolver) |daemon| daemon.deinit();
     var executable = try brackish.Executable.open(&environment, path);
     defer executable.deinit();
     executable.dedicated_tracer = true;
+    if (host_bus) |bus| executable.configureHostKeychain(io, bus, root) catch {};
     executable.framebuffer_session = framebuffer_session;
     if (account) |user| {
         executable.account_environment = .{

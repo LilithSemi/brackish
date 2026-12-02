@@ -21,6 +21,7 @@ pub const Exit = trace.Exit;
 
 allocator: std.mem.Allocator,
 path: [:0]const u8,
+identity: [32]u8,
 image: loader.Image,
 dylinker: loader.Image,
 entry: usize,
@@ -28,6 +29,7 @@ root_fd: linux.fd_t,
 has_runtime_dir: bool,
 private_ipc: bool = false,
 has_session_bus: bool = false,
+keychain_host: ?@import("SecretService.zig").Host = null,
 has_audio: bool = false,
 start_services: bool = true,
 framebuffer_session: ?@import("Framebuffer.zig").Session = null,
@@ -57,6 +59,9 @@ fn openDepth(environment: *const Environment, path: [:0]const u8, depth: usize, 
     const allocator = environment.allocator;
     const bytes = try environment.readExecutableWithPolicy(path, policy);
     defer allocator.free(bytes);
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    var identity: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(bytes, &identity, .{});
     if (std.mem.startsWith(u8, bytes, "#!")) {
         if (depth == 4) return error.GuestInterpreterLoop;
         const end = std.mem.indexOfScalar(u8, bytes, '\n') orelse bytes.len;
@@ -71,6 +76,10 @@ fn openDepth(environment: *const Environment, path: [:0]const u8, depth: usize, 
 
         var executable = try openDepth(environment, interpreter, depth + 1, policy);
         errdefer executable.deinit();
+        var script_identity = Sha256.init(.{});
+        script_identity.update(&identity);
+        script_identity.update(&executable.identity);
+        script_identity.final(&executable.identity);
         try executable.script_arguments.ensureUnusedCapacity(allocator, 2);
         if (option.len != 0)
             executable.script_arguments.appendAssumeCapacity(try allocator.dupeSentinel(u8, option, 0));
@@ -102,6 +111,7 @@ fn openDepth(environment: *const Environment, path: [:0]const u8, depth: usize, 
         .root_fd = @intCast(fd),
         .allocator = allocator,
         .path = try allocator.dupeSentinel(u8, path, 0),
+        .identity = identity,
         .image = image,
         .dylinker = dylinker,
         .entry = entry,
@@ -120,6 +130,10 @@ pub fn deinit(self: Executable) void {
     self.dylinker.deinit();
     self.image.deinit();
     self.allocator.free(self.path);
+}
+
+pub fn configureHostKeychain(self: *Executable, io: std.Io, socket: []const u8, guest_root: []const u8) !void {
+    self.keychain_host = try .init(io, socket, guest_root);
 }
 
 /// Create a fresh guest stack and run the mapped images in a traced child.
@@ -156,7 +170,7 @@ pub fn enterExistingTrace(self: *Executable, argv: []const [:0]const u8, cwd: [:
     _ = linux.close(self.root_fd);
     self.root_fd = -1;
     @import("process.zig").markGuest(self.path);
-    _ = linux.prctl(@import("ExecHandoff.zig").enter, self.entry, stack.pointer, @intFromPtr(cwd.ptr), 0);
+    _ = linux.prctl(@import("ExecHandoff.zig").enter, self.entry, stack.pointer, @intFromPtr(cwd.ptr), @intFromPtr(&self.identity));
     return error.GuestExecHandoffFailed;
 }
 
@@ -259,7 +273,7 @@ fn runConfigured(self: *const Executable, argv0: ?[:0]const u8, arguments: []con
     };
     const stack = try self.prepareStack(argv0, arguments, environment, wayland_socket);
     defer stack.deinit();
-    return trace.run(self.entry, stack.pointer, self.root_fd, session, self.path, cwd, wayland_socket, &owned_socket, self.startup_pid_pipe, self.exec_policy_mask, self.exec_mach_wire, self.exec_profile_wire, self.has_audio, self.start_services, self.dedicated_tracer, self.framebuffer_session, self.private_ipc);
+    return trace.run(self.entry, stack.pointer, self.root_fd, session, self.path, self.identity, cwd, wayland_socket, &owned_socket, self.startup_pid_pipe, self.exec_policy_mask, self.exec_mach_wire, self.exec_profile_wire, self.has_audio, self.start_services, self.dedicated_tracer, self.framebuffer_session, self.private_ipc, self.keychain_host);
 }
 
 fn prepareStack(self: *const Executable, argv0: ?[:0]const u8, arguments: []const [:0]const u8, environment: ?[]const [:0]const u8, wayland_socket: ?linux.fd_t) !startup.Stack {

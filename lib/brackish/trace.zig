@@ -10,6 +10,13 @@ const coreaudio_service = "org.puredarwin.audio.coreaudiod";
 const configd_path = "/usr/libexec/configd";
 const configd_service = "com.apple.SystemConfiguration.configd";
 const trustd_path = "/usr/libexec/trustd";
+const secd_path = "/usr/libexec/secd";
+const secd_service = "com.apple.securityd.xpc";
+const notifyd_path = "/usr/sbin/notifyd";
+const notifyd_service = "com.apple.system.notification_center";
+const SecretService = @import("SecretService.zig");
+const KeychainCall = @import("keychain_message.zig").Call;
+const host_keychain_endpoint: mach.Endpoint = .{ .task = 0, .name = 1 };
 // Outside the Linux syscall table. Only the tracer selects this number.
 const arm_argument_stop = 8192;
 const pthread_clone_flags = linux.CLONE.VM | linux.CLONE.FS | linux.CLONE.FILES | linux.CLONE.SIGHAND | linux.CLONE.THREAD | linux.CLONE.SYSVSEM;
@@ -27,6 +34,7 @@ const guest_process = @import("process.zig");
 const terminal = @import("terminal.zig");
 const cpu = @import("cpu.zig");
 const sysctl = @import("sysctl.zig");
+const routes = @import("routes.zig");
 const commpage = @import("commpage.zig");
 
 const descriptor_notification = @import("descriptor_notification.zig");
@@ -44,6 +52,7 @@ const GuestSandbox = struct {
     filesystem_policy: ?sandbox_profile.Profile = null,
     exec_path_policy: ?sandbox_profile.Profile = null,
     socket_policy: ?sandbox_profile.Profile = null,
+    iokit_policy: ?sandbox_profile.Profile = null,
 
     fn execMask(self: GuestSandbox) u8 {
         return 4 | self.network_denials | (@as(u8, @intFromBool(self.mach_lookup_denied)) << 5) | @as(u8, @intFromBool(self.allowed[0])) |
@@ -73,6 +82,7 @@ const GuestSandbox = struct {
             .profile_wire = profile_wire,
             .filesystem_policy = if (retained) |profile| if (profile.allowsUnconditionally(sandbox_profile.file_operations)) null else profile else null,
             .exec_path_policy = if (retained) |profile| if (profile.hasFilteredRules(sandbox_profile.process_exec)) profile else null else null,
+            .iokit_policy = retained,
             .socket_policy = if (retained) |profile| if (profile.hasFilteredRules(sandbox_profile.network_outbound | sandbox_profile.network_inbound)) profile else null else null,
         };
     }
@@ -99,7 +109,7 @@ fn rejectGuestSandbox(log: *sysctl.KernelMessages, err: linux.E, comptime reason
     return syscallError(err);
 }
 
-fn installGuestSandbox(pid: linux.pid_t, args_address: usize, next_id: *u64, existing: *?GuestSandbox, profile_storage: std.mem.Allocator, log: *sysctl.KernelMessages) isize {
+fn installGuestSandbox(pid: linux.pid_t, process_pid: linux.pid_t, args_address: usize, next_id: *u64, existing: *?GuestSandbox, profile_storage: std.mem.Allocator, log: *sysctl.KernelMessages) isize {
     if (existing.* != null) return rejectGuestSandbox(log, .PERM, "a profile is already installed");
     const SetProfile = extern struct { address: usize, size: usize };
     var args: SetProfile = undefined;
@@ -143,7 +153,7 @@ fn installGuestSandbox(pid: linux.pid_t, args_address: usize, next_id: *u64, exi
                     entry.action == .deny,
                 ) catch return rejectGuestSandbox(log, .NOSYS, "too many named Mach rules or a service name exceeds the limit"),
                 // XPC-domain names cannot match the global bootstrap registry.
-                .xpc_service_name, .xpc_service_regex => {},
+                .xpc_service_name, .xpc_service_regex, .iokit_connection => {},
                 else => return rejectGuestSandbox(log, .NOSYS, "unsupported Mach lookup filter"),
             }
         }
@@ -199,12 +209,13 @@ fn installGuestSandbox(pid: linux.pid_t, args_address: usize, next_id: *u64, exi
     // Require network denial while Unix socket paths lack filesystem checks.
     if (!needsOnlyMetadataChecks(profile) and (!arm or !exec_allowed or network_denials != 24))
         return rejectGuestSandbox(log, .NOSYS, "filesystem rules require arm64 exec support and full network denial");
-    if (restricted_files or filtered_exec or filtered_outbound or filtered_inbound) {
+    if (restricted_files or filtered_exec or filtered_outbound or filtered_inbound or profile.version >= sandbox_profile.iokit_open_version) {
         if (exec_allowed and bytes.len > sandbox_profile.ExecProfile.max_bytes)
             return rejectGuestSandbox(log, .NOSYS, "profile exceeds the guest exec handoff limit");
         const retained = profile_storage.dupe(u8, bytes) catch
             return rejectGuestSandbox(log, .NOMEM, "cannot retain profile");
         const stored_profile = sandbox_profile.Profile.parse(retained) catch unreachable;
+        if (stored_profile.version >= sandbox_profile.iokit_open_version) policy.iokit_policy = stored_profile;
         if (restricted_files) policy.filesystem_policy = stored_profile;
         if (filtered_exec) policy.exec_path_policy = stored_profile;
         if (filtered_outbound or filtered_inbound) policy.socket_policy = stored_profile;
@@ -220,6 +231,9 @@ fn installGuestSandbox(pid: linux.pid_t, args_address: usize, next_id: *u64, exi
     }
     next_id.* = following_id;
     existing.* = policy;
+    log.print("Seatbelt: pid {d} installed profile {d} (file rules: {s})\n", .{
+        process_pid, policy.id, if (restricted_files) "restricted" else "unrestricted",
+    });
     return 0;
 }
 
@@ -431,6 +445,13 @@ fn machNumber(comptime ordinal: usize) usize {
 
 fn bsdNumber(comptime ordinal: usize) usize {
     return if (arm) ordinal else 0x02000000 | ordinal;
+}
+
+fn outOfRangeBsdCall(number: usize) bool {
+    // The PureDarwin XNU syscall table ends at ordinal 557.
+    const last_bsd_syscall = bsdNumber(557);
+    const last_bsd_number = if (arm) std.math.maxInt(i32) else 0x02ffffff;
+    return number > last_bsd_syscall and number <= last_bsd_number;
 }
 
 fn syscallError(err: linux.E) isize {
@@ -894,9 +915,17 @@ fn prepareSharedMemory(pid: linux.pid_t, root: linux.fd_t, unlink: bool, scratch
     const raw = readGuestPath(pid, args[0], &buffer) catch |err|
         return syscallError(if (err == error.Fault) .FAULT else .NAMETOOLONG);
     if (raw.len > 31) return syscallError(.NAMETOOLONG); // Darwin PSHMNAMLEN.
-    const name = if (raw.len != 0 and raw[0] == '/') raw[1..] else raw;
-    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null or
-        std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return syscallError(.INVAL);
+    if (raw.len == 0) return syscallError(.INVAL);
+    // XNU treats shared-memory names as opaque strings. Encode every byte
+    // so slashes and dot components cannot address paths on the host.
+    var encoded: [2 * 31 + 1]u8 = undefined;
+    const digits = "0123456789abcdef";
+    for (raw, 0..) |byte, index| {
+        encoded[2 * index] = digits[byte >> 4];
+        encoded[2 * index + 1] = digits[byte & 0xf];
+    }
+    encoded[2 * raw.len] = 0;
+    const name = encoded[0 .. 2 * raw.len :0];
 
     if (unlink) {
         const how: filesystem.OpenHow = .init(.{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true });
@@ -933,7 +962,7 @@ fn prepareSharedMemory(pid: linux.pid_t, root: linux.fd_t, unlink: bool, scratch
         }
         how.mode = args[2] & 0o777;
     }
-    var path_buffer: [64]u8 = undefined;
+    var path_buffer: [filesystem.shared_memory_directory.len + 1 + 2 * 31 + 1]u8 = undefined;
     const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/{s}", .{ directory, name }, 0) catch unreachable;
     const stored_path = scratch + @sizeOf(filesystem.OpenHow);
     if (!writeGuest(pid, scratch, std.mem.asBytes(&how)) or
@@ -978,6 +1007,27 @@ fn guestFchmod(process: linux.pid_t, thread: linux.pid_t, root: linux.fd_t, desc
     defer object.close();
     if (!object.permits(root, chmodOperations(mode), profile)) return syscallError(.PERM);
     return @bitCast(linux.fchmod(object.fd, @intCast(mode & 0o7777)));
+}
+
+fn changeGuestOwner(pid: linux.pid_t, root: linux.fd_t, object: filesystem.PinnedPath, uid: u32, gid: u32, policy: ?sandbox_profile.Profile) isize {
+    if (!object.permits(root, sandbox_profile.file_write_attr, policy)) return syscallError(.PERM);
+    const caller = guest_process.bindCredentials(pid) orelse return syscallError(.PERM);
+    const tracer = guest_process.bindCredentials(linux.getpid()) orelse return syscallError(.PERM);
+    if (caller.effective_capabilities != tracer.effective_capabilities) return syscallError(.PERM);
+    return @bitCast(linux.fchownat(object.fd, "", uid, gid, linux.AT.EMPTY_PATH | linux.AT.SYMLINK_NOFOLLOW));
+}
+
+fn guestChown(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, dirfd: linux.fd_t, input: usize, uid: u32, gid: u32, flags: usize, policy: ?sandbox_profile.Profile) isize {
+    if (flags & ~@as(usize, 0x20) != 0) return syscallError(.INVAL);
+    var first: [1]u8 = undefined;
+    if (!readGuest(pid, input, &first)) return syscallError(.FAULT);
+    var directory: [linux.PATH_MAX]u8 = undefined;
+    const base = guestPathBase(pid, root, cwd, dirfd, first[0], &directory) catch |err| return directoryError(err);
+    const opened = openGuestPath(pid, root, base, input, flags & 0x20 != 0);
+    if (linux.errno(opened) != .SUCCESS) return @bitCast(opened);
+    const object: filesystem.PinnedPath = .{ .fd = @intCast(opened) };
+    defer object.close();
+    return changeGuestOwner(pid, root, object, uid, gid, policy);
 }
 
 const PathMutation = union(enum) {
@@ -1262,7 +1312,7 @@ fn readGuestPathStat(pid: linux.pid_t, root: linux.fd_t, path: [:0]const u8, nof
     return object.readStat(root, stat, policy);
 }
 
-fn guestStat(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, kind: usize, input: usize, out: usize, policy: ?sandbox_profile.Profile) isize {
+fn guestStat(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, kind: usize, input: usize, out: usize, policy: ?sandbox_profile.Profile, log: *sysctl.KernelMessages) isize {
     var result: usize = undefined;
     var stat: filesystem.Stat64 = undefined;
     if (kind == bsdNumber(339) or kind == bsdNumber(189)) {
@@ -1272,11 +1322,18 @@ fn guestStat(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, kind: usize, i
         const object: filesystem.PinnedPath = .{ .fd = @intCast(opened) };
         defer object.close();
         result = object.readStat(root, &stat, policy);
+        if (linux.errno(result) == .PERM) {
+            var path_buffer: [linux.PATH_MAX]u8 = undefined;
+            if (object.guestPath(root, &path_buffer)) |path| {
+                logRenderMetadataDenial(log, pid, path);
+            } else |_| {}
+        }
     } else {
         var path_buffer: [linux.PATH_MAX]u8 = undefined;
         const path = resolveGuestPath(pid, input, cwd, &path_buffer) catch |err|
             return syscallError(if (err == error.Fault) .FAULT else .NAMETOOLONG);
         result = readGuestPathStat(pid, root, path, kind == bsdNumber(340) or kind == bsdNumber(190), &stat, policy);
+        if (linux.errno(result) == .PERM) logRenderMetadataDenial(log, pid, path);
     }
     if (linux.errno(result) != .SUCCESS) return @bitCast(result);
     if (kind == bsdNumber(188) or kind == bsdNumber(189) or kind == bsdNumber(190)) {
@@ -1284,6 +1341,14 @@ fn guestStat(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, kind: usize, i
         return if (writeGuest(pid, out, std.mem.asBytes(&legacy))) 0 else syscallError(.FAULT);
     }
     return if (writeGuest(pid, out, std.mem.asBytes(&stat))) 0 else syscallError(.FAULT);
+}
+
+fn logRenderMetadataDenial(log: *sysctl.KernelMessages, pid: linux.pid_t, path: []const u8) void {
+    const prefix = "/dev/dri/renderD";
+    if (!std.mem.startsWith(u8, path, prefix)) return;
+    const minor = std.fmt.parseInt(u8, path[prefix.len..], 10) catch return;
+    if (minor < 128) return;
+    log.print("Seatbelt: thread {d} renderD{d} metadata denied\n", .{ pid, minor });
 }
 
 fn readGuestDescriptorStat(pid: linux.pid_t, root: linux.fd_t, fd: linux.fd_t, stat: *filesystem.Stat64) usize {
@@ -1294,10 +1359,15 @@ fn readGuestDescriptorStat(pid: linux.pid_t, root: linux.fd_t, fd: linux.fd_t, s
     return if (linux.errno(result) == .NOENT) @bitCast(syscallError(.BADF)) else result;
 }
 
-pub fn asahiDescriptorMinor(pid: linux.pid_t, root: linux.fd_t, fd: linux.fd_t) ?u32 {
+fn renderDescriptor(pid: linux.pid_t, root: linux.fd_t, fd: linux.fd_t, devices: []const filesystem.RenderDevice) ?filesystem.RenderDevice {
     var stat: filesystem.Stat64 = undefined;
     if (linux.errno(readGuestDescriptorStat(pid, root, fd, &stat)) != .SUCCESS) return null;
-    return filesystem.asahiRenderMinor(stat);
+    if (stat.mode & linux.S.IFMT != linux.S.IFCHR or stat.rdev >> 24 != 226) return null;
+    const minor = stat.rdev & 0xffffff;
+    for (devices) |device| {
+        if (device.minor == minor) return device;
+    }
+    return null;
 }
 
 fn guestDescriptorInfo(pid: linux.pid_t, fd: linux.fd_t, buffer: []u8) ?[]const u8 {
@@ -1651,6 +1721,36 @@ fn applyGuestTimes(root: linux.fd_t, opened: usize, by_fd: bool, times: ?*const 
     return @bitCast(linux.utimensat(object.fd, "", times, linux.AT.EMPTY_PATH));
 }
 
+fn guestPathconf(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, by_fd: bool, input: usize, name: usize, policy: ?sandbox_profile.Profile) isize {
+    const query = std.enums.fromInt(enum(u32) { name_max = 4, path_max = 5, pipe_buf = 6 }, @as(u32, @truncate(name))) orelse return syscallError(.INVAL);
+    const opened = if (by_fd)
+        openGuestDescriptor(pid, root, @bitCast(@as(u32, @truncate(input))))
+    else
+        openGuestPath(pid, root, cwd, input, false);
+    if (linux.errno(opened) != .SUCCESS) return if (by_fd) syscallError(.BADF) else @bitCast(opened);
+    const object: filesystem.PinnedPath = .{ .fd = @intCast(opened) };
+    defer object.close();
+    if (by_fd) {
+        var descriptor_stat: filesystem.Stat64 = undefined;
+        const result = descriptor_stat.read(object.fd, "", linux.AT.EMPTY_PATH);
+        if (linux.errno(result) != .SUCCESS) return @bitCast(result);
+        switch (descriptor_stat.mode & linux.S.IFMT) {
+            linux.S.IFIFO, linux.S.IFSOCK => return if (query == .pipe_buf) 512 else syscallError(.INVAL),
+            else => {},
+        }
+    }
+    if (!object.permits(root, sandbox_profile.file_read_metadata, policy)) return syscallError(.PERM);
+    return switch (query) {
+        .name_max => blk: {
+            var stat: filesystem.LinuxStatfs = undefined;
+            const result = stat.read(object.fd);
+            break :blk if (linux.errno(result) == .SUCCESS) @intCast(stat.name_length) else @bitCast(result);
+        },
+        .path_max => 1024, // Darwin PATH_MAX.
+        .pipe_buf => 512, // Darwin PIPE_BUF.
+    };
+}
+
 fn guestFstatfs(pid: linux.pid_t, root: linux.fd_t, input: usize, out: usize) isize {
     const fd: linux.fd_t = @bitCast(@as(u32, @truncate(input)));
     const opened = openGuestDescriptor(pid, root, fd);
@@ -1678,11 +1778,12 @@ fn guestStatfs(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, input: usize
     return if (writeGuest(pid, out, std.mem.asBytes(&stat))) 0 else syscallError(.FAULT);
 }
 
-fn guestAsahiMinor(root: linux.fd_t) ?u32 {
+fn guestRenderDevices(root: linux.fd_t, devices: *[128]filesystem.RenderDevice) []const filesystem.RenderDevice {
+    var count: usize = 0;
     var render_path: [40]u8 = undefined;
     const directory: filesystem.OpenHow = .init(.{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true });
     const dri = directory.open(root, "/dev/dri");
-    if (linux.errno(dri) != .SUCCESS) return null;
+    if (linux.errno(dri) != .SUCCESS) return &.{};
     defer _ = linux.close(@intCast(dri));
     for (128..256) |candidate| {
         const path = std.fmt.bufPrintSentinel(&render_path, "renderD{d}", .{candidate}, 0) catch unreachable;
@@ -1692,13 +1793,15 @@ fn guestAsahiMinor(root: linux.fd_t) ?u32 {
         defer _ = linux.close(fd);
         var stat: filesystem.Stat64 = undefined;
         if (linux.errno(stat.read(fd, "", linux.AT.EMPTY_PATH)) != .SUCCESS) continue;
-        const minor: u32 = @intCast(candidate);
-        if (filesystem.asahiRenderMinor(stat) == minor) return minor;
+        const device = filesystem.RenderDevice.fromStat(stat) orelse continue;
+        if (device.minor != candidate) continue;
+        devices[count] = device;
+        count += 1;
     }
-    return null;
+    return devices[0..count];
 }
 
-fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, number: usize, args: [6]usize, topology: cpu.Topology, dri_minor: ?u32) isize {
+fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, processes: *const TraceProcesses, task: *const TraceState, number: usize, args: [6]usize, topology: cpu.Topology, gpu_devices: []const filesystem.RenderDevice) isize {
     if (number == bsdNumber(202) and args[1] == 2 and args[5] != 0) {
         var mib: [2]u32 = undefined;
         if (!readGuest(pid, args[0], std.mem.asBytes(&mib))) return syscallError(.FAULT);
@@ -1707,7 +1810,7 @@ fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, number: usize, args: [6]u
             if (args[5] > name.len) return syscallError(.NOENT);
             const bytes = name[0..args[5]];
             if (!readGuest(pid, args[4], bytes)) return syscallError(.FAULT);
-            const resolved = sysctl.nameToMib(std.mem.trimEnd(u8, bytes, "\x00"), dri_minor != null) orelse return syscallError(.NOENT);
+            const resolved = sysctl.nameToMib(std.mem.trimEnd(u8, bytes, "\x00"), gpu_devices.len != 0) orelse return syscallError(.NOENT);
             return copySysctlValue(pid, args[2], args[3], std.mem.asBytes(&resolved));
         }
     }
@@ -1715,10 +1818,14 @@ fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, number: usize, args: [6]u
     if (number == bsdNumber(202) and args[1] == 6) {
         var mib: [6]u32 = undefined;
         if (!readGuest(pid, args[0], std.mem.asBytes(&mib))) return syscallError(.FAULT);
-        if (std.mem.eql(u32, &mib, &.{ 4, 17, 0, 0, 3, 0 })) {
-            const routes = @import("routes.zig");
+        if (mib[0] == 4 and mib[1] == 17 and mib[2] == 0 and mib[4] == 3) {
             var buffer: [routes.capacity]u8 = undefined;
-            const data = routes.interfaces(&buffer) orelse return syscallError(.IO);
+            const data = routes.interfaces(&buffer, mib[3], mib[5]) orelse return syscallError(.IO);
+            return copySysctlValue(pid, args[2], args[3], data);
+        }
+        if (std.mem.eql(u32, &mib, &.{ 4, 17, 0, 2, 1, 0 })) { // CTL_NET, PF_ROUTE, AF_INET, NET_RT_DUMP
+            var buffer: [routes.capacity]u8 = undefined;
+            const data = routes.ipv4Routes(&buffer) orelse return syscallError(.IO);
             return copySysctlValue(pid, args[2], args[3], data);
         }
     }
@@ -1727,15 +1834,21 @@ fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, number: usize, args: [6]u
         var mib: [4]u32 = undefined;
         const components = mib[0..args[1]];
         if (!readGuest(pid, args[0], std.mem.sliceAsBytes(components))) return syscallError(.FAULT);
+        if (std.mem.eql(u32, components[0..2], &sysctl.proc_cputype_oid)) {
+            if (components.len != 3 or !guest_process.contains(session, resolveGuestPid(processes, task, mib[2]) orelse return syscallError(.INVAL))) return syscallError(.INVAL);
+            const value = sysctl.numeric(sysctl.proc_cputype_oid, topology, &storage).?;
+            return copySysctlValue(pid, args[2], args[3], value);
+        }
         if (components.len == 4 and mib[0] == 1 and mib[1] == 14)
-            return guestProcessList(pid, session, mib[2], mib[3], args[2], args[3]);
+            return guestProcessList(pid, session, task.namespace_pid != null, mib[2], mib[3], args[2], args[3]);
         if (components.len == 3 and mib[0] == 1 and mib[1] == 49) { // KERN_PROCARGS2
             var buffer: [guest_process.argument_limit]u8 = undefined;
-            const value = guest_process.arguments(session, mib[2], &buffer) orelse return syscallError(.SRCH);
+            const target = resolveGuestPid(processes, task, mib[2]) orelse return syscallError(.SRCH);
+            const value = guest_process.arguments(session, @intCast(target), &buffer) orelse return syscallError(.SRCH);
             return copySysctlValue(pid, args[2], args[3], value);
         }
         if (mib[0] == 0) {
-            const value = sysctl.metadata(mib[1], components[2..], &storage, dri_minor != null) orelse return syscallError(.NOENT);
+            const value = sysctl.metadata(mib[1], components[2..], &storage, gpu_devices.len != 0) orelse return syscallError(.NOENT);
             return copySysctlValue(pid, args[2], args[3], value);
         }
     }
@@ -1749,9 +1862,10 @@ fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, number: usize, args: [6]u
         if (args[1] == 0 or args[1] > name.len) return syscallError(.NOENT);
         const bytes = name[0..args[1]];
         if (!readGuest(pid, args[0], bytes)) return syscallError(.FAULT);
-        break :blk sysctl.nameToMib(std.mem.trimEnd(u8, bytes, "\x00"), dri_minor != null) orelse return syscallError(.NOENT);
+        break :blk sysctl.nameToMib(std.mem.trimEnd(u8, bytes, "\x00"), gpu_devices.len != 0) orelse return syscallError(.NOENT);
     };
-    const value = sysctl.dri(mib, dri_minor, &storage) orelse sysctl.numeric(mib, topology, &storage) orelse return syscallError(.NOENT);
+    var dri_storage: sysctl.DriStorage = undefined;
+    const value = sysctl.dri(mib, gpu_devices, &dri_storage) orelse sysctl.numeric(mib, topology, &storage) orelse return syscallError(.NOENT);
     return copySysctlValue(pid, args[2], args[3], value);
 }
 
@@ -1784,6 +1898,8 @@ const MachBackingMap = struct {
     descriptor: linux.fd_t = -1,
     offset: usize,
     overwrite_address: ?usize = null,
+    return_descriptor: bool = false,
+    descriptor_cloexec: bool = true,
     mapping: isize = -1,
     stage: enum { socket, connect, receive, map, close_descriptor, close_socket } = .socket,
 
@@ -1821,7 +1937,8 @@ const MachBackingMap = struct {
                 request_data.buffer = .{ .base = @ptrFromInt(scratch + @offsetOf(Receive, "byte")), .len = 1 };
                 if (!writeGuest(pid, scratch, std.mem.asBytes(&request_data))) break :receive;
                 self.stage = .receive;
-                rewindForHostCall(regs, .recvmsg, .{ @intCast(self.socket), scratch, linux.MSG.CMSG_CLOEXEC | linux.MSG.DONTWAIT, 0, 0, 0 });
+                const flags = linux.MSG.DONTWAIT | (if (self.descriptor_cloexec) @as(u32, linux.MSG.CMSG_CLOEXEC) else 0);
+                rewindForHostCall(regs, .recvmsg, .{ @intCast(self.socket), scratch, flags, 0, 0, 0 });
                 return true;
             },
             .receive => {
@@ -1831,6 +1948,12 @@ const MachBackingMap = struct {
                     request_data.control.header.level == linux.SOL.SOCKET and request_data.control.header.type == 1 and request_data.control.fd >= 0)
                 {
                     self.descriptor = request_data.control.fd;
+                    if (self.return_descriptor) {
+                        self.mapping = self.descriptor;
+                        self.stage = .close_socket;
+                        rewindForHostCall(regs, .close, .{ @intCast(self.socket), 0, 0, 0, 0, 0 });
+                        return true;
+                    }
                     self.stage = .map;
                     const flags: linux.MAP = .{
                         .TYPE = if (self.overwrite_address != null) .PRIVATE else .SHARED,
@@ -1852,6 +1975,27 @@ const MachBackingMap = struct {
         self.stage = .close_socket;
         rewindForHostCall(regs, .close, .{ @intCast(self.socket), 0, 0, 0, 0, 0 });
         return true;
+    }
+};
+
+const RegisteredPort = union(enum) {
+    none,
+    endpoint: mach.Endpoint,
+    memory: struct { object: mach.MemoryRight, name: u32 },
+
+    fn duplicate(self: RegisteredPort) !RegisteredPort {
+        if (self != .memory) return self;
+        var memory = self.memory;
+        const fd = linux.fcntl(memory.object.fd, linux.F.DUPFD_CLOEXEC, 0);
+        if (linux.errno(fd) != .SUCCESS) return error.RegisteredPortDuplicateFailed;
+        memory.object.fd = @intCast(fd);
+        return .{ .memory = memory };
+    }
+
+    fn release(ports: [3]RegisteredPort) void {
+        for (ports) |port| if (port == .memory) {
+            _ = linux.close(port.memory.object.fd);
+        };
     }
 };
 
@@ -1965,14 +2109,14 @@ const Workqueue = struct {
             } else slot.* = null;
         }
     };
-    const ReadSource = struct {
+    const DescriptorSource = struct {
         event: DarwinEventQos,
         poller: ?linux.fd_t,
         workloop: ?u64,
         vanished: bool = false,
         vanished_pending: bool = false,
 
-        fn take(self: *ReadSource, process: linux.pid_t, thread: linux.pid_t) ?DarwinEventQos {
+        fn take(self: *DescriptorSource, process: linux.pid_t, thread: linux.pid_t) ?DarwinEventQos {
             if (self.vanished_pending) {
                 self.vanished_pending = false;
                 var event = self.event;
@@ -1985,9 +2129,15 @@ const Workqueue = struct {
             var events: [1]linux.epoll_event = undefined;
             if (linux.epoll_wait(fd, &events, 1, 0) != 1) return null;
             var event = self.event;
-            event.data = readableBytes(process, thread, @intCast(event.ident));
             event.flags &= 0x1a0;
-            if (events[0].events & (linux.EPOLL.HUP | linux.EPOLL.RDHUP | linux.EPOLL.ERR) != 0)
+            const eof = events[0].events & (linux.EPOLL.HUP | linux.EPOLL.RDHUP | linux.EPOLL.ERR) != 0;
+            event.data = if (event.filter == -1)
+                readableBytes(process, thread, @intCast(event.ident))
+            else if (!eof)
+                writableSocketBytes(process, thread, @intCast(event.ident))
+            else
+                0;
+            if (eof)
                 event.flags |= 0x8000; // EV_EOF
             if (event.flags & 0x80 != 0) {
                 _ = linux.close(fd);
@@ -2005,40 +2155,48 @@ const Workqueue = struct {
     label_offset: u64 = 0,
     user_events: [16]?DarwinEventQos = @splat(null),
     pending_manager_events: [16]?DarwinEventQos = @splat(null),
-    timers: [16]?struct { event: DarwinEventQos, fd: linux.fd_t } = @splat(null),
-    reads: [16]?ReadSource = @splat(null),
-    mach_events: [16]?struct { event: DarwinEventQos, enabled: bool } = @splat(null),
-    workloops: [16]?WorkloopSource = @splat(null),
+    timers: std.ArrayList(?TimerSource) = .empty,
+    descriptor_sources: std.ArrayList(?DescriptorSource) = .empty,
+    next_descriptor_source: usize = 0,
+    mach_events: std.ArrayList(?MachSource) = .empty,
+    workloops: std.ArrayList(?WorkloopSource) = .empty,
 
-    fn closeSources(self: *Workqueue) void {
-        for (&self.workloops) |*slot| {
-            if (slot.*) |entry| if (entry.process_fd) |fd| {
+    const TimerSource = struct { event: DarwinEventQos, fd: linux.fd_t };
+    const MachSource = struct { event: DarwinEventQos, enabled: bool };
+
+    fn closeSources(self: *Workqueue, allocator: std.mem.Allocator) void {
+        for (self.workloops.items) |slot| {
+            if (slot) |entry| if (entry.process_fd) |fd| {
                 _ = linux.close(fd);
             };
-            slot.* = null;
         }
-        for (&self.timers) |*timer| {
-            if (timer.*) |entry| _ = linux.close(entry.fd);
-            timer.* = null;
-        }
-        for (&self.reads) |*slot| {
-            if (slot.*) |entry| if (entry.poller) |fd| {
-                _ = linux.close(fd);
-            };
-            slot.* = null;
-        }
+        self.workloops.deinit(allocator);
+        self.workloops = .empty;
+        for (self.timers.items) |timer| if (timer) |entry| {
+            _ = linux.close(entry.fd);
+        };
+        self.timers.deinit(allocator);
+        self.timers = .empty;
+        self.mach_events.deinit(allocator);
+        self.mach_events = .empty;
+        for (self.descriptor_sources.items) |slot| if (slot) |entry| {
+            if (entry.poller) |fd| _ = linux.close(fd);
+        };
+        self.descriptor_sources.deinit(allocator);
+        self.descriptor_sources = .empty;
+        self.next_descriptor_source = 0;
     }
 
     fn hasSources(self: *const Workqueue) bool {
         for (&self.pending_manager_events) |event| if (event != null) return true;
-        for (&self.timers) |timer| if (timer != null) return true;
-        for (&self.reads) |slot| if (slot) |entry| {
+        for (self.timers.items) |timer| if (timer != null) return true;
+        for (self.descriptor_sources.items) |slot| if (slot) |entry| {
             if (entry.poller != null or entry.vanished_pending) return true;
         };
-        for (&self.mach_events) |slot| if (slot) |entry| {
+        for (self.mach_events.items) |slot| if (slot) |entry| {
             if (entry.enabled) return true;
         };
-        for (&self.workloops) |slot| if (slot) |entry| {
+        for (self.workloops.items) |slot| if (slot) |entry| {
             if (entry.enabled) return true;
         };
         return false;
@@ -2057,7 +2215,7 @@ const Workqueue = struct {
         return syscallError(.NOENT);
     }
 
-    fn changeWorkloop(self: *Workqueue, pid: linux.pid_t, session: linux.pid_t, id: ?u64, flags: u32, change: DarwinEventQos, port: ?*const mach.LocalPort, target: ?*const TraceState) isize {
+    fn changeWorkloop(self: *Workqueue, allocator: std.mem.Allocator, pid: linux.pid_t, session: linux.pid_t, id: ?u64, flags: u32, change: DarwinEventQos, port: ?*const mach.LocalPort, target: ?*const TraceState) isize {
         if (id == 0 or id == std.math.maxInt(u64)) return syscallError(.INVAL);
         if (id == null and change.filter != -5) return syscallError(.NOSYS);
         const sync_wake = change.filter == -17 and change.fflags & 0x8000000f == 8;
@@ -2098,7 +2256,7 @@ const Workqueue = struct {
         var exists = false;
         var existing: ?usize = null;
         var unused: ?usize = null;
-        for (&self.workloops, 0..) |slot, i| {
+        for (self.workloops.items, 0..) |slot, i| {
             if (slot) |entry| {
                 if (entry.id != id) continue;
                 exists = true;
@@ -2109,8 +2267,8 @@ const Workqueue = struct {
         if (flags & 0x40000 != 0 and exists) return syscallError(.EXIST);
         if (change.flags & 2 != 0) {
             if (existing) |index| {
-                if (self.workloops[index].?.process_fd) |fd| _ = linux.close(fd);
-                self.workloops[index] = null;
+                if (self.workloops.items[index].?.process_fd) |fd| _ = linux.close(fd);
+                self.workloops.items[index] = null;
             } else if (change.flags & 1 == 0) {
                 return syscallError(.NOENT);
             }
@@ -2118,31 +2276,33 @@ const Workqueue = struct {
             return 0;
         }
         const adding = change.flags & 1 != 0;
-        const index = existing orelse if (adding) unused orelse return syscallError(.NOMEM) else return syscallError(.NOENT);
+        const index = existing orelse if (adding) unused orelse self.workloops.items.len else return syscallError(.NOENT);
         if (change.filter == -8) {
             const entry = port orelse return syscallError(.NOENT);
             if (entry.kind != .receive and entry.kind != .set) return syscallError(.INVAL);
         }
-        if (sync_wait and existing != null and self.workloops[index].?.event.fflags & 8 != 0) return 1;
+        if (index == self.workloops.items.len)
+            self.workloops.append(allocator, null) catch return syscallError(.NOMEM);
+        if (sync_wait and existing != null and self.workloops.items[index].?.event.fflags & 8 != 0) return 1;
         if (adding) {
             var source: WorkloopSource = .{ .id = id, .event = change, .enabled = !(sync_wake or sync_wait) };
             if (change.filter == -5) {
                 if (change.fflags & EventSource.note_exit_status != 0 and target == null) return syscallError(.SRCH);
-                const opened = openProcessEvent(session, change.event());
+                const opened = openProcessEvent(session, change.event(), target);
                 if (opened < 0) return opened;
                 source.process_fd = @intCast(opened);
                 source.exit_status = if (target) |entry| entry.exit_status else null;
-                if (self.workloops[index]) |old| if (old.process_fd) |fd| {
+                if (self.workloops.items[index]) |old| if (old.process_fd) |fd| {
                     _ = linux.close(fd);
                 };
             }
-            self.workloops[index] = source;
-        } else self.workloops[index].?.enabled = true;
+            self.workloops.items[index] = source;
+        } else self.workloops.items[index].?.enabled = true;
         return 0;
     }
 
     fn hasSynchronousOwner(self: *const Workqueue, pid: linux.pid_t, id: u64, servicing_port: u32) bool {
-        for (&self.workloops) |slot| {
+        for (self.workloops.items) |slot| {
             const source = slot orelse continue;
             if (source.id != id or source.event.filter != -17 or source.event.fflags & 0x80 == 0) continue;
             // NOTE_WL_DISCOVER_OWNER points to libdispatch's queue state.
@@ -2155,37 +2315,41 @@ const Workqueue = struct {
         return false;
     }
 
-    fn changeMach(self: *Workqueue, change: DarwinEventQos, port: ?*const mach.LocalPort) isize {
+    fn changeMach(self: *Workqueue, allocator: std.mem.Allocator, change: DarwinEventQos, port: ?*const mach.LocalPort) isize {
         if (change.xflags != 0 or !std.mem.allEqual(u64, &change.ext, 0) or
             change.flags & ~@as(u16, 0x3a7) != 0 or change.flags & 7 == 0)
             return syscallError(.NOSYS);
         var existing: ?usize = null;
         var unused: ?usize = null;
-        for (&self.mach_events, 0..) |slot, i| {
+        for (self.mach_events.items, 0..) |slot, i| {
             if (slot) |entry| {
                 if (entry.event.ident == change.ident and entry.event.user_data == change.user_data) existing = i;
             } else if (unused == null) unused = i;
         }
         if (change.flags & 2 != 0) {
-            self.mach_events[existing orelse return syscallError(.NOENT)] = null;
+            self.mach_events.items[existing orelse return syscallError(.NOENT)] = null;
             return 0;
         }
         const adding = change.flags & 1 != 0;
-        const index = existing orelse if (adding) unused orelse return syscallError(.NOMEM) else return syscallError(.NOENT);
+        const index = existing orelse if (adding) unused orelse self.mach_events.items.len else return syscallError(.NOENT);
         const entry = port orelse return syscallError(.NOENT);
         if (entry.kind != .receive and entry.kind != .set) return syscallError(.INVAL);
         if (adding) {
             if (!supportsMachReceiveEvent(change.fflags)) return syscallError(.NOSYS);
-            self.mach_events[index] = .{ .event = change, .enabled = true };
+            const source: MachSource = .{ .event = change, .enabled = true };
+            if (index == self.mach_events.items.len)
+                self.mach_events.append(allocator, source) catch return syscallError(.NOMEM)
+            else
+                self.mach_events.items[index] = source;
         } else {
-            self.mach_events[index].?.enabled = true;
+            self.mach_events.items[index].?.enabled = true;
         }
         return 0;
     }
 
-    fn closeReadsForDescriptor(self: *Workqueue, fd: linux.fd_t) void {
+    fn closeDescriptorSources(self: *Workqueue, fd: linux.fd_t) void {
         if (fd < 0) return;
-        for (&self.reads) |*slot| {
+        for (self.descriptor_sources.items) |*slot| {
             const entry = if (slot.*) |*source| source else continue;
             if (entry.event.ident != @as(usize, @intCast(fd))) continue;
             if (entry.vanished) continue;
@@ -2198,44 +2362,62 @@ const Workqueue = struct {
         }
     }
 
-    fn changeRead(self: *Workqueue, process: linux.pid_t, thread: linux.pid_t, root_fd: linux.fd_t, workloop: ?u64, change: DarwinEventQos) isize {
+    fn changeDescriptor(self: *Workqueue, allocator: std.mem.Allocator, process: linux.pid_t, thread: linux.pid_t, root_fd: linux.fd_t, workloop: ?u64, change: DarwinEventQos) isize {
         if (workloop == 0 or workloop == std.math.maxInt(u64)) return syscallError(.INVAL);
         const fd = std.math.cast(linux.fd_t, change.ident) orelse return syscallError(.BADF);
         if (fd == root_fd) return syscallError(.BADF);
         if (change.xflags != 0 or !std.mem.allEqual(u64, &change.ext, 0) or
             (change.fflags != 0 and (change.fflags != 1 or change.data != 1)) or
-            change.flags & ~@as(u16, 0x3a7) != 0 or change.flags & 7 == 0)
+            change.flags & ~@as(u16, 0x3af) != 0 or change.flags & 0xf == 0)
             return syscallError(.NOSYS);
         var existing: ?usize = null;
         var unused: ?usize = null;
-        for (&self.reads, 0..) |slot, i| {
+        for (self.descriptor_sources.items, 0..) |slot, i| {
             if (slot) |entry| {
-                if (entry.workloop == workloop and entry.event.ident == change.ident and entry.event.user_data == change.user_data) existing = i;
+                if (entry.workloop == workloop and entry.event.filter == change.filter and
+                    entry.event.ident == change.ident and entry.event.user_data == change.user_data) existing = i;
             } else if (unused == null) unused = i;
         }
         if (change.flags & 2 != 0) {
             const index = existing orelse return syscallError(.NOENT);
-            if (self.reads[index].?.poller) |poller| _ = linux.close(poller);
-            self.reads[index] = null;
+            if (self.descriptor_sources.items[index].?.poller) |poller| _ = linux.close(poller);
+            self.descriptor_sources.items[index] = null;
             return 0;
         }
         const adding = change.flags & 1 != 0;
-        const index = existing orelse if (adding) unused orelse return syscallError(.NOMEM) else return syscallError(.NOENT);
-        if (self.reads[index]) |*entry| {
+        const index = existing orelse if (adding) unused orelse self.descriptor_sources.items.len else return syscallError(.NOENT);
+        if (index == self.descriptor_sources.items.len)
+            self.descriptor_sources.append(allocator, null) catch return syscallError(.NOMEM);
+        const event = if (adding) change else self.descriptor_sources.items[index].?.event;
+        if (change.flags & 8 != 0) { // EV_DISABLE
+            if (self.descriptor_sources.items[index]) |*entry| {
+                if (entry.poller) |poller| _ = linux.close(poller);
+                entry.poller = null;
+                entry.vanished_pending = false;
+                if (adding and !entry.vanished) entry.event = event;
+            } else {
+                const duplicate = duplicateThreadDescriptor(process, thread, fd);
+                if (linux.errno(duplicate) != .SUCCESS) return @bitCast(duplicate);
+                _ = linux.close(@intCast(duplicate));
+                self.descriptor_sources.items[index] = .{ .event = event, .poller = null, .workloop = workloop };
+            }
+            return 0;
+        }
+        if (self.descriptor_sources.items[index]) |*entry| {
             if (entry.vanished) {
                 entry.vanished_pending = true;
                 return 0;
             }
         }
-        const event = if (adding) change else self.reads[index].?.event;
         const duplicate = duplicateThreadDescriptor(process, thread, fd);
         if (linux.errno(duplicate) != .SUCCESS) return @bitCast(duplicate);
         defer _ = linux.close(@intCast(duplicate));
         const opened = linux.epoll_create1(linux.EPOLL.CLOEXEC);
         if (linux.errno(opened) != .SUCCESS) return @bitCast(opened);
         const poller: linux.fd_t = @intCast(opened);
+        const readiness: u32 = if (event.filter == -1) linux.EPOLL.IN | linux.EPOLL.RDHUP else linux.EPOLL.OUT;
         var interest: linux.epoll_event = .{
-            .events = linux.EPOLL.IN | linux.EPOLL.RDHUP | (if (event.flags & 0x20 != 0) linux.EPOLL.ET else 0),
+            .events = readiness | (if (event.flags & 0x20 != 0) linux.EPOLL.ET else 0),
             .data = .{ .u64 = 0 },
         };
         const registered = linux.epoll_ctl(poller, linux.EPOLL.CTL_ADD, @intCast(duplicate), &interest);
@@ -2243,14 +2425,14 @@ const Workqueue = struct {
             _ = linux.close(poller);
             return @bitCast(registered);
         }
-        if (self.reads[index]) |old| if (old.poller) |previous| {
+        if (self.descriptor_sources.items[index]) |old| if (old.poller) |previous| {
             _ = linux.close(previous);
         };
-        self.reads[index] = .{ .event = event, .poller = poller, .workloop = workloop };
+        self.descriptor_sources.items[index] = .{ .event = event, .poller = poller, .workloop = workloop };
         return 0;
     }
 
-    fn changeTimer(self: *Workqueue, change: DarwinEventQos) isize {
+    fn changeTimer(self: *Workqueue, allocator: std.mem.Allocator, change: DarwinEventQos) isize {
         if (change.xflags != 0 or change.ext[0] != 0 or change.ext[2] != 0 or change.ext[3] != 0 or
             (change.ext[1] != 0 and change.fflags & 0x10 == 0) or
             (change.flags != 2 and change.flags != 0x12 and
@@ -2258,23 +2440,30 @@ const Workqueue = struct {
             return syscallError(.NOSYS);
         var available: ?usize = null;
         var existing: ?usize = null;
-        for (self.timers, 0..) |timer, index| {
+        for (self.timers.items, 0..) |timer, index| {
             if (timer) |entry| {
                 if (entry.event.ident == change.ident) existing = index;
             } else if (available == null) available = index;
         }
         if (change.flags & 2 != 0) {
             if (existing) |index| {
-                _ = linux.close(self.timers[index].?.fd);
-                self.timers[index] = null;
+                _ = linux.close(self.timers.items[index].?.fd);
+                self.timers.items[index] = null;
             }
             return 0;
         }
-        const index = existing orelse available orelse return syscallError(.NOMEM);
         const opened = openTimerEvent(change.event());
         if (opened < 0) return opened;
-        if (self.timers[index]) |entry| _ = linux.close(entry.fd);
-        self.timers[index] = .{ .event = change, .fd = @intCast(opened) };
+        const timer: TimerSource = .{ .event = change, .fd = @intCast(opened) };
+        if (existing orelse available) |index| {
+            if (self.timers.items[index]) |entry| _ = linux.close(entry.fd);
+            self.timers.items[index] = timer;
+        } else {
+            self.timers.append(allocator, timer) catch {
+                _ = linux.close(timer.fd);
+                return syscallError(.NOMEM);
+            };
+        }
         return 0;
     }
 
@@ -2300,25 +2489,104 @@ const Workqueue = struct {
     }
 };
 
+test "workqueue retains more than sixteen Mach receive sources" {
+    var queue: Workqueue = .{};
+    const allocator = std.testing.allocator;
+    defer queue.closeSources(allocator);
+    const port: mach.LocalPort = .{};
+    var change: DarwinEventQos = .{ .ident = 0, .filter = -8, .flags = 1, .user_data = 0, .fflags = 0xe, .data = 0 };
+    for (1..25) |ident| {
+        change.ident = ident;
+        try std.testing.expectEqual(@as(isize, 0), queue.changeMach(allocator, change, &port));
+    }
+    try std.testing.expectEqual(@as(usize, 24), queue.mach_events.items.len);
+    change.flags = 2;
+    for (1..25) |ident| {
+        change.ident = ident;
+        try std.testing.expectEqual(@as(isize, 0), queue.changeMach(allocator, change, null));
+    }
+    try std.testing.expect(!queue.hasSources());
+}
+
+test "workqueue retains more than sixteen named workloops" {
+    var queue: Workqueue = .{};
+    const allocator = std.testing.allocator;
+    defer queue.closeSources(allocator);
+    var change: DarwinEventQos = .{ .ident = 0, .filter = -17, .flags = 1, .user_data = 0, .fflags = 1, .data = 0 };
+    for (1..25) |id| {
+        change.ident = id;
+        try std.testing.expectEqual(@as(isize, 0), queue.changeWorkloop(allocator, 0, 0, id, 0, change, null, null));
+    }
+    try std.testing.expectEqual(@as(usize, 24), queue.workloops.items.len);
+    change.flags = 2;
+    for (1..25) |id| {
+        change.ident = id;
+        try std.testing.expectEqual(@as(isize, 0), queue.changeWorkloop(allocator, 0, 0, id, 0, change, null, null));
+    }
+    try std.testing.expect(!queue.hasSources());
+}
+
+test "workqueue supports concurrent timers beyond the original slot limit" {
+    var queue: Workqueue = .{};
+    const allocator = std.testing.allocator;
+    defer queue.closeSources(allocator);
+    var change: DarwinEventQos = .{ .ident = 0, .filter = -7, .flags = 1, .user_data = 0, .fflags = 0, .data = 1000 };
+    for (1..25) |ident| {
+        change.ident = ident;
+        try std.testing.expectEqual(@as(isize, 0), queue.changeTimer(allocator, change));
+    }
+    try std.testing.expectEqual(@as(usize, 24), queue.timers.items.len);
+    change.flags = 2;
+    for (1..25) |ident| {
+        change.ident = ident;
+        try std.testing.expectEqual(@as(isize, 0), queue.changeTimer(allocator, change));
+    }
+    try std.testing.expect(!queue.hasSources());
+}
+
+test "disabling a workqueue descriptor preserves its registration" {
+    var queue: Workqueue = .{};
+    const allocator = std.testing.allocator;
+    defer queue.closeSources(allocator);
+    const opened = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(opened));
+    const poller: linux.fd_t = @intCast(opened);
+    var event: DarwinEventQos = .{ .ident = 4, .filter = -2, .flags = 0x185, .user_data = 7, .fflags = 0, .data = 0 };
+    queue.descriptor_sources.append(allocator, .{ .event = event, .poller = poller, .workloop = 42 }) catch |err| {
+        _ = linux.close(poller);
+        return err;
+    };
+
+    event.flags = 0x188; // EV_DISPATCH2 | EV_DISABLE
+    try std.testing.expectEqual(@as(isize, 0), queue.changeDescriptor(allocator, 0, 0, -1, 42, event));
+    try std.testing.expect(queue.descriptor_sources.items[0].?.poller == null);
+    try std.testing.expect(!queue.hasSources());
+
+    event.flags = 0x182; // EV_DISPATCH2 | EV_DELETE
+    try std.testing.expectEqual(@as(isize, 0), queue.changeDescriptor(allocator, 0, 0, -1, 42, event));
+    try std.testing.expect(queue.descriptor_sources.items[0] == null);
+}
+
 test "closed dispatch read stays registered until its cancellation" {
     var queue: Workqueue = .{};
     var event: DarwinEventQos = .{ .ident = 4, .filter = -1, .flags = 0x385, .user_data = 7, .fflags = 0, .data = 0 };
-    queue.reads[0] = .{ .event = event, .poller = null, .workloop = 42 };
+    defer queue.closeSources(std.testing.allocator);
+    try queue.descriptor_sources.append(std.testing.allocator, .{ .event = event, .poller = null, .workloop = 42 });
 
-    queue.closeReadsForDescriptor(4);
-    try std.testing.expect(queue.reads[0].?.vanished);
+    queue.closeDescriptorSources(4);
+    try std.testing.expect(queue.descriptor_sources.items[0].?.vanished);
     try std.testing.expect(!queue.hasSources());
 
     event.flags = 0x184; // EV_DISPATCH2 | EV_ENABLE
-    try std.testing.expectEqual(@as(isize, 0), queue.changeRead(0, 0, -1, 42, event));
+    try std.testing.expectEqual(@as(isize, 0), queue.changeDescriptor(std.testing.allocator, 0, 0, -1, 42, event));
     try std.testing.expect(queue.hasSources());
-    const delivery = queue.reads[0].?.take(0, 0).?;
+    const delivery = queue.descriptor_sources.items[0].?.take(0, 0).?;
     try std.testing.expectEqual(@as(u16, 0x390), delivery.flags);
     try std.testing.expect(!queue.hasSources());
 
     event.flags = 0x186; // EV_DISPATCH2 | EV_ENABLE | EV_DELETE
-    try std.testing.expectEqual(@as(isize, 0), queue.changeRead(0, 0, -1, 42, event));
-    try std.testing.expect(queue.reads[0] == null);
+    try std.testing.expectEqual(@as(isize, 0), queue.changeDescriptor(std.testing.allocator, 0, 0, -1, 42, event));
+    try std.testing.expect(queue.descriptor_sources.items[0] == null);
 }
 
 const PsynchMutexTicket = struct {
@@ -2521,6 +2789,8 @@ comptime {
 }
 
 const TraceState = struct {
+    named_semaphore_handles: std.ArrayList(?u32) = .empty,
+    executable_identity: ?[32]u8 = null,
     parked_memory_stop: ?ParkedMemoryStop = null,
     return_semaphore_set: ?usize = null,
     guest_sandbox: ?GuestSandbox = null,
@@ -2562,23 +2832,35 @@ const TraceState = struct {
     restore_args: ?[6]usize = null,
     vm_allocate: ?[6]usize = null,
     mmap_retry: ?struct { args: [6]usize, alignment: usize, remaining: u8 = 32, allow_kernel_choice: bool = false } = null,
-    mach_out_of_line: ?enum { processor_info, processor_ports, task_threads } = null,
+    iokit_property_data: mach.IOKitProperty = undefined,
+    mach_out_of_line: ?enum { processor_info, processor_ports, task_threads, iokit_property, port_set_members } = null,
+    mach_port_set_members: ?[]u32 = null,
     memory_entries: std.ArrayList(MachMemoryEntry) = .empty,
     local_ports: std.AutoHashMapUnmanaged(u32, mach.LocalPort) = .empty,
+    exception_port_metadata: [mach.exception_type_count]mach.ExceptionPortMetadata = @splat(.{}),
     clock_port: ?u32 = null,
     host_port_refs: u16 = 0,
+    task_port_refs: u16 = 1,
+    task_generation: u32 = 0,
+    namespace_pid: ?linux.pid_t = null,
+    guest_init: bool = false,
+    audit_pid_version: u32 = 0,
+    task_category: u32 = 0,
     thread_port_refs: u16 = 0,
     thread_port_name: u32 = mach.thread_port,
-    bootstrap_port: ?u32 = null,
+    bootstrap_port: union(enum) { builtin, none, endpoint: mach.Endpoint } = .builtin,
+    registered_ports: [3]RegisteredPort = @splat(.none),
     port_memberships: std.ArrayList(struct { port: u32, set: u32 }) = .empty,
     timer_wait: ?MachReceive = null,
+    mach_send_wait: ?MachSendWait = null,
+    mach_send_deadline: ?u64 = null,
     mach_receive_mapping: ?struct {
         receive: MachReceive,
         length: usize,
         cleanup_result: ?isize = null,
     } = null,
-    has_no_senders_watch: bool = false,
-    no_senders_queue_full: bool = false,
+    has_port_notification_watch: bool = false,
+    notification_queue_full: bool = false,
     mach_deadline_wait: bool = false,
     next_local_port: u32 = mach.local_port_base,
     mach_mappings: std.ArrayList(MachMapping) = .empty,
@@ -2597,7 +2879,9 @@ const TraceState = struct {
     thread_switch_wait: bool = false,
     return_pipe: bool = false,
     return_drm_prime: bool = false,
+    return_interface_info: ?enum { flags, mtu } = null,
     return_wait_status: bool = false,
+    return_waitid_info: bool = false,
     return_thread_usage: bool = false,
     return_rusage: ?enum { current, child } = null,
     return_dirents: bool = false,
@@ -2608,11 +2892,19 @@ const TraceState = struct {
     return_file_lock: bool = false,
     return_socket_message: ?DarwinSocketMessage = null,
     socket_path_fd: ?linux.fd_t = null,
+    unix_connect_retry: ?struct {
+        stage: enum { open, connect, close } = .open,
+        socket: usize,
+        target: usize = 0,
+        result: isize = 0,
+        syscall_register: usize,
+    } = null,
     connecting_session_socket: bool = false,
     pending_socket_bind: ?UnixBinding = null,
     return_peer_credentials: bool = false,
     return_socket_error: bool = false,
     return_socket_timeout: ?u32 = null,
+    socket_interface: ?union(enum) { set, get: u32 } = null,
     return_pending_signals: bool = false,
     return_waited_signal: bool = false,
     return_interval_timer: ?usize = null,
@@ -2628,6 +2920,12 @@ const TraceState = struct {
     tty_signal_mask: ?linux.sigset_t = null,
     // Descriptor aliases share the registrations of their underlying kqueue.
     event_queues: std.AutoHashMapUnmanaged(linux.fd_t, u64) = .empty,
+    guarded_descriptors: std.AutoHashMapUnmanaged(linux.fd_t, u64) = .empty,
+    authorized_unix_streams: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    descriptor_guard_change: ?struct { fd: linux.fd_t, guard: ?u64 } = null,
+    fork_descriptor_closes: std.ArrayList(linux.fd_t) = .empty,
+    fork_close_registers: ?Registers = null,
+    fork_close_started: bool = false,
     next_event_queue: u64 = 0,
     event_registrations: std.ArrayList(EventRegistration) = .empty,
     event_sources: std.ArrayList(EventSource) = .empty,
@@ -2653,7 +2951,7 @@ const TraceState = struct {
         starting,
         waiting: memory_backing.Rendezvous,
         mapped,
-        entering: struct { entry: usize, stack: usize, cwd: WorkingDirectory },
+        entering: struct { entry: usize, stack: usize, cwd: WorkingDirectory, identity: [32]u8 },
     } = null,
     working_directory: WorkingDirectory,
     signal_actions: [32]GuestSignalAction = @splat(.{}),
@@ -2698,6 +2996,14 @@ fn removeBootstrapServices(registry: *BootstrapRegistry, allocator: std.mem.Allo
     }
 }
 
+const MachSendWait = struct {
+    registers: Registers,
+    destination: mach.Endpoint,
+    deadline: u64,
+    slot: usize,
+    bypass_limit: bool,
+};
+
 const MachReceive = struct {
     slot: usize = 0,
     name: u32,
@@ -2719,11 +3025,112 @@ const SemaphoreWait = struct {
     result: ?isize = null,
 };
 
+const NamedSemaphores = struct {
+    const handle_base = 0x100000;
+    const value_max = 32767;
+    const Item = struct {
+        name: ?[31]u8,
+        value: u16,
+        mode: u16,
+        references: usize = 0,
+        waiters: usize = 0,
+    };
+
+    entries: std.ArrayList(?Item) = .empty,
+
+    fn find(self: *const NamedSemaphores, name: [31]u8) ?u32 {
+        for (self.entries.items, 0..) |item, index| {
+            if (item) |entry| if (entry.name) |key| {
+                if (std.mem.eql(u8, &name, &key)) return @intCast(index);
+            };
+        }
+        return null;
+    }
+
+    fn collect(self: *NamedSemaphores, index: u32) void {
+        const item = self.entries.items[index].?;
+        if (item.name == null and item.references == 0 and item.waiters == 0) self.entries.items[index] = null;
+    }
+
+    fn finishWait(self: *NamedSemaphores, name: u32) void {
+        const index = name;
+        self.entries.items[index].?.waiters -= 1;
+        self.collect(index);
+    }
+
+    fn duplicate(self: *NamedSemaphores, task: *const TraceState) void {
+        for (task.named_semaphore_handles.items) |handle| {
+            if (handle) |index| self.entries.items[index].?.references += 1;
+        }
+    }
+
+    fn closeAll(self: *NamedSemaphores, task: *TraceState, allocator: std.mem.Allocator) void {
+        for (task.named_semaphore_handles.items) |handle| {
+            if (handle) |index| {
+                self.entries.items[index].?.references -= 1;
+                self.collect(index);
+            }
+        }
+        task.named_semaphore_handles.deinit(allocator);
+        task.named_semaphore_handles = .empty;
+    }
+
+    fn lookup(self: *NamedSemaphores, pid: linux.pid_t, address: usize, args: [6]usize, task: *TraceState, unlink: bool, allocator: std.mem.Allocator) isize {
+        var buffer: [31]u8 = undefined;
+        const path = readGuestPath(pid, address, &buffer) catch |err|
+            return syscallError(if (err == error.Fault) .FAULT else .NAMETOOLONG);
+        if (path.len == 0) return syscallError(.INVAL);
+        var name: [31]u8 = @splat(0);
+        @memcpy(name[0..path.len], path);
+        const existing = self.find(name);
+        if (unlink) {
+            const index = existing orelse return syscallError(.NOENT);
+            self.entries.items[index].?.name = null;
+            self.collect(index);
+            return 0;
+        }
+        const create = args[1] & 0x200 != 0;
+        if (create and args[3] > value_max) return syscallError(.INVAL);
+        if (existing != null and create and args[1] & 0x800 != 0) return syscallError(.EXIST);
+        if (existing == null and !create) return syscallError(.NOENT);
+        if (existing) |index| {
+            // BSD FFLAGS maps O_RDONLY, O_WRONLY and O_RDWR to the read/write bits.
+            const access = (args[1] +% 1) & 3;
+            const requested: u16 = (if (access & 1 != 0) @as(u16, 0o400) else 0) |
+                (if (access & 2 != 0) @as(u16, 0o200) else 0);
+            if (linux.geteuid() != 0 and self.entries.items[index].?.mode & requested != requested)
+                return syscallError(.ACCES);
+        }
+        const handles = &task.named_semaphore_handles;
+        const handle = for (handles.items, 0..) |entry, index| {
+            if (entry == null) break index;
+        } else handles.items.len;
+        if (handle == handles.items.len)
+            handles.ensureUnusedCapacity(allocator, 1) catch return syscallError(.NOMEM);
+        const index = existing orelse new: {
+            const slot = for (self.entries.items, 0..) |entry, slot| {
+                if (entry == null) break slot;
+            } else self.entries.items.len;
+            if (slot > std.math.maxInt(u32)) return syscallError(.NOSPC);
+            if (slot == self.entries.items.len)
+                self.entries.append(allocator, null) catch return syscallError(.NOMEM);
+            self.entries.items[slot] = .{ .name = name, .value = @intCast(args[3]), .mode = @truncate(args[2]) };
+            break :new @as(u32, @intCast(slot));
+        };
+        const item = &self.entries.items[index].?;
+        item.references += 1;
+        if (handle == handles.items.len) handles.appendAssumeCapacity(null);
+        handles.items[handle] = index;
+        return @intCast(handle_base + handle);
+    }
+};
+
 const SpawnPlan = struct {
     const Action = struct { descriptor: u32, destination: ?u32, open: ?HostCall = null };
     const HostCall = struct { number: linux.SYS, args: [6]usize };
 
     exec_args: [6]usize = undefined,
+    signal_defaults: u32 = 0,
     signal_mask: ?linux.sigset_t = null,
     cloexec_root: ?linux.fd_t = null,
     process_group: ?u32 = null,
@@ -2944,6 +3351,10 @@ const EventSource = struct {
     const tag = @as(u64, 1) << 63;
     const note_exit: u32 = 0x80000000;
     const note_exit_status: u32 = 0x04000000;
+    const note_exit_detail: u32 = 0x02000000;
+    const note_fork: u32 = 0x40000000;
+    const note_exec: u32 = 0x20000000;
+    const lifecycle_notes = note_exit_detail | note_fork | note_exec;
     const user_filter: i16 = -10;
     const signal_filter: i16 = -6;
     const mach_filter: i16 = -8;
@@ -2959,6 +3370,10 @@ const EventSource = struct {
     filter: i16,
     report_exit_status: bool,
     exit_status: ?u32,
+    process_generation: ?u32 = null,
+    process_target: ?linux.pid_t = null,
+    process_notes: u32 = 0,
+    pending_process_notes: u32 = 0,
     user_flags: u32 = 0,
     user_value: isize = 0,
     clear: bool = false,
@@ -2976,6 +3391,24 @@ const EventSource = struct {
     }
 };
 
+fn publishProcessEvent(processes: *TraceProcesses, pid: linux.pid_t, generation: u32, note: u32, exit_status: ?u32) void {
+    var watchers = processes.valueIterator();
+    while (watchers.next()) |watcher| {
+        for (watcher.event_sources.items) |*source| {
+            if (source.process_target != pid) continue;
+            if (source.process_generation != generation) continue;
+            if (exit_status) |status| source.exit_status = status;
+            const requested = if (exit_status != null)
+                note | EventSource.note_exit_status | EventSource.note_exit_detail
+            else
+                note;
+            source.pending_process_notes |= requested & source.process_notes;
+            if (source.pending_process_notes != 0 or exit_status != null)
+                _ = triggerEventSource(source.descriptor);
+        }
+    }
+}
+
 const VnodeWatch = struct {
     const delete: u32 = 0x01;
     const write: u32 = 0x02;
@@ -2983,6 +3416,7 @@ const VnodeWatch = struct {
     const attrib: u32 = 0x08;
     const link: u32 = 0x10;
     const rename: u32 = 0x20;
+    const revoke: u32 = 0x40;
 
     file: linux.fd_t,
     notes: u32,
@@ -2991,7 +3425,7 @@ const VnodeWatch = struct {
 
     fn open(pid: linux.pid_t, root: linux.fd_t, change: DarwinEvent, out: *?VnodeWatch) isize {
         const notes = change.fflags;
-        if (notes == 0 or notes & ~@as(u32, 0x3f) != 0) return syscallError(.NOSYS);
+        if (notes == 0 or notes & ~@as(u32, 0x7f) != 0) return syscallError(.NOSYS);
         if (change.flags & 0x30 == 0) return syscallError(.NOSYS); // EV_CLEAR or EV_ONESHOT.
         const fd = std.math.cast(linux.fd_t, change.ident) orelse return syscallError(.BADF);
         const opened = openGuestDescriptor(pid, root, fd);
@@ -3010,6 +3444,9 @@ const VnodeWatch = struct {
         if (notes & write != 0 and kind == linux.S.IFDIR) mask |= linux.IN.CREATE | linux.IN.DELETE | linux.IN.MOVE;
         if (notes & (delete | attrib | link) != 0) mask |= linux.IN.ATTRIB | linux.IN.DELETE_SELF;
         if (notes & rename != 0) mask |= linux.IN.MOVE_SELF;
+        // inotify reports unmounts to every watch. A revoke-only request
+        // still needs an ordinary event in the registration mask.
+        if (mask == 0) mask = linux.IN.ATTRIB;
         const created = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
         if (linux.errno(created) != .SUCCESS) return @bitCast(created);
         const descriptor: linux.fd_t = @intCast(created);
@@ -3040,6 +3477,7 @@ const VnodeWatch = struct {
         if (mask & linux.IN.ATTRIB != 0) notes |= attrib;
         if (mask & linux.IN.MOVE_SELF != 0) notes |= rename;
         if (mask & linux.IN.DELETE_SELF != 0) notes |= delete;
+        if (mask & linux.IN.UNMOUNT != 0) notes |= revoke;
         var stat: linux.Statx = undefined;
         const queried = linux.statx(self.file, "", linux.AT.EMPTY_PATH, .{ .SIZE = true, .NLINK = true }, &stat);
         if (linux.errno(queried) == .SUCCESS) {
@@ -3083,7 +3521,19 @@ fn updateUserEvent(source: *EventSource, change: DarwinEvent) isize {
     return 0;
 }
 
-fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, session: linux.pid_t, queue_fd: linux.fd_t, queue: u64, change: DarwinEvent, mach_buffer: [2]u64, task: *TraceState, target_state: ?*const TraceState, allocator: std.mem.Allocator) isize {
+fn resolveGuestPid(processes: *const TraceProcesses, caller: *const TraceState, ident: usize) ?linux.pid_t {
+    const requested = std.math.cast(linux.pid_t, ident) orelse return null;
+    if (requested <= 0) return null;
+    if (caller.namespace_pid == null) return requested;
+    // The initial guest and its descendants share one child PID namespace.
+    var tasks = processes.iterator();
+    while (tasks.next()) |entry| {
+        if (entry.value_ptr.namespace_pid == requested) return entry.key_ptr.*;
+    }
+    return null;
+}
+
+fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, session: linux.pid_t, queue_fd: linux.fd_t, queue: u64, change: DarwinEvent, mach_buffer: [2]u64, task: *TraceState, target: ?linux.pid_t, target_state: ?*const TraceState, allocator: std.mem.Allocator) isize {
     const sources = &task.event_sources;
     var existing: ?usize = null;
     for (sources.items, 0..) |source, index| {
@@ -3097,11 +3547,12 @@ fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, s
         return 0;
     }
     const process_exit = change.filter == -5;
+    if (process_exit and target == null) return syscallError(.SRCH);
     const user = change.filter == EventSource.user_filter;
     const signal_event = change.filter == EventSource.signal_filter;
     const vnode = change.filter == EventSource.vnode_filter;
     const mach_event = change.filter == EventSource.mach_filter;
-    const allowed_flags: u16 = if (process_exit or user or signal_event or vnode) 0x35 else 0x15;
+    const allowed_flags: u16 = if (process_exit or user or signal_event or vnode or mach_event) 0x35 else 0x15;
     if (change.flags & ~allowed_flags != 0) return syscallError(.NOSYS);
     if (user and existing != null) return updateUserEvent(&sources.items[existing.?], change);
     if (change.flags & 1 == 0) return syscallError(if (user) .NOENT else .NOSYS);
@@ -3116,6 +3567,10 @@ fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, s
             return syscallError(.INVAL);
     }
     const report_exit_status = process_exit and change.fflags & EventSource.note_exit_status != 0;
+    const lifecycle = process_exit and change.fflags & EventSource.lifecycle_notes != 0;
+    if (lifecycle and change.fflags & ~(EventSource.note_exit | EventSource.note_exit_status | EventSource.lifecycle_notes) != 0)
+        return syscallError(.NOSYS);
+    if (lifecycle and (target_state == null or target_state.?.thread_group != null)) return syscallError(.SRCH);
     if (report_exit_status and target_state == null) return syscallError(.SRCH);
     sources.ensureUnusedCapacity(allocator, 1) catch return syscallError(.NOMEM);
     const opened_queue = duplicateThreadDescriptor(process, pid, queue_fd);
@@ -3123,9 +3578,11 @@ fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, s
     const host_queue: linux.fd_t = @intCast(opened_queue);
     defer _ = linux.close(host_queue);
     var watch: ?VnodeWatch = null;
-    const opened: isize = if (process_exit)
-        openProcessEvent(session, change)
-    else if (user or signal_event or mach_event)
+    const opened: isize = if (process_exit and !lifecycle) blk: {
+        var host_change = change;
+        host_change.ident = @intCast(target.?);
+        break :blk openProcessEvent(session, host_change, target_state);
+    } else if (user or signal_event or mach_event or lifecycle)
         @bitCast(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK))
     else if (vnode)
         VnodeWatch.open(pid, root, change, &watch)
@@ -3143,13 +3600,20 @@ fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, s
         .ident = change.ident,
         .descriptor = descriptor,
         .user_data = change.user_data,
-        .oneshot = process_exit or change.flags & 0x10 != 0 or (change.filter == -7 and change.fflags & 8 != 0),
+        .oneshot = (process_exit and !lifecycle) or change.flags & 0x10 != 0 or (change.filter == -7 and change.fflags & 8 != 0),
         .filter = change.filter,
         .report_exit_status = report_exit_status,
-        .exit_status = if (target_state) |target| target.exit_status else null,
+        .exit_status = if (target_state) |watched| watched.exit_status else null,
+        .process_generation = if (lifecycle) target_state.?.task_generation else null,
+        .process_target = target,
+        .process_notes = if (lifecycle) change.fflags else 0,
+        .pending_process_notes = if (lifecycle and target_state.?.exit_status != null)
+            change.fflags & (EventSource.note_exit | EventSource.note_exit_status | EventSource.note_exit_detail)
+        else
+            0,
         .user_flags = if (user) change.fflags & EventSource.user_flag_mask else 0,
         .vnode = watch,
-        .clear = vnode and change.flags & 0x20 != 0,
+        .clear = (vnode or mach_event) and change.flags & 0x20 != 0,
         .mach_options = change.fflags,
         .mach_buffer = mach_buffer,
     };
@@ -3158,6 +3622,8 @@ fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, s
         if (updated != 0) return updated;
     }
     if (mach_event and pendingMachMember(task, @intCast(change.ident)) != null)
+        _ = triggerEventSource(descriptor);
+    if (lifecycle and source.exit_status != null)
         _ = triggerEventSource(descriptor);
     var event: linux.epoll_event = .{ .events = linux.EPOLL.IN, .data = .{ .u64 = EventSource.tag | @as(u64, @intCast(descriptor)) } };
     const registered = linux.epoll_ctl(host_queue, linux.EPOLL.CTL_ADD, descriptor, &event);
@@ -3168,7 +3634,7 @@ fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, s
     return 0;
 }
 
-fn openProcessEvent(session: linux.pid_t, change: DarwinEvent) isize {
+fn openProcessEvent(session: linux.pid_t, change: DarwinEvent, tracked: ?*const TraceState) isize {
     if (change.fflags & EventSource.note_exit == 0 or
         change.fflags & ~(EventSource.note_exit | EventSource.note_exit_status) != 0)
         return syscallError(.NOSYS);
@@ -3176,7 +3642,13 @@ fn openProcessEvent(session: linux.pid_t, change: DarwinEvent) isize {
     if (target <= 0) return syscallError(.SRCH);
     const opened = linux.pidfd_open(target, 0);
     if (linux.errno(opened) != .SUCCESS) return @bitCast(opened);
-    if (!guest_process.contains(session, target)) {
+    // A spawned process is already in the trace table before its loader
+    // sets the guest name that the /proc snapshot uses to identify it.
+    const belongs_to_session = if (tracked) |state|
+        state.thread_group == null
+    else
+        guest_process.contains(session, target);
+    if (!belongs_to_session) {
         _ = linux.close(@intCast(opened));
         return syscallError(.SRCH);
     }
@@ -3195,10 +3667,11 @@ fn openTimerEvent(change: DarwinEvent) isize {
         4, 0x100 => 1, // Mach ticks are nanoseconds in Brackish.
         else => return syscallError(.INVAL),
     };
-    if (change.data < 0) return syscallError(.INVAL);
-    const duration = @max(1, std.math.mul(u64, @intCast(change.data), unit) catch return syscallError(.INVAL));
+    if (absolute and change.data < 0) return syscallError(.INVAL);
+    // XNU delivers nonpositive interval timers immediately, without repeating.
+    const duration = @max(1, std.math.mul(u64, @intCast(@max(change.data, 0)), unit) catch return syscallError(.RANGE));
     const interval: linux.timespec = .{ .sec = @intCast(duration / std.time.ns_per_s), .nsec = @intCast(duration % std.time.ns_per_s) };
-    const oneshot = absolute or change.flags & 0x10 != 0;
+    const oneshot = absolute or change.data <= 0 or change.flags & 0x10 != 0;
     const spec: linux.itimerspec = .{ .it_value = interval, .it_interval = if (oneshot) .{ .sec = 0, .nsec = 0 } else interval };
     const clock: linux.timerfd_clockid_t = if (absolute and !mach_time) .REALTIME else if (continuous) .BOOTTIME else .MONOTONIC;
     const opened_timer = linux.timerfd_create(clock, .{ .CLOEXEC = true, .NONBLOCK = true });
@@ -3252,6 +3725,24 @@ fn readableBytes(process: linux.pid_t, thread: linux.pid_t, descriptor: linux.fd
     var bytes: i32 = 0;
     const result = linux.ioctl(fd, 0x541b, @intFromPtr(&bytes)); // FIONREAD
     return if (linux.errno(result) == .SUCCESS) @max(0, bytes) else 1;
+}
+
+fn writableSocketBytes(process: linux.pid_t, thread: linux.pid_t, descriptor: linux.fd_t) isize {
+    const opened = duplicateThreadDescriptor(process, thread, descriptor);
+    if (linux.errno(opened) != .SUCCESS) return 0;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+
+    var capacity: i32 = 0;
+    var size: u32 = @sizeOf(i32);
+    const queried = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&capacity), &size);
+    if (linux.errno(queried) != .SUCCESS or size != @sizeOf(i32) or capacity <= 0) return 0;
+    var queued: i32 = 0;
+    if (linux.errno(linux.ioctl(fd, linux.SIOCOUTQ, @intFromPtr(&queued))) != .SUCCESS) return 0;
+
+    // Linux and Darwin account for send buffers differently. Use the Linux
+    // buffer size and queued bytes to estimate the space reported by EVFILT_WRITE.
+    return @max(0, @as(isize, capacity) - @max(0, queued));
 }
 
 fn closeEventDescriptor(task: *TraceState, fd: linux.fd_t) void {
@@ -3349,7 +3840,22 @@ fn finishEvents(pid: linux.pid_t, process: linux.pid_t, scratch: usize, ready: u
                             ext[1] = std.mem.readInt(u32, &size, .little);
                         }
                     }
-                    if (pendingMachMember(task, name) != null) _ = triggerEventSource(descriptor);
+                    if (source.clear) {
+                        event.flags |= 0x20; // EV_CLEAR.
+                    } else if (pendingMachMember(task, name) != null) {
+                        _ = triggerEventSource(descriptor);
+                    }
+                } else if (source.process_generation != null) {
+                    var counter: u64 = undefined;
+                    if (linux.read(descriptor, std.mem.asBytes(&counter), @sizeOf(u64)) != @sizeOf(u64)) break;
+                    event.fflags = source.pending_process_notes;
+                    source.pending_process_notes = 0;
+                    event.flags |= 0x20; // EV_CLEAR.
+                    if (source.exit_status) |status| {
+                        event.flags |= 0x8010; // EV_EOF | EV_ONESHOT.
+                        source.oneshot = true;
+                        if (source.report_exit_status) event.data = status;
+                    }
                 } else if (source.filter == -5) {
                     event.flags |= 0x8000; // EV_EOF.
                     event.fflags = EventSource.note_exit;
@@ -3385,20 +3891,26 @@ fn finishEvents(pid: linux.pid_t, process: linux.pid_t, scratch: usize, ready: u
         }
         const descriptor = host.data.fd;
         const entry = &entries[EventRegistration.find(entries, queue, descriptor) orelse continue];
-        const eof = host.events & linux.EPOLL.HUP != 0;
+        const hangup = host.events & linux.EPOLL.HUP != 0;
         const error_ready = host.events & linux.EPOLL.ERR != 0;
         const directions = [_]struct { filter: i16, mask: u32, user: ?EventRegistration.Direction }{
-            .{ .filter = -1, .mask = linux.EPOLL.IN, .user = entry.read },
+            .{ .filter = -1, .mask = linux.EPOLL.IN | linux.EPOLL.RDHUP, .user = entry.read },
             .{ .filter = -2, .mask = linux.EPOLL.OUT, .user = entry.write },
         };
         for (directions) |direction| {
             const registration = direction.user orelse continue;
+            const eof = hangup or (direction.filter == -1 and host.events & linux.EPOLL.RDHUP != 0);
             if (!eof and !error_ready and host.events & direction.mask == 0) continue;
             const event: DarwinEvent = .{
                 .ident = @intCast(descriptor),
                 .filter = direction.filter,
                 .flags = registration.flags | (if (eof or error_ready) @as(u16, 0x8000) else 0),
-                .data = if (direction.filter == -1) readableBytes(process, pid, descriptor) else 0,
+                .data = if (direction.filter == -1)
+                    readableBytes(process, pid, descriptor)
+                else if (!eof and !error_ready)
+                    writableSocketBytes(process, pid, descriptor)
+                else
+                    0,
                 .user_data = registration.user_data,
             };
             if (!writeEvent(pid, args[3], count, &event, format)) return syscallError(.FAULT);
@@ -3501,7 +4013,8 @@ fn prepareSocketAddress(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, arg
             null;
         state.connecting_session_socket = std.mem.eql(u8, socket_name, overlay.guest_wayland_name) or
             (if (wayland_number) |index| index < 32 else false) or
-            std.mem.eql(u8, relative_path, "var/run/mDNSResponder");
+            std.mem.eql(u8, relative_path, "var/run/mDNSResponder") or
+            std.mem.eql(u8, relative_path, "var/tmp/launchd/sock");
     }
     if (binding) {
         input[0] = @intCast(size);
@@ -3617,7 +4130,14 @@ fn bindPinnedUnixSocket(pid: linux.pid_t, group: linux.pid_t, guest_fd: linux.fd
     return @bitCast(result);
 }
 
-fn connectPinnedUnixSocket(pid: linux.pid_t, group: linux.pid_t, guest_fd: linux.fd_t, target: linux.fd_t, session_socket: bool) ?isize {
+fn socketCookie(fd: linux.fd_t) ?u64 {
+    var cookie: u64 = undefined;
+    var size: linux.socklen_t = @sizeOf(u64);
+    const result = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.COOKIE, std.mem.asBytes(&cookie), &size);
+    return if (linux.errno(result) == .SUCCESS and size == @sizeOf(u64)) cookie else null;
+}
+
+fn connectPinnedUnixSocket(pid: linux.pid_t, group: linux.pid_t, guest_fd: linux.fd_t, target: linux.fd_t, session_socket: bool, authorized: ?*?u64) ?isize {
     const duplicated = duplicateThreadDescriptor(group, pid, guest_fd);
     if (linux.errno(duplicated) != .SUCCESS) return null;
     const fd: linux.fd_t = @intCast(duplicated);
@@ -3638,7 +4158,11 @@ fn connectPinnedUnixSocket(pid: linux.pid_t, group: linux.pid_t, guest_fd: linux
     var address: linux.sockaddr.un = .{ .path = @splat(0) };
     const path = std.fmt.bufPrintSentinel(&address.path, "/proc/self/fd/{d}", .{target}, 0) catch unreachable;
     const length: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1);
-    return @bitCast(linux.connect(fd, @ptrCast(&address), length));
+    const result = linux.connect(fd, @ptrCast(&address), length);
+    if (result == 0 and kind == linux.SOCK.STREAM) {
+        if (authorized) |cookie| cookie.* = socketCookie(fd);
+    }
+    return @bitCast(result);
 }
 
 fn prepareSocketAddressOutput(pid: linux.pid_t, scratch: usize, address: usize, length: usize) bool {
@@ -3711,6 +4235,83 @@ const max_socket_rights = 253;
 const socket_control_offset = @sizeOf(linux.msghdr);
 const socket_message_address_offset = socket_control_offset + linux_control_header + max_socket_rights * 4;
 
+fn readSocketRights(pid: linux.pid_t, message: DarwinSocketMessage, descriptors: *[max_socket_rights]linux.fd_t) error{ Fault, Invalid, Unsupported }![]linux.fd_t {
+    const length = message.control_len;
+    if (length == 0) return descriptors[0..0];
+    if (length < darwin_control_header + 4 or length > darwin_control_header + max_socket_rights * 4 or length % 4 != 0) return error.Invalid;
+    var header: [darwin_control_header]u8 = undefined;
+    if (!readGuest(pid, message.control, &header)) return error.Fault;
+    if (std.mem.readInt(u32, header[0..4], .little) != length) return error.Invalid;
+    if (std.mem.readInt(u32, header[4..8], .little) != 0xffff or std.mem.readInt(u32, header[8..12], .little) != 1) return error.Unsupported;
+    const data = std.math.add(usize, message.control, darwin_control_header) catch return error.Fault;
+    const rights = descriptors[0 .. (length - darwin_control_header) / 4];
+    if (!readGuest(pid, data, std.mem.sliceAsBytes(rights))) return error.Fault;
+    return rights;
+}
+
+fn sendAuthorizedUnixMessage(pid: linux.pid_t, group: linux.pid_t, root: linux.fd_t, guest_fd: linux.fd_t, flags: u32, message: DarwinSocketMessage, task: *const TraceState) isize {
+    // Keep the header and ancillary data in the tracer. A guest thread
+    // cannot substitute a destination or descriptor after validation.
+    if (message.name != 0 or message.name_len != 0) return syscallError(.PERM);
+    const opened = duplicateThreadDescriptor(group, pid, guest_fd);
+    if (linux.errno(opened) != .SUCCESS) return @bitCast(opened);
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    const cookie = socketCookie(fd) orelse return syscallError(.PERM);
+    if (!task.authorized_unix_streams.contains(cookie)) return syscallError(.PERM);
+
+    var vectors: [64]std.posix.iovec = undefined;
+    if (message.vector_count < 0 or message.vector_count > vectors.len) return syscallError(.MSGSIZE);
+    const input = vectors[0..@intCast(message.vector_count)];
+    if (input.len != 0 and !readGuest(pid, message.vectors, std.mem.sliceAsBytes(input))) return syscallError(.FAULT);
+    var length: usize = 0;
+    for (input) |vector| {
+        if (vector.len > 65536 - length) return syscallError(.MSGSIZE);
+        length += vector.len;
+    }
+    const allocator = std.heap.page_allocator;
+    const payload = allocator.alloc(u8, length) catch return syscallError(.NOMEM);
+    defer allocator.free(payload);
+    var end: usize = 0;
+    for (input) |vector| {
+        if (vector.len != 0 and !readGuest(pid, @intFromPtr(vector.base), payload[end..][0..vector.len])) return syscallError(.FAULT);
+        end += vector.len;
+    }
+    var guest_rights: [max_socket_rights]linux.fd_t = undefined;
+    const rights = readSocketRights(pid, message, &guest_rights) catch |err| return syscallError(switch (err) {
+        error.Fault => .FAULT,
+        error.Invalid => .INVAL,
+        error.Unsupported => .OPNOTSUPP,
+    });
+    var control: [linux_control_header + max_socket_rights * 4]u8 align(8) = @splat(0);
+    var host_rights: [max_socket_rights]linux.fd_t = undefined;
+    var count: usize = 0;
+    defer for (host_rights[0..count]) |right| {
+        _ = linux.close(right);
+    };
+    for (rights) |right| {
+        if (right < 0 or right == root) return syscallError(.BADF);
+        const duplicate = duplicateThreadDescriptor(group, pid, right);
+        if (linux.errno(duplicate) != .SUCCESS) return @bitCast(duplicate);
+        host_rights[count] = @intCast(duplicate);
+        count += 1;
+    }
+    const control_len = if (count == 0) 0 else linux_control_header + count * 4;
+    if (control_len != 0) {
+        std.mem.writeInt(u64, control[0..8], control_len, .little);
+        std.mem.writeInt(u32, control[8..12], linux.SOL.SOCKET, .little);
+        std.mem.writeInt(u32, control[12..16], 1, .little); // SCM_RIGHTS
+        @memcpy(control[linux_control_header..control_len], std.mem.sliceAsBytes(host_rights[0..count]));
+    }
+    const vector: std.posix.iovec_const = .{ .base = payload.ptr, .len = payload.len };
+    var header = std.mem.zeroes(linux.msghdr_const);
+    header.iov = @ptrCast(&vector);
+    header.iovlen = 1;
+    header.control = &control;
+    header.controllen = control_len;
+    return @bitCast(linux.sendmsg(fd, &header, flags | linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL));
+}
+
 fn prepareSocketControl(pid: linux.pid_t, root: linux.fd_t, scratch: usize, message: DarwinSocketMessage, sending: bool) error{ Fault, Invalid, Unsupported, BadDescriptor }!usize {
     if (message.control_len == 0) return 0;
     var control: [linux_control_header + max_socket_rights * 4]u8 = @splat(0);
@@ -3720,19 +4321,12 @@ fn prepareSocketControl(pid: linux.pid_t, root: linux.fd_t, scratch: usize, mess
         if (!readGuest(pid, message.control, control[0..length]) or !writeGuest(pid, message.control, control[0..length])) return error.Fault;
         return linux_control_header + (length - darwin_control_header) / 4 * 4;
     }
-    const length = message.control_len;
-    if (length < darwin_control_header + 4 or length > darwin_control_header + max_socket_rights * 4 or length % 4 != 0) return error.Invalid;
-    var header: [darwin_control_header]u8 = undefined;
-    if (!readGuest(pid, message.control, &header)) return error.Fault;
-    if (std.mem.readInt(u32, header[0..4], .little) != length) return error.Invalid;
-    if (std.mem.readInt(u32, header[4..8], .little) != 0xffff or std.mem.readInt(u32, header[8..12], .little) != 1) return error.Unsupported;
-    const linux_length = length + linux_control_header - darwin_control_header;
-    const data = std.math.add(usize, message.control, darwin_control_header) catch return error.Fault;
-    const descriptors = control[linux_control_header..linux_length];
-    if (!readGuest(pid, data, descriptors)) return error.Fault;
-    for (0..descriptors.len / 4) |index| {
-        if (std.mem.readInt(i32, descriptors[index * 4 ..][0..4], .little) == root) return error.BadDescriptor;
-    }
+    var guest_rights: [max_socket_rights]linux.fd_t = undefined;
+    const rights = try readSocketRights(pid, message, &guest_rights);
+    for (rights) |right| if (right == root) return error.BadDescriptor;
+    const descriptors = std.mem.sliceAsBytes(rights);
+    const linux_length = linux_control_header + descriptors.len;
+    @memcpy(control[linux_control_header..linux_length], descriptors);
     std.mem.writeInt(u64, control[0..8], linux_length, .little);
     std.mem.writeInt(u32, control[8..12], 1, .little); // Linux SOL_SOCKET
     std.mem.writeInt(u32, control[12..16], 1, .little); // SCM_RIGHTS
@@ -4161,7 +4755,7 @@ fn supportsMachReceiveEvent(flags: u32) bool {
 }
 
 fn takeWorkqueueMachEvent(pid: linux.pid_t, task: *TraceState, event_address: usize) ?DarwinEventQos {
-    for (&task.workqueue.mach_events) |*slot| {
+    for (task.workqueue.mach_events.items) |*slot| {
         const source = if (slot.*) |*entry| entry else continue;
         if (!source.enabled) continue;
         if (!task.local_ports.contains(@intCast(source.event.ident))) {
@@ -4213,15 +4807,20 @@ fn drainWorkloop(pid: linux.pid_t, process: linux.pid_t, servicing_port: u32, ta
     var count: usize = 0;
     var used: usize = 0;
 
-    for (&task.workqueue.reads) |*slot| {
+    const source_count = task.workqueue.descriptor_sources.items.len;
+    const first_source = task.workqueue.next_descriptor_source;
+    for (0..source_count) |offset| {
         if (count == args[4]) break;
+        const index = (first_source + offset) % source_count;
+        const slot = &task.workqueue.descriptor_sources.items[index];
         const source = if (slot.*) |*entry| entry else continue;
         if (source.workloop != id) continue;
         const event = source.take(process, pid) orelse continue;
         if (!writeGuest(pid, args[3] +% count * @sizeOf(DarwinEventQos), std.mem.asBytes(&event))) return syscallError(.FAULT);
+        task.workqueue.next_descriptor_source = (index + 1) % source_count;
         count += 1;
     }
-    for (&task.workqueue.workloops) |*slot| {
+    for (task.workqueue.workloops.items) |*slot| {
         if (count == args[4]) break;
         const source = if (slot.*) |*entry| entry else continue;
         if (!source.enabled or source.id != id) continue;
@@ -4271,7 +4870,7 @@ fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch_slo
                 break;
             }
         }
-        if (ready == null) for (&group.workqueue.timers) |*slot| {
+        if (ready == null) for (group.workqueue.timers.items) |*slot| {
             const timer = slot.* orelse continue;
             var count: u64 = 0;
             if (linux.read(timer.fd, @ptrCast(&count), @sizeOf(u64)) != @sizeOf(u64)) continue;
@@ -4286,7 +4885,9 @@ fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch_slo
             break;
         };
         var workloop_id: ?u64 = null;
-        if (ready == null) for (&group.workqueue.reads) |*slot| {
+        if (ready == null) for (0..group.workqueue.descriptor_sources.items.len) |offset| {
+            const index = (group.workqueue.next_descriptor_source + offset) % group.workqueue.descriptor_sources.items.len;
+            const slot = &group.workqueue.descriptor_sources.items[index];
             const source = if (slot.*) |*value| value else continue;
             if (source.workloop) |id| {
                 if (group.workqueue.hasSynchronousOwner(entry.key_ptr.*, id, 0)) continue;
@@ -4298,16 +4899,18 @@ fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch_slo
             }
             ready = source.take(worker.thread_group.?, entry.key_ptr.*) orelse continue;
             workloop_id = source.workloop;
+            // A socket can stay ready after delivery. Give other sources a turn.
+            group.workqueue.next_descriptor_source = (index + 1) % group.workqueue.descriptor_sources.items.len;
             break;
         };
         if (ready == null) {
             ready = takeWorkqueueMachEvent(entry.key_ptr.*, group, worker.workqueue_worker.?.args[4]);
             if (ready) |event| {
-                if (event.fflags == mach.receive_too_large or group.no_senders_queue_full)
-                    deliverNoSenders(processes, mach_words);
+                if (event.fflags == mach.receive_too_large or group.notification_queue_full)
+                    deliverPortNotifications(processes, mach_words);
             }
         }
-        if (ready == null) for (&group.workqueue.workloops) |*slot| {
+        if (ready == null) for (group.workqueue.workloops.items) |*slot| {
             const source = if (slot.*) |*value| value else continue;
             if (!source.enabled) continue;
             const id = source.id orelse {
@@ -4341,8 +4944,8 @@ fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch_slo
                 }
                 if (source.event.fflags != 0) {
                     const event = receiveWorkqueueMachEvent(entry.key_ptr.*, group, worker.workqueue_worker.?.args[4], source.event) orelse continue;
-                    if (event.fflags == mach.receive_too_large or group.no_senders_queue_full)
-                        deliverNoSenders(processes, mach_words);
+                    if (event.fflags == mach.receive_too_large or group.notification_queue_full)
+                        deliverPortNotifications(processes, mach_words);
                     if (event.flags & 0x80 != 0) source.enabled = false;
                     workloop_id = source.id;
                     ready = event;
@@ -4406,14 +5009,29 @@ const TraceStopNotification = struct {
     }
 };
 
-fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification) !?linux.pid_t {
+fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, stops_since_scan: *u8) !?linux.pid_t {
     // __WALL includes ptrace stops. __WNOTHREAD keeps the wait local to
     // this host thread when the library is used concurrently.
     // While an event worker is parked at syscall exit, check its event sources
     // between ptrace stops so it can run even when the guest is idle.
+    const trace_wait_flags = 0x60000000;
     while (true) {
+        // Drain a bounded batch of queued stops before scanning all workers.
+        // Scan immediately when the queue empties, before blocking.
+        if (stops_since_scan.* < 16) {
+            const queued = linux.waitpid(-1, status, trace_wait_flags | 1);
+            switch (linux.errno(queued)) {
+                .SUCCESS => if (queued != 0) {
+                    stops_since_scan.* += 1;
+                    return @intCast(queued);
+                },
+                .INTR => continue,
+                else => return error.WaitFailed,
+            }
+        }
+        stops_since_scan.* = 0;
         const parked = try serviceWorkqueueSources(processes, mach_words);
-        const result = linux.waitpid(-1, status, 0x60000000 | @as(u32, if (parked or deadline != null) 1 else 0));
+        const result = linux.waitpid(-1, status, trace_wait_flags | @as(u32, if (parked or deadline != null) 1 else 0));
         switch (linux.errno(result)) {
             .SUCCESS => {
                 if (result != 0) return @intCast(result);
@@ -4482,7 +5100,7 @@ const GuestService = struct {
     name: []const u8,
 };
 
-fn serviceForTask(services: *const [3]?GuestService, task: linux.pid_t) ?GuestService {
+fn serviceForTask(services: []const ?GuestService, task: linux.pid_t) ?GuestService {
     for (services) |item| {
         const service = item orelse continue;
         if (service.pid == task) return service;
@@ -4572,7 +5190,31 @@ fn drainKernelLog(fd: ?linux.fd_t, log: *sysctl.KernelMessages) void {
     }
 }
 
-pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, session: linux.pid_t, executable: []const u8, cwd: []const u8, wayland_socket: ?linux.fd_t, close_after_fork: *?linux.fd_t, startup_pid_pipe: ?linux.fd_t, exec_policy_mask: u8, exec_mach_wire: []const u8, exec_profile_wire: []const u8, has_audio: bool, start_services: bool, dedicated_tracer: bool, framebuffer_session: ?Framebuffer.Session, private_ipc: bool) !Exit {
+fn configdIdentity(root: linux.fd_t) ?[32]u8 {
+    const how: filesystem.OpenHow = .init(.{ .CLOEXEC = true, .NONBLOCK = true });
+    const file = how.open(root, configd_path);
+    if (linux.errno(file) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(file);
+    defer _ = linux.close(fd);
+    var stat: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &stat)) != .SUCCESS or
+        stat.mode & linux.S.IFMT != linux.S.IFREG or stat.size == 0) return null;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var buffer: [8192]u8 = undefined;
+    var remaining = stat.size;
+    while (remaining != 0) {
+        const count = linux.read(fd, &buffer, @min(buffer.len, remaining));
+        if (linux.errno(count) == .INTR) continue;
+        if (linux.errno(count) != .SUCCESS or count == 0) return null;
+        hash.update(buffer[0..count]);
+        remaining -= count;
+    }
+    var identity: [32]u8 = undefined;
+    hash.final(&identity);
+    return identity;
+}
+
+pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, session: linux.pid_t, executable: []const u8, initial_identity: [32]u8, cwd: []const u8, wayland_socket: ?linux.fd_t, close_after_fork: *?linux.fd_t, startup_pid_pipe: ?linux.fd_t, exec_policy_mask: u8, exec_mach_wire: []const u8, exec_profile_wire: []const u8, has_audio: bool, start_services: bool, dedicated_tracer: bool, framebuffer_session: ?Framebuffer.Session, private_ipc: bool, keychain_host: ?SecretService.Host) !Exit {
     var profiles = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer profiles.deinit();
     const initial_policy = try GuestSandbox.restore(exec_policy_mask, exec_mach_wire, exec_profile_wire, profiles.allocator());
@@ -4580,7 +5222,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     // still needs a listener, which fork and exec preserve from this bootstrap.
     const use_descriptor_listener = arm;
     const topology = cpu.Topology.detect();
-    const dri_minor = guestAsahiMinor(root_fd);
+    var gpu_storage: [128]filesystem.RenderDevice = undefined;
+    const gpu_devices = guestRenderDevices(root_fd, &gpu_storage);
     const memory = try TraceMemory.init(scratch_slots);
     defer memory.deinit();
     const scratch_size = TraceMemory.scratchSize();
@@ -4599,11 +5242,17 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     };
     var gate: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&gate, .{ .CLOEXEC = true })) != .SUCCESS) return error.GuestStartupFailed;
-    const fork_result = linux.fork();
+    const starts_launchd = std.mem.eql(u8, executable, "/sbin/launchd");
+    const configd_identity = if (starts_launchd) configdIdentity(root_fd) else null;
+    // Keep the tracer in the host namespace and let launchd own guest PID 1.
+    const fork_result = if (starts_launchd)
+        linux.clone2(linux.CLONE.NEWPID | @backingInt(linux.SIG.CHLD), 0)
+    else
+        linux.fork();
     if (linux.errno(fork_result) != .SUCCESS) {
         _ = linux.close(gate[0]);
         _ = linux.close(gate[1]);
-        return error.ForkFailed;
+        return if (starts_launchd) error.PidNamespaceCreationFailed else error.ForkFailed;
     }
     if (fork_result != 0) {
         if (close_after_fork.*) |fd| _ = linux.close(fd);
@@ -4691,20 +5340,27 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var processes: TraceProcesses = .empty;
     var next_sandbox_id: u64 = 1;
     var next_thread_port: u32 = thread_port_base;
+    var next_task_generation: u32 = 1;
     var bootstrap: BootstrapRegistry = .empty;
     var semaphore_sequence: u64 = 0;
+    var named_semaphores: NamedSemaphores = .{};
     var signal_frames: std.AutoHashMapUnmanaged(linux.pid_t, std.ArrayList(GuestSignalFrame)) = .empty;
     var fatal_child_signals: std.AutoHashMapUnmanaged(linux.pid_t, u8) = .empty;
     var unix_bindings: std.ArrayList(UnixBinding) = .empty;
     var socket_signal_options: SocketSignalOptions = .empty;
-    var services: [3]?GuestService = @splat(null);
+    var services: [5]?GuestService = @splat(null);
     var config_initial_exec = true;
     var config_pid: ?linux.pid_t = null;
+    var notify_initial_exec = true;
+    var notify_pid: ?linux.pid_t = null;
     defer for (services) |item| {
         if (item) |service| _ = linux.close(service.log);
     };
     var kernel_log = sysctl.KernelMessages.init();
     const allocator = std.heap.page_allocator;
+    defer named_semaphores.entries.deinit(allocator);
+    var keychain_job: KeychainJob = .{};
+    defer if (keychain_host) |host| keychain_job.cancel(host.io);
     defer processes.deinit(allocator);
     defer {
         var names = bootstrap.keyIterator();
@@ -4725,16 +5381,22 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     defer {
         var states = processes.valueIterator();
         while (states.next()) |state| {
+            state.named_semaphore_handles.deinit(allocator);
             if (state.loader_exec) |phase| if (phase == .waiting) phase.waiting.deinit();
-            state.workqueue.closeSources();
+            state.workqueue.closeSources(allocator);
             if (state.socket_path_fd) |fd| _ = linux.close(fd);
             state.event_queues.deinit(allocator);
+            state.guarded_descriptors.deinit(allocator);
+            state.authorized_unix_streams.deinit(allocator);
+            state.fork_descriptor_closes.deinit(allocator);
             state.event_registrations.deinit(allocator);
             for (state.event_sources.items) |source| source.deinit();
             state.event_sources.deinit(allocator);
             deinitMachMemory(state, allocator);
+            RegisteredPort.release(state.registered_ports);
             deinitLocalPorts(state, allocator);
             state.port_memberships.deinit(allocator);
+            if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
         }
         var children = processes.keyIterator();
@@ -4759,32 +5421,44 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         }
     }
     try processes.put(allocator, main_pid, .{
+        .executable_identity = initial_identity,
         .working_directory = try WorkingDirectory.init(cwd),
         .guest_sandbox = initial_policy,
+        .task_generation = next_task_generation,
+        .namespace_pid = guest_process.nestedPid(main_pid),
+        .guest_init = starts_launchd,
     });
     const trust_agent = linux.geteuid() != 0;
     const trust_name = if (trust_agent) "com.apple.trustd.agent" else "com.apple.trustd";
     const service_directory = try WorkingDirectory.init("/");
-    if (start_services and initial_policy == null) {
+    if (start_services and initial_policy == null and !starts_launchd) {
         try processes.ensureUnusedCapacity(allocator, services.len);
+        if (!std.mem.eql(u8, executable, notifyd_path))
+            services[4] = startGuestService(root_fd, session, memory.wake_fd, notifyd_path, notifyd_service, &.{});
         if (has_audio and !std.mem.eql(u8, executable, coreaudiod_path))
             services[0] = startGuestService(root_fd, session, memory.wake_fd, coreaudiod_path, coreaudio_service, &.{});
         if (!std.mem.eql(u8, executable, configd_path))
             services[1] = startGuestService(root_fd, session, memory.wake_fd, configd_path, configd_service, &.{ "-b", "-d" });
         if (!std.mem.eql(u8, executable, trustd_path))
             services[2] = startGuestService(root_fd, session, memory.wake_fd, trustd_path, trust_name, if (trust_agent) &.{"--agent"} else &.{});
+        if (!std.mem.eql(u8, executable, secd_path))
+            services[3] = startGuestService(root_fd, session, memory.wake_fd, secd_path, secd_service, &.{});
     }
     for (services) |item| {
         const daemon = item orelse continue;
-        processes.putAssumeCapacity(daemon.pid, .{ .working_directory = service_directory });
+        next_task_generation += 1;
+        processes.putAssumeCapacity(daemon.pid, .{ .working_directory = service_directory, .task_generation = next_task_generation });
     }
     if (services[1]) |service| config_pid = service.pid;
+    if (services[4]) |service| notify_pid = service.pid;
     var service_deadline: ?u64 = monotonicTicks() +| 2 * std.time.ns_per_s;
     // SIGCHLD can be delivered to a sibling host thread in embedded callers.
     const notification = if (dedicated_tracer) TraceStopNotification.init() else null;
     defer if (notification) |stop| stop.deinit();
     var parked_memory_stops: usize = 0;
+    var stops_since_workqueue_scan: u8 = 0;
     trace_events: while (true) {
+        if (keychain_host) |host| keychain_job.deliver(host.io, &processes, mach_wake_words, &kernel_log);
         if (service_deadline) |deadline| {
             const ready = for (services) |item| {
                 const service = item orelse continue;
@@ -4797,7 +5471,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         }
         var raw_status: i32 = undefined;
         const ready = if (parked_memory_stops != 0) readyMemoryStop(&processes, &raw_status) else null;
-        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, service_deadline, notification)) orelse continue;
+        const trace_deadline = if (keychain_job.future != null)
+            @min(service_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 10 * std.time.ns_per_ms)
+        else
+            service_deadline;
+        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, &stops_since_workqueue_scan)) orelse continue;
         const status: u32 = @bitCast(raw_status);
         const state = processes.getPtr(stopped_pid) orelse {
             // The automatically attached child can report its initial stop
@@ -4814,7 +5492,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         const scratch_address = scratch_base + state.scratch_slot * scratch_size;
         const signal: u8 = @truncate(status);
         if (signal != 0x7f) {
+            named_semaphores.closeAll(state, allocator);
+            if (state.semaphore_wait) |waiter| {
+                if (waiter.endpoint.task == 0) named_semaphores.finishWait(waiter.endpoint.name);
+            }
             if (config_pid == stopped_pid) config_pid = null;
+            if (notify_pid == stopped_pid) notify_pid = null;
             for (&services) |*item| {
                 const daemon = item.* orelse continue;
                 if (daemon.pid != stopped_pid) continue;
@@ -4829,15 +5512,20 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (entry.value_ptr.semaphore_count != null)
                     _ = wakeSemaphoreWaiters(&processes, wake_words, .{ .task = stopped_pid, .name = entry.key_ptr.* }, 37, true, false);
             }
-            state.workqueue.closeSources();
+            state.workqueue.closeSources(allocator);
             if (state.socket_path_fd) |fd| _ = linux.close(fd);
             state.event_queues.deinit(allocator);
+            state.guarded_descriptors.deinit(allocator);
+            state.authorized_unix_streams.deinit(allocator);
+            state.fork_descriptor_closes.deinit(allocator);
             state.event_registrations.deinit(allocator);
             for (state.event_sources.items) |source| source.deinit();
             state.event_sources.deinit(allocator);
             deinitMachMemory(state, allocator);
+            RegisteredPort.release(state.registered_ports);
             deinitLocalPorts(state, allocator);
             state.port_memberships.deinit(allocator);
+            if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
             if (signal_frames.fetchRemove(stopped_pid)) |removed| {
                 var stack = removed.value;
@@ -4845,7 +5533,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             }
             if (state.thread_group == null) removeBootstrapServices(&bootstrap, allocator, stopped_pid);
             _ = processes.remove(stopped_pid);
-            deliverNoSenders(&processes, mach_wake_words);
+            deliverPortNotifications(&processes, mach_wake_words);
             if (stopped_pid == main_pid) {
                 child_alive = false;
                 if (fatal_child_signals.get(main_pid)) |fatal| return .{ .signaled = fatal };
@@ -4879,13 +5567,14 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             // reports its final wait status after the remaining threads exit.
             if (state.thread_group != null or !state.terminating_thread) {
                 state.exit_status = exit_status;
+                publishProcessEvent(&processes, stopped_pid, state.task_generation, EventSource.note_exit, exit_status);
                 var watchers = processes.valueIterator();
                 while (watchers.next()) |watcher| {
                     for (watcher.event_sources.items) |*source| {
-                        if (source.report_exit_status and source.ident == @as(usize, @intCast(stopped_pid)) and source.exit_status == null)
+                        if (source.process_generation == null and source.report_exit_status and source.process_target == stopped_pid and source.exit_status == null)
                             source.exit_status = exit_status;
                     }
-                    for (&watcher.workqueue.workloops) |*slot| {
+                    for (watcher.workqueue.workloops.items) |*slot| {
                         const source = if (slot.*) |*entry| entry else continue;
                         if (source.process_fd != null and source.event.ident == @as(usize, @intCast(stopped_pid)))
                             source.exit_status = exit_status;
@@ -4937,12 +5626,26 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         if (status >> 16 == ptrace.EVENT.FORK) {
             var new_pid: usize = 0;
             request(ptrace.GETEVENTMSG, stopped_pid, 0, @intFromPtr(&new_pid)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+            const parent = state.thread_group orelse stopped_pid;
+            publishProcessEvent(&processes, parent, task_state.task_generation, EventSource.note_fork, null);
             var child_state = state.*;
+            child_state.named_semaphore_handles = try task_state.named_semaphore_handles.clone(allocator);
+            errdefer child_state.named_semaphore_handles.deinit(allocator);
             child_state.spawned_exec = if (state.spawn) |spawn| spawn.plan else null;
             child_state.spawn = null;
             child_state.socket_path_fd = null;
+            child_state.unix_connect_retry = null;
             child_state.pending_socket_bind = null;
             child_state.event_queues = .empty;
+            child_state.guarded_descriptors = .empty;
+            child_state.authorized_unix_streams = .empty;
+            child_state.descriptor_guard_change = null;
+            child_state.fork_descriptor_closes = .empty;
+            child_state.fork_close_registers = null;
+            child_state.fork_close_started = false;
+            errdefer child_state.fork_descriptor_closes.deinit(allocator);
+            var guarded = task_state.guarded_descriptors.keyIterator();
+            while (guarded.next()) |fd| try child_state.fork_descriptor_closes.append(allocator, fd.*);
             child_state.next_event_queue = 0;
             child_state.event_registrations = .empty;
             child_state.event_sources = .empty;
@@ -4954,6 +5657,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.vm_cursor = task_state.vm_cursor;
             child_state.working_directory = task_state.working_directory;
             child_state.signal_actions = task_state.signal_actions;
+            if (child_state.spawned_exec) |plan| {
+                for (child_state.signal_actions[1..], 0..) |*action, bit| {
+                    if (plan.signal_defaults & (@as(u32, 1) << @intCast(bit)) != 0)
+                        action.* = .{};
+                }
+            }
             child_state.guest_sandbox = task_state.guest_sandbox;
             child_state.semaphore_wait = null;
             child_state.memory_entries = .empty;
@@ -4961,13 +5670,25 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.backing_map = null;
             child_state.memory_call = null;
             child_state.local_ports = .empty;
-            child_state.has_no_senders_watch = false;
-            child_state.no_senders_queue_full = false;
+            child_state.has_port_notification_watch = false;
+            child_state.notification_queue_full = false;
             child_state.clock_port = null;
             child_state.host_port_refs = 0;
+            child_state.task_port_refs = 1;
+            child_state.task_category = 0;
+            next_task_generation = std.math.add(u32, next_task_generation, 1) catch return error.GuestTaskPortExhausted;
+            child_state.task_generation = next_task_generation;
+            child_state.audit_pid_version = 0;
             child_state.thread_port_refs = 0;
             child_state.thread_port_name = mach.thread_port;
-            child_state.bootstrap_port = null;
+            child_state.bootstrap_port = task_state.bootstrap_port;
+            child_state.exception_port_metadata = task_state.exception_port_metadata;
+            child_state.registered_ports = @splat(.none);
+            errdefer RegisteredPort.release(child_state.registered_ports);
+            for (task_state.registered_ports, &child_state.registered_ports) |port, *inherited| {
+                inherited.* = try port.duplicate();
+                if (inherited.* == .memory) inherited.memory.name = 0;
+            }
             child_state.port_memberships = .empty;
             child_state.mach_mappings = .empty;
             errdefer MachMapping.deinit(&child_state.mach_mappings, allocator);
@@ -4977,14 +5698,19 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (mapping.backing) |backing| backing.refs += 1;
             }
             const child: linux.pid_t = @intCast(new_pid);
+            child_state.guest_init = false;
+            child_state.namespace_pid = if (task_state.namespace_pid != null) guest_process.nestedPid(child) else null;
             _ = fatal_child_signals.remove(child);
             const stopped_early = processes.contains(child);
             if (stopped_early) {
-                try startForkChild(child, child_state.spawned_exec);
+                try startForkChild(child, &child_state);
                 child_state.newborn = false;
             }
             try processes.put(allocator, child, child_state);
+            named_semaphores.duplicate(&child_state);
+            child_state.named_semaphore_handles = .empty;
             child_state.mach_mappings = .empty;
+            child_state.registered_ports = @splat(.none);
             request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             continue;
         }
@@ -4994,7 +5720,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (state.new_thread) |launch| {
                     startPthread(stopped_pid, state.thread_port_name, launch) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     state.new_thread = null;
-                } else try startForkChild(stopped_pid, state.spawned_exec);
+                } else try startForkChild(stopped_pid, state);
                 state.newborn = false;
             } else if (isJobStop(@fromBackingInt(@as(u32, stop_signal)))) {
                 // Keep the process group stopped, but let the kernel wake
@@ -5012,6 +5738,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     if (!config_initial_exec) config_pid = null;
                     config_initial_exec = false;
                 }
+                if (notify_pid == stopped_pid) {
+                    if (!notify_initial_exec) notify_pid = null;
+                    notify_initial_exec = false;
+                }
                 // Re-entry runs native launcher code. Verify the kernel's
                 // post-exec image and control arguments before releasing it.
                 const mask = if (task_state.guest_sandbox) |policy| policy.execMask() else 0;
@@ -5028,6 +5758,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     continue;
                 }
                 removeBootstrapServices(&bootstrap, allocator, stopped_pid);
+                named_semaphores.closeAll(state, allocator);
                 var former_tid: usize = 0;
                 try request(ptrace.GETEVENTMSG, stopped_pid, 0, @intFromPtr(&former_tid));
                 const needs_new_listener = if (task_state.guest_sandbox) |policy|
@@ -5073,7 +5804,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     exec_handoff.enter => if (phase == .mapped) {
                         var path: [linux.PATH_MAX]u8 = undefined;
                         const working = try readGuestPath(stopped_pid, native.data[4], &path);
-                        state.loader_exec = .{ .entering = .{ .entry = native.data[2], .stack = native.data[3], .cwd = try WorkingDirectory.init(working) } };
+                        var executable_identity: [32]u8 = undefined;
+                        if (!readGuest(stopped_pid, native.data[5], &executable_identity))
+                            return error.GuestExecutableIdentityUnavailable;
+                        state.loader_exec = .{ .entering = .{ .entry = native.data[2], .stack = native.data[3], .cwd = try WorkingDirectory.init(working), .identity = executable_identity } };
                     },
                     else => {},
                 }
@@ -5083,9 +5817,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 try readRegisters(stopped_pid, &fresh);
                 setDarwinEntry(&fresh, entry.entry, entry.stack);
                 try writeRegisters(stopped_pid, &fresh);
-                state.workqueue.closeSources();
+                publishProcessEvent(&processes, stopped_pid, state.task_generation, EventSource.note_exec, null);
+                state.workqueue.closeSources(allocator);
                 if (state.socket_path_fd) |fd| _ = linux.close(fd);
                 state.event_queues.deinit(allocator);
+                state.guarded_descriptors.deinit(allocator);
+                state.authorized_unix_streams.deinit(allocator);
+                state.fork_descriptor_closes.deinit(allocator);
                 state.event_registrations.deinit(allocator);
                 for (state.event_sources.items) |source| source.deinit();
                 state.event_sources.deinit(allocator);
@@ -5097,13 +5835,28 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     var stack = removed.value;
                     stack.deinit(allocator);
                 }
+                next_task_generation = std.math.add(u32, next_task_generation, 1) catch return error.GuestTaskPortExhausted;
+                var inherited_actions = state.signal_actions;
+                for (&inherited_actions) |*action| {
+                    action.* = .{ .handler = @intFromBool(action.handler == 1) };
+                }
                 state.* = .{
+                    .signal_actions = inherited_actions,
                     .working_directory = entry.cwd,
+                    .executable_identity = entry.identity,
                     .guest_sandbox = state.guest_sandbox,
                     .scratch_slot = state.scratch_slot,
                     .next_local_port = state.next_local_port,
+                    .bootstrap_port = state.bootstrap_port,
+                    .exception_port_metadata = state.exception_port_metadata,
+                    .registered_ports = state.registered_ports,
+                    .next_memory_port = state.next_memory_port,
+                    .task_generation = state.task_generation,
+                    .namespace_pid = state.namespace_pid,
+                    .audit_pid_version = next_task_generation,
+                    .task_category = state.task_category,
                 };
-                deliverNoSenders(&processes, mach_wake_words);
+                deliverPortNotifications(&processes, mach_wake_words);
             }
             try request(ptrace.SYSCALL, stopped_pid, 0, 0);
             continue;
@@ -5147,13 +5900,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     }
                 }
                 if (arm and action.handler > 1) {
-                    const saved = try signal_frames.getOrPut(allocator, stopped_pid);
-                    if (!saved.found_existing) saved.value_ptr.* = .empty;
                     var frame = try GuestSignalFrame.capture(stopped_pid, signal_kind, action.*, state.suspend_mask);
                     frame.event_batch = state.event_batch;
-                    state.event_batch = null;
-                    state.suspend_mask = null;
-                    try saved.value_ptr.append(allocator, frame);
                     var handler = frame.regs;
                     handler.x[0] = @backingInt(signal_kind);
                     handler.x[30] = restorer;
@@ -5161,10 +5909,27 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     if (action.flags & 1 != 0 and state.signal_stack.flags != GuestSignalStack.disabled and !state.signal_stack.contains(handler.sp))
                         handler.sp = state.signal_stack.base + state.signal_stack.size;
                     // Preserve the interrupted frame's Darwin arm64 red zone.
-                    handler.sp = std.mem.alignBackward(usize, handler.sp -% 128, 16);
+                    handler.sp = std.mem.alignBackward(usize, handler.sp -| 128, 16);
                     if (action.flags & GuestSignalAction.siginfo != 0) {
-                        try DarwinFaultContext.place(stopped_pid, signal_kind, state.signal_stack, &frame, &handler);
+                        DarwinFaultContext.place(stopped_pid, signal_kind, state.signal_stack, &frame, &handler) catch |err| switch (err) {
+                            error.TraceeUnavailable => continue :trace_events,
+                            error.GuestSignalStackUnavailable => {
+                                // Capture applied the handler's mask. Roll it back when delivery fails.
+                                request(ptrace.SETSIGMASK, stopped_pid, @sizeOf(linux.sigset_t), @intFromPtr(&frame.mask)) catch |restore_err| {
+                                    if (restore_err == error.TraceeUnavailable) continue :trace_events;
+                                    return restore_err;
+                                };
+                                kernel_log.print("brackish: could not write signal {d} frame for guest thread {d}, interrupted PC 0x{x}, SP 0x{x}, frame SP 0x{x}\n", .{ darwin_signal, stopped_pid, frame.regs.pc, frame.regs.sp, handler.sp });
+                                break :signal_delivery;
+                            },
+                            else => return err,
+                        };
                     }
+                    const saved = try signal_frames.getOrPut(allocator, stopped_pid);
+                    if (!saved.found_existing) saved.value_ptr.* = .empty;
+                    try saved.value_ptr.append(allocator, frame);
+                    state.event_batch = null;
+                    state.suspend_mask = null;
                     if (action.flags & 4 != 0) action.* = .{}; // SA_RESETHAND
                     writeRegisters(stopped_pid, &handler) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
@@ -5182,12 +5947,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             if (readRegisters(stopped_pid, &fault_regs)) |_| {
                 const pc = if (arm) fault_regs.pc else fault_regs.rip;
                 const sp = if (arm) fault_regs.sp else fault_regs.rsp;
+                const process_pid = state.thread_group orelse stopped_pid;
                 const process_name = if (service != null and services[0] != null and service.?.pid == services[0].?.pid) " (coreaudiod)" else "";
                 var maps: [64 * 1024]u8 = undefined;
                 if (guest_process.mappedImage(stopped_pid, pc, &maps)) |image| {
-                    kernel_log.print("brackish: guest signal {d}{s} at PC 0x{x} ({s}+0x{x}), SP 0x{x}\n", .{ stop_signal, process_name, pc, image.name, image.offset, sp });
+                    kernel_log.print("brackish: guest signal {d}{s} in pid {d} thread {d} at PC 0x{x} ({s}+0x{x}), SP 0x{x}\n", .{ stop_signal, process_name, process_pid, stopped_pid, pc, image.name, image.offset, sp });
                 } else {
-                    kernel_log.print("brackish: guest signal {d}{s} at PC 0x{x}, SP 0x{x}\n", .{ stop_signal, process_name, pc, sp });
+                    kernel_log.print("brackish: guest signal {d}{s} in pid {d} thread {d} at PC 0x{x}, SP 0x{x}\n", .{ stop_signal, process_name, process_pid, stopped_pid, pc, sp });
                 }
                 if (stop_signal == @backingInt(linux.SIG.SEGV) or stop_signal == @backingInt(linux.SIG.BUS)) {
                     var fault: linux.siginfo_t = undefined;
@@ -5247,6 +6013,29 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             info.op = 1;
         }
         var regs: Registers = undefined;
+        if (state.fork_close_registers) |saved| {
+            if (info.op == 1) {
+                if (info.data[0] != @backingInt(linux.SYS.close)) return error.UnexpectedSyscallStop;
+                state.fork_close_started = true;
+            } else if (info.op == 2 and state.fork_close_started) {
+                _ = state.fork_descriptor_closes.pop();
+                if (state.fork_descriptor_closes.items.len == 0) {
+                    state.fork_descriptor_closes.deinit(allocator);
+                    state.fork_descriptor_closes = .empty;
+                    state.fork_close_registers = null;
+                    state.fork_close_started = false;
+                    regs = saved;
+                    try writeRegisters(stopped_pid, &regs);
+                    try startForkChild(stopped_pid, state);
+                    continue;
+                }
+                regs = saved;
+                rewindForHostCall(&regs, .close, .{ @intCast(state.fork_descriptor_closes.items[state.fork_descriptor_closes.items.len - 1]), 0, 0, 0, 0, 0 });
+                try writeRegisters(stopped_pid, &regs);
+            }
+            try request(ptrace.SYSCALL, stopped_pid, 0, 0);
+            continue;
+        }
         if (state.spawned_exec) |*plan| {
             switch (info.op) {
                 1 => {
@@ -5312,7 +6101,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
-                if (state.timer_wait != null or (state.workloop_wait != null and state.workqueue_start == null)) {
+                if (state.timer_wait != null or state.mach_send_wait != null or (state.workloop_wait != null and state.workqueue_start == null)) {
                     if (info.data[0] != @backingInt(linux.SYS.futex)) return error.UnexpectedSyscallStop;
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
@@ -5365,6 +6154,16 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
+                if (state.unix_connect_retry) |retry| {
+                    const expected: linux.SYS = switch (retry.stage) {
+                        .open => .openat2,
+                        .connect => .connect,
+                        .close => .close,
+                    };
+                    if (info.data[0] != @backingInt(expected)) return error.UnexpectedSyscallStop;
+                    try request(ptrace.SYSCALL, stopped_pid, 0, 0);
+                    continue;
+                }
                 if (state.pending and !state.forking) return error.UnexpectedSyscallStop;
                 state.forking = false;
                 state.spawn = null;
@@ -5394,7 +6193,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 state.restore_args = null;
                 state.return_pipe = false;
                 state.return_drm_prime = false;
+                state.return_interface_info = null;
                 state.return_wait_status = false;
+                state.return_waitid_info = false;
                 state.return_rusage = null;
                 state.return_thread_usage = false;
                 state.return_dirents = false;
@@ -5407,6 +6208,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 state.return_peer_credentials = false;
                 state.return_socket_error = false;
                 state.return_socket_timeout = null;
+                state.socket_interface = null;
                 state.return_pending_signals = false;
                 state.return_waited_signal = false;
                 state.return_interval_timer = null;
@@ -5469,7 +6271,106 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 switch (number) {
                     bsdNumber(116) => state.emulated_result = guestGettimeofday(stopped_pid, args),
                     bsdNumber(234)...bsdNumber(241) => state.emulated_result = guestExtendedAttributes(stopped_pid, root_fd, task_state.working_directory.path(), number, args, file_profile),
-                    bsdNumber(268)...bsdNumber(273), bsdNumber(420) => state.emulated_result = syscallError(.NOSYS),
+                    bsdNumber(268), bsdNumber(270) => {
+                        // The profile format does not yet encode named semaphore rules.
+                        state.emulated_result = if (task_state.guest_sandbox != null)
+                            syscallError(.PERM)
+                        else
+                            named_semaphores.lookup(stopped_pid, args[0], args, task_state, number == bsdNumber(270), allocator);
+                    },
+                    bsdNumber(269), bsdNumber(271)...bsdNumber(273), bsdNumber(420) => named_sem: {
+                        const handle = args[0] -| NamedSemaphores.handle_base;
+                        state.emulated_result = syscallError(.INVAL);
+                        if (args[0] < NamedSemaphores.handle_base or handle >= task_state.named_semaphore_handles.items.len)
+                            break :named_sem;
+                        const index = task_state.named_semaphore_handles.items[handle] orelse break :named_sem;
+                        const item = &named_semaphores.entries.items[index].?;
+                        const endpoint: mach.Endpoint = .{ .task = 0, .name = index };
+                        state.emulated_result = 0;
+                        switch (number) {
+                            bsdNumber(269) => {
+                                task_state.named_semaphore_handles.items[handle] = null;
+                                item.references -= 1;
+                                named_semaphores.collect(index);
+                            },
+                            bsdNumber(273) => {
+                                if (!wakeSemaphoreWaiters(&processes, wake_words, endpoint, 0, false, false)) {
+                                    if (item.value == NamedSemaphores.value_max) {
+                                        state.emulated_result = syscallError(.OVERFLOW);
+                                    } else item.value += 1;
+                                }
+                            },
+                            else => {
+                                if (item.value != 0) {
+                                    item.value -= 1;
+                                    break :named_sem;
+                                }
+                                if (number == bsdNumber(272)) {
+                                    state.emulated_result = syscallError(.AGAIN);
+                                    break :named_sem;
+                                }
+                                const slot = nextSemaphoreSlot(&processes) orelse {
+                                    state.emulated_result = syscallError(.AGAIN);
+                                    break :named_sem;
+                                };
+                                item.waiters += 1;
+                                state.emulated_result = null;
+                                prepareSemaphoreWait(&regs, state, wake_words, slot, endpoint, &semaphore_sequence, 0);
+                                host_number = @backingInt(linux.SYS.futex);
+                            },
+                        }
+                    },
+                    bsdNumber(430) => make_fileport: {
+                        const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
+                        if (fd < 0 or fd == root_fd) {
+                            state.emulated_result = syscallError(.BADF);
+                            break :make_fileport;
+                        }
+                        const duplicate = duplicateThreadDescriptor(state.thread_group orelse stopped_pid, stopped_pid, fd);
+                        if (linux.errno(duplicate) != .SUCCESS) {
+                            state.emulated_result = @bitCast(duplicate);
+                            break :make_fileport;
+                        }
+                        defer _ = linux.close(@intCast(duplicate));
+                        const name = copyMachMemoryRight(task_state, .{ .fd = @intCast(duplicate), .size = 0, .fileport = true }) orelse {
+                            state.emulated_result = syscallError(.AGAIN);
+                            break :make_fileport;
+                        };
+                        state.emulated_result = 0;
+                        if (!writeGuest(stopped_pid, args[1], std.mem.asBytes(&name))) {
+                            dropMachMemoryRight(task_state, name);
+                            state.emulated_result = syscallError(.FAULT);
+                        }
+                    },
+                    bsdNumber(431) => make_file_descriptor: {
+                        const name: u32 = @truncate(args[0]);
+                        const object = for (task_state.memory_entries.items) |entry| {
+                            if (entry.port == name and entry.object.fileport) break entry.object;
+                        } else {
+                            state.emulated_result = syscallError(.INVAL);
+                            break :make_file_descriptor;
+                        };
+                        const duplicate = linux.fcntl(object.fd, linux.F.DUPFD_CLOEXEC, 0);
+                        if (linux.errno(duplicate) != .SUCCESS) {
+                            state.emulated_result = @bitCast(duplicate);
+                            break :make_file_descriptor;
+                        }
+                        const rendezvous = memory_backing.Rendezvous.init() catch {
+                            _ = linux.close(@intCast(duplicate));
+                            state.emulated_result = syscallError(.NOMEM);
+                            break :make_file_descriptor;
+                        };
+                        state.backing_map = .{
+                            .rendezvous = rendezvous,
+                            .backing = @intCast(duplicate),
+                            .offset = 0,
+                            .return_descriptor = true,
+                            .mapping = syscallError(.IO),
+                        };
+                        state.restore_args = args;
+                        setArguments(&regs, .{ linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, 0, 0, 0 });
+                        host_number = @backingInt(linux.SYS.socket);
+                    },
                     bsdNumber(294) => {
                         // No shared region is installed. The all-ones sentinel
                         // disables map_with_linking, which is already unavailable.
@@ -5779,7 +6680,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     bsdNumber(82) => host_number = @backingInt(linux.SYS.setpgid),
                     bsdNumber(151), bsdNumber(310) => {
                         const target: linux.pid_t = @bitCast(@as(u32, @truncate(args[0])));
-                        if (target == 0 or processes.contains(target) or guest_process.contains(session, target)) {
+                        if (target == 0 or (if (task_state.namespace_pid != null)
+                            target > 0 and resolveGuestPid(&processes, task_state, @intCast(target)) != null
+                        else
+                            processes.contains(target) or guest_process.contains(session, target)))
+                        {
                             host_number = if (number == bsdNumber(310)) @backingInt(linux.SYS.getsid) else @backingInt(linux.SYS.getpgid);
                         } else {
                             state.emulated_result = syscallError(.SRCH);
@@ -5911,6 +6816,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         state.return_select = true;
                         host_number = @backingInt(linux.SYS.pselect6);
                     },
+                    // XNU without CONFIG_AUDIT rejects the audit syscalls.
+                    // Guest credential trailers are independent of audit sessions.
+                    bsdNumber(350), bsdNumber(351), bsdNumber(353), bsdNumber(354), bsdNumber(357), bsdNumber(358), bsdNumber(359), bsdNumber(428), bsdNumber(429), bsdNumber(432) => state.emulated_result = syscallError(.NOSYS),
                     bsdNumber(333) => {
                         // Darwin libc queries this after EINTR. A successful
                         // query means cancellation was pending and consumed.
@@ -5920,6 +6828,23 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         };
                     },
                     bsdNumber(15) => state.emulated_result = guestChmod(stopped_pid, root_fd, task_state.working_directory.path(), -2, args[0], args[1], 0, filesystem_policy),
+                    bsdNumber(16), bsdNumber(364) => state.emulated_result = guestChown(stopped_pid, root_fd, task_state.working_directory.path(), -2, args[0], @truncate(args[1]), @truncate(args[2]), if (number == bsdNumber(364)) 0x20 else 0, filesystem_policy),
+                    bsdNumber(468) => state.emulated_result = guestChown(stopped_pid, root_fd, task_state.working_directory.path(), @bitCast(@as(u32, @truncate(args[0]))), args[1], @truncate(args[2]), @truncate(args[3]), args[4], filesystem_policy),
+                    bsdNumber(123) => {
+                        const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
+                        if (fd < 0 or fd == root_fd) {
+                            state.emulated_result = syscallError(.BADF);
+                        } else if (filesystem_policy) |profile| {
+                            const opened = duplicateThreadDescriptor(state.thread_group orelse stopped_pid, stopped_pid, fd);
+                            state.emulated_result = if (linux.errno(opened) == .SUCCESS) result: {
+                                const object: filesystem.PinnedPath = .{ .fd = @intCast(opened) };
+                                defer object.close();
+                                break :result changeGuestOwner(stopped_pid, root_fd, object, @truncate(args[1]), @truncate(args[2]), profile);
+                            } else @bitCast(opened);
+                        } else {
+                            host_number = @backingInt(linux.SYS.fchown);
+                        }
+                    },
                     bsdNumber(467) => state.emulated_result = guestChmod(stopped_pid, root_fd, task_state.working_directory.path(), @bitCast(@as(u32, @truncate(args[0]))), args[1], args[2], args[3], filesystem_policy),
                     bsdNumber(124) => {
                         const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
@@ -5973,10 +6898,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             const waits_for_owner = event.filter == -17 and event.fflags == 4;
                             const result = if (waits_for_owner and (event.ident != state.thread_port_name or index + 1 != batch.len or submitted.flags & 0x40 != 0))
                                 syscallError(.INVAL)
-                            else if (event.filter == -1 and (flags & 0x60000 == 0 or polling))
-                                task_state.workqueue.changeRead(state.thread_group orelse stopped_pid, stopped_pid, root_fd, args[0], event)
+                            else if ((event.filter == -1 or event.filter == -2) and (flags & 0x60000 == 0 or polling))
+                                task_state.workqueue.changeDescriptor(allocator, state.thread_group orelse stopped_pid, stopped_pid, root_fd, args[0], event)
                             else
-                                task_state.workqueue.changeWorkloop(stopped_pid, session, args[0], flags, event, port, if (event.filter == -5) processes.getPtr(std.math.cast(linux.pid_t, event.ident) orelse 0) else null);
+                                task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, args[0], flags, event, port, if (event.filter == -5) processes.getPtr(std.math.cast(linux.pid_t, event.ident) orelse 0) else null);
                             var receipt_args = args;
                             receipt_args[3] = std.math.add(usize, args[3], receipts * @sizeOf(DarwinEventQos)) catch {
                                 state.emulated_result = syscallError(.FAULT);
@@ -5997,7 +6922,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                 break :workloop_call;
                             }
                             receipts += @intCast(count);
-                            if (result == 0 and event.filter != -1 and event.flags & 1 != 0 and event.flags & 0xa == 0) added = event;
+                            if (result == 0 and event.flags & 1 != 0 and event.flags & 0xa == 0) added = event;
                         }
                         state.emulated_result = @intCast(receipts);
                         defer if (state.workloop_wait != null and state.workqueue_start == null) {
@@ -6013,7 +6938,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                 break :workloop_call;
                             }
                             state.emulated_result = drainWorkloop(stopped_pid, state.thread_group orelse stopped_pid, state.thread_port_name, task_state, args, available);
-                            if (task_state.no_senders_queue_full) deliverNoSenders(&processes, mach_wake_words);
+                            if (task_state.notification_queue_full) deliverPortNotifications(&processes, mach_wake_words);
                             break :workloop_call;
                         }
                         const event = added orelse break :workloop_call;
@@ -6025,6 +6950,52 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         state.restore_args = args;
                         setArguments(&regs, workqueueStackArguments(length));
                         host_number = @backingInt(linux.SYS.mmap);
+                    },
+                    bsdNumber(444) => descriptor_guard: {
+                        const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
+                        const old = task_state.guarded_descriptors.get(fd);
+                        const flags = if (fd < 0 or fd == root_fd) null else guestDescriptorFlags(stopped_pid, fd);
+                        const current_flags = flags orelse {
+                            state.emulated_result = syscallError(.BADF);
+                            break :descriptor_guard;
+                        };
+                        if (args[2] != @as(usize, if (old != null) 3 else 0) or
+                            (args[1] == 0) != (old == null) or
+                            args[4] != @as(usize, if (args[3] != 0) 3 else 0) or
+                            (old == null and args[3] == 0))
+                        {
+                            state.emulated_result = syscallError(.INVAL);
+                            break :descriptor_guard;
+                        }
+                        var previous: u64 = 0;
+                        var replacement: u64 = 0;
+                        var requested_flags: u32 = 0;
+                        if ((args[1] != 0 and !readGuest(stopped_pid, args[1], std.mem.asBytes(&previous))) or
+                            (args[3] != 0 and !readGuest(stopped_pid, args[3], std.mem.asBytes(&replacement))) or
+                            (args[5] != 0 and !readGuest(stopped_pid, args[5], std.mem.asBytes(&requested_flags))))
+                        {
+                            state.emulated_result = syscallError(.FAULT);
+                            break :descriptor_guard;
+                        }
+                        if (old != null and previous != old.?) {
+                            state.emulated_result = syscallError(.PERM);
+                            break :descriptor_guard;
+                        }
+                        if ((args[3] != 0 and replacement == 0) or requested_flags & ~@as(u32, 1) != 0) {
+                            state.emulated_result = syscallError(.INVAL);
+                            break :descriptor_guard;
+                        }
+                        const saved_flags: u32 = @as(u32, @intFromBool(current_flags.CLOEXEC)) | (if (old != null) @as(u32, 2) else 0);
+                        if (args[5] != 0 and !writeGuest(stopped_pid, args[5], std.mem.asBytes(&saved_flags))) {
+                            state.emulated_result = syscallError(.FAULT);
+                            break :descriptor_guard;
+                        }
+                        if (old == null) try task_state.guarded_descriptors.ensureUnusedCapacity(allocator, 1);
+                        const close_on_exec = if (args[3] != 0) 1 else if (args[5] != 0) requested_flags else @as(u32, @intFromBool(current_flags.CLOEXEC));
+                        state.descriptor_guard_change = .{ .fd = fd, .guard = if (args[3] != 0) replacement else null };
+                        setArguments(&regs, .{ @intCast(fd), linux.F.SETFD, close_on_exec, 0, 0, 0 });
+                        state.restore_args = args;
+                        host_number = @backingInt(linux.SYS.fcntl);
                     },
                     bsdNumber(443) => state.emulated_result = syscallError(.NOSYS),
                     bsdNumber(363), bsdNumber(369), bsdNumber(374) => kevent_call: {
@@ -6055,18 +7026,18 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                 state.emulated_result = syscallError(.FAULT);
                                 break :kevent_call;
                             }
-                            if (change.filter == -1 or change.filter == -5 or change.filter == -8) {
+                            if (change.filter == -1 or change.filter == -2 or change.filter == -5 or change.filter == -8) {
                                 const submitted = change;
                                 change.flags &= ~@as(u16, 0x40);
                                 const ident = std.math.cast(u32, change.ident) orelse 0;
                                 const result = switch (change.filter) {
-                                    -1 => task_state.workqueue.changeRead(state.thread_group orelse stopped_pid, stopped_pid, root_fd, null, change),
-                                    -5 => task_state.workqueue.changeWorkloop(stopped_pid, session, null, 0, change, null, processes.getPtr(std.math.cast(linux.pid_t, change.ident) orelse 0)),
-                                    -8 => task_state.workqueue.changeMach(change, task_state.local_ports.getPtr(ident)),
+                                    -1, -2 => task_state.workqueue.changeDescriptor(allocator, state.thread_group orelse stopped_pid, stopped_pid, root_fd, null, change),
+                                    -5 => task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, null, 0, change, null, processes.getPtr(std.math.cast(linux.pid_t, change.ident) orelse 0)),
+                                    -8 => task_state.workqueue.changeMach(allocator, change, task_state.local_ports.getPtr(ident)),
                                     else => unreachable,
                                 };
                                 state.emulated_result = finishWorkqueueChange(stopped_pid, args, flags, submitted, result);
-                                if (change.filter == -5 and result == 0 and state.emulated_result.? == 0 and
+                                if ((change.filter == -1 or change.filter == -2 or change.filter == -5) and result == 0 and state.emulated_result.? == 0 and
                                     change.flags & 1 != 0 and change.flags & 0xa == 0)
                                 {
                                     if (startIdleEventWorker(&processes, stopped_pid, state, registration, change)) |length| {
@@ -6217,9 +7188,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             if (change.filter == -7 or change.filter == -5 or change.filter == EventSource.user_filter or
                                 change.filter == EventSource.signal_filter or change.filter == EventSource.vnode_filter or mach_event)
                             {
-                                const target = if (change.filter == -5) std.math.cast(linux.pid_t, change.ident) else null;
+                                const target = if (change.filter == -5) resolveGuestPid(&processes, task_state, change.ident) else null;
                                 const target_state = if (target) |target_pid| processes.getPtr(target_pid) else null;
-                                state.emulated_result = changeEventSource(stopped_pid, state.thread_group orelse stopped_pid, root_fd, session, queue_fd, queue, change, input.ext, task_state, target_state, allocator);
+                                state.emulated_result = changeEventSource(stopped_pid, state.thread_group orelse stopped_pid, root_fd, session, queue_fd, queue, change, input.ext, task_state, target, target_state, allocator);
                                 break :kevent_call;
                             }
                             const descriptor_flags: u16 = 0x3b7; // ADD, DELETE, ENABLE, ONESHOT, CLEAR, DISPATCH2, VANISHED
@@ -6262,7 +7233,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                 break :kevent_call;
                             }
                             const event_flags = if (entry.read orelse entry.write) |registration| registration.flags else 0;
-                            const mask: u32 = (if (entry.read != null) @as(u32, linux.EPOLL.IN) else 0) |
+                            const mask: u32 = (if (entry.read != null) @as(u32, linux.EPOLL.IN | linux.EPOLL.RDHUP) else 0) |
                                 (if (entry.write != null) @as(u32, linux.EPOLL.OUT) else 0) |
                                 (if (event_flags & 0x90 != 0) linux.EPOLL.ONESHOT else 0) |
                                 (if (event_flags & 0x20 != 0) linux.EPOLL.ET else 0);
@@ -6321,6 +7292,39 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             break :socket_option;
                         }
                         const get = number == bsdNumber(118);
+                        const ipv4_bound = args[1] == linux.IPPROTO.IP and args[2] == 25;
+                        const ipv6_bound = args[1] == linux.IPPROTO.IPV6 and args[2] == 125;
+                        if (ipv4_bound or ipv6_bound) {
+                            const length_address = scratch_address + @sizeOf(u32);
+                            const length: u32 = @sizeOf(u32);
+                            if (get) {
+                                var capacity: u32 = undefined;
+                                if (!readGuest(stopped_pid, args[4], std.mem.asBytes(&capacity))) {
+                                    state.emulated_result = syscallError(.FAULT);
+                                    break :socket_option;
+                                }
+                                if (!writeGuest(stopped_pid, length_address, std.mem.asBytes(&length))) return error.GuestScratchUnavailable;
+                                state.socket_interface = .{ .get = @min(capacity, length) };
+                            } else {
+                                if (@as(u32, @truncate(args[4])) < length) {
+                                    state.emulated_result = syscallError(.INVAL);
+                                    break :socket_option;
+                                }
+                                var index: [4]u8 = undefined;
+                                if (!readGuest(stopped_pid, args[3], &index)) {
+                                    state.emulated_result = syscallError(.FAULT);
+                                    break :socket_option;
+                                }
+                                std.mem.reverse(u8, &index); // Linux expects the index in network byte order.
+                                if (!writeGuest(stopped_pid, scratch_address, &index)) return error.GuestScratchUnavailable;
+                                state.socket_interface = .set;
+                            }
+                            const option: u32 = if (ipv4_bound) 50 else 76; // IP_UNICAST_IF / IPV6_UNICAST_IF
+                            setArguments(&regs, .{ args[0], args[1], option, scratch_address, if (get) length_address else length, 0 });
+                            state.restore_args = args;
+                            host_number = if (get) @backingInt(linux.SYS.getsockopt) else @backingInt(linux.SYS.setsockopt);
+                            break :socket_option;
+                        }
                         if (args[1] == 0xffff) { // Darwin SOL_SOCKET.
                             if (args[2] == 0x1022) { // SO_NOSIGPIPE.
                                 state.emulated_result = socketSigpipeOption(stopped_pid, root_fd, fd, get, args, &socket_signal_options, allocator);
@@ -6478,11 +7482,14 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             null else null;
                         if (blocked and network_policy == null) {
                             state.emulated_result = syscallError(.PERM);
+                            kernel_log.print("Seatbelt: pid {d} {s} denied by network policy\n", .{ state.thread_group orelse stopped_pid, if (binding) "bind" else "connect" });
                             break :address_socket;
                         }
                         if (network_policy) |policy| {
                             if (filteredInetSocket(stopped_pid, state.thread_group orelse stopped_pid, fd, args[1], @truncate(args[2]), binding, null, policy)) |result| {
                                 state.emulated_result = result;
+                                if (result == syscallError(.PERM))
+                                    kernel_log.print("Seatbelt: pid {d} {s} denied by address policy\n", .{ state.thread_group orelse stopped_pid, if (binding) "bind" else "connect" });
                                 break :address_socket;
                             }
                             if (binding) {
@@ -6507,8 +7514,17 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             const path = pinned.guestPath(root_fd, &path_buffer) catch break :address_socket;
                             if (!pinned.permits(root_fd, sandbox_profile.file_read_metadata, filesystem_policy) or
                                 !(profile.permits(sandbox_profile.network_outbound, .{ .unix_socket = path }) catch false))
+                            {
+                                kernel_log.print("Seatbelt: pid {d} connect {s} denied\n", .{ state.thread_group orelse stopped_pid, path });
                                 break :address_socket;
-                            state.emulated_result = connectPinnedUnixSocket(stopped_pid, state.thread_group orelse stopped_pid, fd, target, true) orelse syscallError(.OPNOTSUPP);
+                            }
+                            task_state.authorized_unix_streams.ensureUnusedCapacity(allocator, 1) catch {
+                                state.emulated_result = syscallError(.NOMEM);
+                                break :address_socket;
+                            };
+                            var authorized: ?u64 = null;
+                            state.emulated_result = connectPinnedUnixSocket(stopped_pid, state.thread_group orelse stopped_pid, fd, target, true, &authorized) orelse syscallError(.OPNOTSUPP);
+                            if (authorized) |cookie| task_state.authorized_unix_streams.putAssumeCapacity(cookie, {});
                             break :address_socket;
                         }
                         if (filesystem_policy == null) if (state.pending_socket_bind) |*pending| {
@@ -6518,7 +7534,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             }
                         };
                         if (!binding) if (state.socket_path_fd) |target| {
-                            if (connectPinnedUnixSocket(stopped_pid, state.thread_group orelse stopped_pid, fd, target, state.connecting_session_socket)) |connected| {
+                            if (connectPinnedUnixSocket(stopped_pid, state.thread_group orelse stopped_pid, fd, target, state.connecting_session_socket, null)) |connected| {
                                 state.emulated_result = connected;
                                 break :address_socket;
                             }
@@ -6542,6 +7558,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         } else {
                             var host_args: [6]usize = .{ args[0], 0, 0, 0, 0, 0 };
                             const accept = number == bsdNumber(30) or number == bsdNumber(404);
+                            // Darwin inherits O_NONBLOCK from the listening socket.
+                            // Linux accept4 needs an explicit flag for the new fd.
+                            if (accept) {
+                                if (guestDescriptorFlags(stopped_pid, fd)) |flags| {
+                                    if (flags.NONBLOCK) host_args[3] = linux.SOCK.NONBLOCK;
+                                }
+                            }
                             if (!accept or args[1] != 0) {
                                 if (!prepareSocketAddressOutput(stopped_pid, scratch_address, args[1], args[2])) {
                                     state.emulated_result = syscallError(.FAULT);
@@ -6629,12 +7652,6 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     },
                     bsdNumber(27), bsdNumber(28), bsdNumber(401), bsdNumber(402) => socket_message: {
                         const sending = number == bsdNumber(28) or number == bsdNumber(402);
-                        // The host sendmsg header is in guest memory, so an
-                        // addressless sendmsg cannot be authorised separately.
-                        if (sending and GuestSandbox.blocksNetwork(task_state.guest_sandbox, false)) {
-                            state.emulated_result = syscallError(.PERM);
-                            break :socket_message;
-                        }
                         const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
                         if (fd < 0 or fd == root_fd) {
                             state.emulated_result = syscallError(.BADF);
@@ -6648,6 +7665,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         var message: DarwinSocketMessage = undefined;
                         if (!readGuest(stopped_pid, args[1], std.mem.asBytes(&message))) {
                             state.emulated_result = syscallError(.FAULT);
+                            break :socket_message;
+                        }
+                        if (sending and GuestSandbox.blocksNetwork(task_state.guest_sandbox, false)) {
+                            state.emulated_result = sendAuthorizedUnixMessage(stopped_pid, state.thread_group orelse stopped_pid, root_fd, fd, flags, message, task_state);
                             break :socket_message;
                         }
                         if (message.vector_count < 0 or message.vector_count > 1024) {
@@ -6784,6 +7805,49 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         }
                     },
                     bsdNumber(54) => switch (args[1]) {
+                        0xc1206949 => address_flags: { // Darwin SIOCGIFAFLAG_IN6
+                            const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
+                            var inode: u64 = undefined;
+                            const checked = socketInode(stopped_pid, root_fd, fd, &inode);
+                            if (checked != 0) {
+                                state.emulated_result = checked;
+                                break :address_flags;
+                            }
+                            var data: [288]u8 = undefined;
+                            if (!readGuest(stopped_pid, args[2], &data)) {
+                                state.emulated_result = syscallError(.FAULT);
+                                break :address_flags;
+                            }
+                            if (data[17] != 30) {
+                                state.emulated_result = syscallError(.AFNOSUPPORT);
+                                break :address_flags;
+                            }
+                            const scope = std.mem.readInt(u32, data[40..44], .little);
+                            const flags = routes.ipv6AddressFlags(std.mem.sliceTo(data[0..16], 0), data[24..40], scope) catch |err| {
+                                state.emulated_result = syscallError(if (err == error.NotFound) .ADDRNOTAVAIL else .IO);
+                                break :address_flags;
+                            };
+                            std.mem.writeInt(u32, data[16..20], flags, .little);
+                            state.emulated_result = if (writeGuest(stopped_pid, args[2], data[0..20])) 0 else syscallError(.FAULT);
+                        },
+                        0xc0206911, 0xc0206933 => interface_info: { // Darwin SIOCGIFFLAGS, SIOCGIFMTU
+                            const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
+                            if (fd == root_fd) {
+                                state.emulated_result = syscallError(.BADF);
+                                break :interface_info;
+                            }
+                            var request_data: [40]u8 = @splat(0); // Linux ifreq, with a 16-byte name.
+                            if (!readGuest(stopped_pid, args[2], request_data[0..16])) {
+                                state.emulated_result = syscallError(.FAULT);
+                                break :interface_info;
+                            }
+                            if (!writeGuest(stopped_pid, scratch_address, &request_data)) return error.GuestScratchUnavailable;
+                            const flags = args[1] == 0xc0206911;
+                            setArguments(&regs, .{ args[0], if (flags) 0x8913 else 0x8921, scratch_address, 0, 0, 0 });
+                            state.restore_args = args;
+                            state.return_interface_info = if (flags) .flags else .mtu;
+                            host_number = @backingInt(linux.SYS.ioctl);
+                        },
                         0x40086200,
                         0x80086200, // DMA_BUF_IOCTL_SYNC
                         0xc0086202, // DMA_BUF_IOCTL_EXPORT_SYNC_FILE
@@ -6811,7 +7875,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         },
                         0xc00c642d, 0xc00c642e => prime: { // DRM PRIME handle export and import.
                             const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
-                            if (asahiDescriptorMinor(stopped_pid, root_fd, fd) == null) {
+                            if (renderDescriptor(stopped_pid, root_fd, fd, gpu_devices) == null) {
                                 state.emulated_result = syscallError(.NOTTY);
                                 break :prime;
                             }
@@ -6862,21 +7926,30 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         0xc01864c1, // Linux DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD
                         0xc01864c2, // Linux DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE
                         0xc02864c3, // Linux DRM_IOCTL_SYNCOBJ_WAIT
+                        0xc01064c4, // Linux DRM_IOCTL_SYNCOBJ_RESET
                         0xc01064c5, // Linux DRM_IOCTL_SYNCOBJ_SIGNAL
                         0xc03064ca, // Linux DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT
                         0xc01864cb, // Linux DRM_IOCTL_SYNCOBJ_QUERY
                         0xc02064cc, // Linux DRM_IOCTL_SYNCOBJ_TRANSFER
                         0xc01864cd, // Linux DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL
-                        => {
+                        => drm: {
                             const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
-                            if (asahiDescriptorMinor(stopped_pid, root_fd, fd) != null) {
-                                // BSD _IOW sets bit 31 while Linux _IOW sets bit 30.
-                                if (args[1] >> 30 == 2) {
-                                    setArguments(&regs, .{ args[0], args[1] ^ 0xc0000000, args[2], 0, 0, 0 });
-                                    state.restore_args = args;
-                                }
-                                host_number = @backingInt(linux.SYS.ioctl);
-                            } else state.emulated_result = syscallError(.NOTTY);
+                            const device = renderDescriptor(stopped_pid, root_fd, fd, gpu_devices) orelse {
+                                state.emulated_result = syscallError(.NOTTY);
+                                break :drm;
+                            };
+                            // The driver-specific opcodes in this list use the Asahi ABI.
+                            const opcode = args[1] & 0xff;
+                            if (opcode >= 0x40 and opcode <= 0x4a and !device.asahi) {
+                                state.emulated_result = syscallError(.NOTTY);
+                                break :drm;
+                            }
+                            // BSD _IOW sets bit 31 while Linux _IOW sets bit 30.
+                            if (args[1] >> 30 == 2) {
+                                setArguments(&regs, .{ args[0], args[1] ^ 0xc0000000, args[2], 0, 0, 0 });
+                                state.restore_args = args;
+                            }
+                            host_number = @backingInt(linux.SYS.ioctl);
                         },
                         0x4004667a => { // FIODTYPE
                             const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
@@ -7012,7 +8085,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     },
                     // configd's startup credential check is scoped to this
                     // exact service process. Linux still sees the user's UID.
-                    bsdNumber(24) => state.emulated_result = if (config_pid == (state.thread_group orelse stopped_pid)) 0 else linux.getuid(),
+                    bsdNumber(24) => {
+                        const launchd_configd = task_state.namespace_pid != null and
+                            configd_identity != null and task_state.executable_identity != null and
+                            std.mem.eql(u8, &configd_identity.?, &task_state.executable_identity.?);
+                        state.emulated_result = if (config_pid == (state.thread_group orelse stopped_pid) or launchd_configd) 0 else linux.getuid();
+                    },
                     bsdNumber(25) => state.emulated_result = linux.geteuid(),
                     bsdNumber(43) => state.emulated_result = linux.getegid(),
                     bsdNumber(47) => state.emulated_result = linux.getgid(),
@@ -7028,7 +8106,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             syscallError(.FAULT);
                     },
                     bsdNumber(539) => {
-                        const target: linux.pid_t = @bitCast(@as(u32, @truncate(args[1])));
+                        const target = resolveGuestPid(&processes, task_state, @as(u32, @truncate(args[1]))) orelse 0;
                         const valid = args[0] == mach.task_port and guest_process.contains(session, target);
                         const port = if (valid) mach.task_read_prefix | @as(u32, @intCast(target)) else 0;
                         state.emulated_result = if (!writeGuest(stopped_pid, args[2], std.mem.asBytes(&port)))
@@ -7036,16 +8114,20 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         else if (valid) 0 else syscallError(.INVAL);
                     },
                     bsdNumber(39) => {
-                        var entry: [1]guest_process.Entry = undefined;
-                        const found = guest_process.snapshot(session, 1, @intCast(state.thread_group orelse stopped_pid), &entry) == 1;
-                        state.emulated_result = if (found) entry[0].parent else 0;
+                        if (task_state.namespace_pid != null) {
+                            host_number = @backingInt(linux.SYS.getppid);
+                        } else {
+                            var entry: [1]guest_process.Entry = undefined;
+                            const found = guest_process.snapshot(session, 1, @intCast(state.thread_group orelse stopped_pid), &entry) == 1;
+                            state.emulated_result = if (found) entry[0].parent else 0;
+                        }
                     },
-                    bsdNumber(202), bsdNumber(274) => state.emulated_result = guestSysctl(stopped_pid, session, number, args, topology, dri_minor),
+                    bsdNumber(202), bsdNumber(274) => state.emulated_result = guestSysctl(stopped_pid, if (starts_launchd) main_pid else session, &processes, task_state, number, args, topology, gpu_devices),
                     bsdNumber(336) => {
                         if (args[0] == 4) for (services) |item| {
                             if (item) |daemon| drainKernelLog(daemon.log, &kernel_log);
                         };
-                        state.emulated_result = guestProcInfo(stopped_pid, root_fd, session, args, &kernel_log);
+                        state.emulated_result = guestProcInfo(stopped_pid, root_fd, if (starts_launchd) main_pid else session, &processes, task_state, args, &kernel_log);
                     },
                     bsdNumber(221), bsdNumber(229), bsdNumber(524) => state.emulated_result = guestSetTimes(stopped_pid, root_fd, task_state.working_directory.path(), number, args, filesystem_policy),
                     bsdNumber(138), bsdNumber(139) => state.emulated_result = guestUtimes(stopped_pid, root_fd, task_state.working_directory.path(), number == bsdNumber(139), args[0], args[1], filesystem_policy),
@@ -7093,6 +8175,14 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         }
                     },
                     bsdNumber(136) => state.emulated_result = mutateGuestPath(stopped_pid, root_fd, task_state.working_directory.path(), args[0], .{ .mkdir = @intCast(args[1] & 0o7777) }, filesystem_policy),
+                    bsdNumber(14) => state.emulated_result = if (args[1] & linux.S.IFMT == linux.S.IFIFO)
+                        mutateGuestPath(stopped_pid, root_fd, task_state.working_directory.path(), args[0], .{ .mkfifo = @intCast(args[1] & 0o7777) }, filesystem_policy)
+                    else
+                        syscallError(.NOSYS),
+                    bsdNumber(554) => state.emulated_result = if (args[2] & linux.S.IFMT == linux.S.IFIFO)
+                        mutateGuestPathAt(stopped_pid, root_fd, task_state.working_directory.path(), args[0], args[1], .{ .mkfifo = @intCast(args[2] & 0o7777) }, filesystem_policy)
+                    else
+                        syscallError(.NOSYS),
                     bsdNumber(132) => state.emulated_result = mutateGuestPath(stopped_pid, root_fd, task_state.working_directory.path(), args[0], .{ .mkfifo = @intCast(args[1] & 0o777) }, filesystem_policy),
                     bsdNumber(553) => state.emulated_result = mutateGuestPathAt(stopped_pid, root_fd, task_state.working_directory.path(), args[0], args[1], .{ .mkfifo = @intCast(args[2] & 0o777) }, filesystem_policy),
                     bsdNumber(137) => state.emulated_result = mutateGuestPath(stopped_pid, root_fd, task_state.working_directory.path(), args[0], .rmdir, filesystem_policy),
@@ -7111,8 +8201,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         const requested_signal: u32 = @truncate(args[1]);
                         const caller = state.thread_group orelse stopped_pid;
                         const policy = task_state.guest_sandbox;
-                        if (target == caller) {
-                            if (!sandboxAllowsSignal(&processes, policy, caller, target)) {
+                        if (target == (task_state.namespace_pid orelse caller)) {
+                            if (!sandboxAllowsSignal(&processes, policy, caller, caller)) {
                                 state.emulated_result = syscallError(.PERM);
                                 break :kill_call;
                             }
@@ -7122,15 +8212,34 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             };
                             // The stopped task is its own target. Sending from it
                             // preserves the sender identity in the signal frame.
-                            setArguments(&regs, .{ @intCast(caller), @backingInt(host_signal), 0, 0, 0, 0 });
+                            setArguments(&regs, .{ @intCast(target), @backingInt(host_signal), 0, 0, 0, 0 });
                             state.restore_args = args;
                             host_number = @backingInt(linux.SYS.kill);
                             break :kill_call;
                         }
-                        state.emulated_result = if (target <= 0)
-                            guestKillGroup(&processes, session, caller, target, requested_signal, policy)
-                        else
-                            guestKillProcess(&processes, session, caller, target, requested_signal, policy);
+                        const process_root = if (starts_launchd) main_pid else session;
+                        if (target <= 0) {
+                            var host_target = target;
+                            if (task_state.namespace_pid != null and target < -1 and target != std.math.minInt(linux.pid_t)) {
+                                var tasks = processes.iterator();
+                                while (tasks.next()) |entry| {
+                                    if (entry.value_ptr.namespace_pid == null or guest_process.nestedGroup(entry.key_ptr.*) != @as(u32, @intCast(-target))) continue;
+                                    const group = linux.getpgid(entry.key_ptr.*);
+                                    if (linux.errno(group) == .SUCCESS and group != 0) {
+                                        host_target = -@as(linux.pid_t, @intCast(group));
+                                        break;
+                                    }
+                                } else {
+                                    state.emulated_result = syscallError(.SRCH);
+                                    break :kill_call;
+                                }
+                            }
+                            state.emulated_result = guestKillGroup(&processes, process_root, caller, host_target, requested_signal, policy);
+                        } else if (resolveGuestPid(&processes, task_state, @intCast(target))) |host_target| {
+                            state.emulated_result = guestKillProcess(&processes, process_root, caller, host_target, requested_signal, policy);
+                        } else {
+                            state.emulated_result = syscallError(.SRCH);
+                        }
                     },
                     bsdNumber(381) => mac_syscall: {
                         var policy: [32]u8 = undefined; // XNU MAC_MAX_POLICY_NAME.
@@ -7140,7 +8249,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         };
                         if (std.mem.eql(u8, name, "Sandbox")) {
                             state.emulated_result = switch (args[1]) {
-                                0 => installGuestSandbox(stopped_pid, args[2], &next_sandbox_id, &task_state.guest_sandbox, profiles.allocator(), &kernel_log),
+                                0 => installGuestSandbox(stopped_pid, state.thread_group orelse stopped_pid, args[2], &next_sandbox_id, &task_state.guest_sandbox, profiles.allocator(), &kernel_log),
                                 2 => checkGuestSandbox(&processes, stopped_pid, state.thread_group orelse stopped_pid, args[2]),
                                 else => syscallError(.NOSYS),
                             };
@@ -7191,7 +8300,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             state.emulated_result = directoryError(err);
                             break :stat_at;
                         };
-                        state.emulated_result = guestStat(stopped_pid, root_fd, base, if (args[3] & 0x20 != 0) bsdNumber(340) else bsdNumber(338), args[1], args[2], metadata_policy);
+                        state.emulated_result = guestStat(stopped_pid, root_fd, base, if (args[3] & 0x20 != 0) bsdNumber(340) else bsdNumber(338), args[1], args[2], metadata_policy, &kernel_log);
                     },
                     bsdNumber(344) => dirents: {
                         if (filesystem_policy) |profile| {
@@ -7227,6 +8336,24 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             state.return_wait_status = true;
                             if (args[3] != 0) state.return_rusage = .child;
                             host_number = @backingInt(linux.SYS.wait4);
+                        }
+                    },
+                    bsdNumber(173), bsdNumber(416) => {
+                        const selector: u32 = @truncate(args[0]);
+                        const id: i32 = @bitCast(@as(u32, @truncate(args[1])));
+                        const options: u32 = @truncate(args[3]);
+                        if (selector > 2 or (selector != 0 and id < 0) or options == 0 or options & ~@as(u32, 0x3d) != 0) {
+                            state.emulated_result = syscallError(.INVAL);
+                        } else if (selector != 0 and id == 0) {
+                            // Darwin matches ID zero literally. Linux treats PGID zero as the caller's group.
+                            state.emulated_result = syscallError(.CHILD);
+                        } else {
+                            const host_options = (options & 5) | ((options & 0x18) >> 1) |
+                                (if (options & 0x20 != 0 or args[2] == 0) @as(u32, linux.W.NOWAIT) else 0);
+                            setArguments(&regs, .{ selector, if (selector == 0) 0 else @intCast(id), scratch_address, host_options, 0, 0 });
+                            state.restore_args = args;
+                            state.return_waitid_info = true;
+                            host_number = @backingInt(linux.SYS.waitid);
                         }
                     },
                     bsdNumber(117) => {
@@ -7393,10 +8520,19 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         }
                         switch (args[1]) {
                             linux.F.DUPFD => {
+                                if (task_state.guarded_descriptors.contains(fd)) {
+                                    state.emulated_result = syscallError(.PERM);
+                                    break :fcntl_call;
+                                }
                                 state.duplicate_descriptor = fd;
                                 host_number = @backingInt(linux.SYS.fcntl);
                             },
-                            linux.F.GETFD, linux.F.SETFD => host_number = @backingInt(linux.SYS.fcntl),
+                            linux.F.GETFD, linux.F.SETFD => {
+                                if (args[1] == linux.F.SETFD and args[2] & 1 == 0 and task_state.guarded_descriptors.contains(fd))
+                                    state.emulated_result = syscallError(.PERM)
+                                else
+                                    host_number = @backingInt(linux.SYS.fcntl);
+                            },
                             linux.F.GETFL => {
                                 host_number = @backingInt(linux.SYS.fcntl);
                                 state.return_file_flags = true;
@@ -7493,6 +8629,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                 host_number = @backingInt(linux.SYS.fallocate);
                             },
                             67 => { // F_DUPFD_CLOEXEC
+                                if (task_state.guarded_descriptors.contains(fd)) {
+                                    state.emulated_result = syscallError(.PERM);
+                                    break :fcntl_call;
+                                }
                                 state.duplicate_descriptor = fd;
                                 setArguments(&regs, .{ args[0], linux.F.DUPFD_CLOEXEC, args[2], 0, 0, 0 });
                                 state.restore_args = args;
@@ -7584,14 +8724,14 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                     task_state.local_ports.getPtr(std.math.cast(u32, change.ident) orelse 0)
                                 else
                                     null;
-                                const result = if (change.filter == -1)
-                                    task_state.workqueue.changeRead(state.thread_group orelse stopped_pid, stopped_pid, root_fd, if (named) state.bound_workloop else null, change)
+                                const result = if (change.filter == -1 or change.filter == -2)
+                                    task_state.workqueue.changeDescriptor(allocator, state.thread_group orelse stopped_pid, stopped_pid, root_fd, if (named) state.bound_workloop else null, change)
                                 else if (named)
-                                    task_state.workqueue.changeWorkloop(stopped_pid, session, state.bound_workloop.?, 0, change, port, if (change.filter == -5) processes.getPtr(std.math.cast(linux.pid_t, change.ident) orelse 0) else null)
+                                    task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, state.bound_workloop.?, 0, change, port, if (change.filter == -5) processes.getPtr(std.math.cast(linux.pid_t, change.ident) orelse 0) else null)
                                 else switch (change.filter) {
-                                    -5 => task_state.workqueue.changeWorkloop(stopped_pid, session, null, 0, change, null, processes.getPtr(std.math.cast(linux.pid_t, change.ident) orelse 0)),
-                                    -7 => task_state.workqueue.changeTimer(change),
-                                    -8 => task_state.workqueue.changeMach(change, port),
+                                    -5 => task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, null, 0, change, null, processes.getPtr(std.math.cast(linux.pid_t, change.ident) orelse 0)),
+                                    -7 => task_state.workqueue.changeTimer(allocator, change),
+                                    -8 => task_state.workqueue.changeMach(allocator, change, port),
                                     -10 => if (state.workqueue_worker.?.worker_flags.? & 0x100000 != 0)
                                         task_state.workqueue.deferManagerTrigger(change)
                                     else
@@ -7761,7 +8901,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             host_number = if (unmap_stack) @backingInt(linux.SYS.munmap) else @backingInt(linux.SYS.exit);
                         } else state.emulated_result = syscallError(.NOSYS);
                     },
-                    bsdNumber(188), bsdNumber(189), bsdNumber(190), bsdNumber(338), bsdNumber(339), bsdNumber(340) => state.emulated_result = guestStat(stopped_pid, root_fd, task_state.working_directory.path(), number, args[0], args[1], metadata_policy),
+                    bsdNumber(188), bsdNumber(189), bsdNumber(190), bsdNumber(338), bsdNumber(339), bsdNumber(340) => state.emulated_result = guestStat(stopped_pid, root_fd, task_state.working_directory.path(), number, args[0], args[1], metadata_policy, &kernel_log),
+                    bsdNumber(191), bsdNumber(192) => state.emulated_result = guestPathconf(stopped_pid, root_fd, task_state.working_directory.path(), number == bsdNumber(192), args[0], args[1], metadata_policy),
                     bsdNumber(5), bsdNumber(398), bsdNumber(463), bsdNumber(464) => open_call: {
                         const at = number == bsdNumber(463) or number == bsdNumber(464);
                         const dirfd: i32 = if (at) @bitCast(@as(u32, @truncate(args[0]))) else -2;
@@ -7823,12 +8964,32 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                         for (path[0..visible_path.len], visible_path) |byte, *out|
                                             out.* = if (std.ascii.isPrint(byte)) byte else '?';
                                         var line: [384]u8 = undefined;
-                                        const entry = std.fmt.bufPrint(&line, "Seatbelt: pid {d} open {s} failed ({s})\n", .{
-                                            stopped_pid, visible_path, @tagName(open_error),
+                                        const entry = std.fmt.bufPrint(&line, "Seatbelt: pid {d} thread {d} open {s} failed ({s})\n", .{
+                                            state.thread_group orelse stopped_pid, stopped_pid, visible_path, @tagName(open_error),
                                         }) catch unreachable;
                                         kernel_log.append(entry);
                                     }
                                     state.emulated_result = @bitCast(result);
+                                    break :open_call;
+                                }
+                                if (open_flags.PATH) {
+                                    // seccomp ADDFD cannot install an O_PATH descriptor.
+                                    const rendezvous = memory_backing.Rendezvous.init() catch {
+                                        _ = linux.close(@intCast(result));
+                                        state.emulated_result = syscallError(.NOMEM);
+                                        break :open_call;
+                                    };
+                                    state.backing_map = .{
+                                        .rendezvous = rendezvous,
+                                        .backing = @intCast(result),
+                                        .offset = 0,
+                                        .return_descriptor = true,
+                                        .descriptor_cloexec = open_flags.CLOEXEC,
+                                        .mapping = syscallError(.IO),
+                                    };
+                                    state.restore_args = args;
+                                    setArguments(&regs, .{ linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, 0, 0, 0 });
+                                    host_number = @backingInt(linux.SYS.socket);
                                     break :open_call;
                                 }
                                 open_descriptor = @intCast(result);
@@ -7886,8 +9047,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         } else state.emulated_result = syscallError(.INVAL);
                     },
                     bsdNumber(41) => {
-                        if (@as(u32, @truncate(args[0])) == @as(u32, @intCast(root_fd))) {
+                        const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
+                        if (fd == root_fd) {
                             state.emulated_result = syscallError(.BADF);
+                        } else if (task_state.guarded_descriptors.contains(fd)) {
+                            state.emulated_result = syscallError(.PERM);
                         } else {
                             state.duplicate_descriptor = @bitCast(@as(u32, @truncate(args[0])));
                             host_number = @backingInt(linux.SYS.dup);
@@ -7899,6 +9063,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         const reserved: u32 = @intCast(root_fd);
                         if (from == reserved or to == reserved) {
                             state.emulated_result = syscallError(.BADF);
+                        } else if (from != to and (task_state.guarded_descriptors.contains(@bitCast(from)) or task_state.guarded_descriptors.contains(@bitCast(to)))) {
+                            state.emulated_result = syscallError(.PERM);
                         } else {
                             if (from == to) {
                                 setArguments(&regs, .{ from, linux.F.GETFD, 0, 0, 0, 0 });
@@ -7912,12 +9078,28 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             state.restore_args = args;
                         }
                     },
-                    bsdNumber(6), bsdNumber(399) => {
-                        if (@as(u32, @truncate(args[0])) == @as(u32, @intCast(root_fd))) {
+                    bsdNumber(6), bsdNumber(399), bsdNumber(442) => close_call: {
+                        const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
+                        if (fd == root_fd) {
                             state.emulated_result = syscallError(.BADF);
                         } else {
-                            const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
-                            task_state.workqueue.closeReadsForDescriptor(fd);
+                            const expected = task_state.guarded_descriptors.get(fd);
+                            if (number == bsdNumber(442)) {
+                                var supplied: u64 = undefined;
+                                if (!readGuest(stopped_pid, args[1], std.mem.asBytes(&supplied))) {
+                                    state.emulated_result = syscallError(.FAULT);
+                                    break :close_call;
+                                }
+                                if (expected == null or expected.? != supplied) {
+                                    state.emulated_result = syscallError(.PERM);
+                                    break :close_call;
+                                }
+                                _ = task_state.guarded_descriptors.remove(fd);
+                            } else if (expected != null) {
+                                state.emulated_result = syscallError(.PERM);
+                                break :close_call;
+                            }
+                            task_state.workqueue.closeDescriptorSources(fd);
                             closeEventDescriptor(task_state, fd);
                             host_number = @backingInt(linux.SYS.close);
                         }
@@ -7984,7 +9166,57 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         else => state.emulated_result = 4, // KERN_INVALID_ARGUMENT
                     }
                 }
-                if (number == machNumber(28)) state.emulated_result = mach.task_port;
+                if (number == machNumber(28)) {
+                    task_state.task_port_refs +|= 1;
+                    state.emulated_result = mach.task_port;
+                }
+                if (number == machNumber(44)) {
+                    const target = resolveGuestPid(&processes, task_state, @as(u32, @truncate(args[1]))) orelse 0;
+                    const candidate = processes.getPtr(target);
+                    var granted = false;
+                    if (args[0] == mach.task_port and task_state.task_port_refs != 0) {
+                        if (candidate) |owner| {
+                            if (owner.thread_group == null and owner.task_generation != 0 and
+                                owner.exit_status == null and !owner.host_exec and guest_process.contains(session, target))
+                            {
+                                const identity: mach.Endpoint = .{ .task = target, .name = owner.task_generation };
+                                var ports = task_state.local_ports.iterator();
+                                while (ports.next()) |entry| {
+                                    const right = entry.value_ptr;
+                                    if (right.kind != .task or !sameEndpoint(right.target.?, identity)) continue;
+                                    if (writeGuest(stopped_pid, args[2], std.mem.asBytes(entry.key_ptr))) {
+                                        right.refs +|= 1;
+                                        granted = true;
+                                    }
+                                    break;
+                                } else {
+                                    granted = allocateLocalPort(stopped_pid, args[2], .{ .kind = .task, .refs = 1, .target = identity }, task_state) != null;
+                                }
+                            }
+                        }
+                    }
+                    if (!granted) _ = writeGuest(stopped_pid, args[2], &.{ 0, 0, 0, 0 });
+                    state.emulated_result = if (granted) 0 else 5;
+                }
+                if (number == machNumber(46)) {
+                    const name: u32 = @truncate(args[0]);
+                    const group = state.thread_group orelse stopped_pid;
+                    const host_target = if (name == mach.task_port and task_state.task_port_refs != 0)
+                        group
+                    else if (task_state.local_ports.getPtr(name)) |right| target: {
+                        if (right.kind != .task) break :target -1;
+                        const identity = right.target orelse break :target -1;
+                        const owner = processes.getPtr(identity.task) orelse break :target -1;
+                        break :target if (owner.task_generation == identity.name and owner.exit_status == null) identity.task else -1;
+                    } else -1;
+                    const target = if (host_target >= 0 and task_state.namespace_pid != null)
+                        if (processes.getPtr(host_target)) |owner| owner.namespace_pid orelse -1 else -1
+                    else
+                        host_target;
+                    // XNU reports the lookup result even when PID copyout fails.
+                    _ = writeGuest(stopped_pid, args[1], std.mem.asBytes(&target));
+                    state.emulated_result = if (target == -1) 5 else 0; // KERN_FAILURE / KERN_SUCCESS
+                }
                 if (number == machNumber(29)) {
                     task_state.host_port_refs +|= 1;
                     state.emulated_result = mach.host_port;
@@ -8068,23 +9300,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         state.emulated_result = 49; // KERN_OPERATION_TIMED_OUT
                         break :semaphore;
                     }
-                    var used: SlotMask = 0;
-                    var tasks = processes.valueIterator();
-                    while (tasks.next()) |item| {
-                        if (item.semaphore_wait) |waiting| used |= slotBit(waiting.slot);
-                    }
-                    const slot = @ctz(~used);
-                    if (slot == scratch_slots) {
+                    const slot = nextSemaphoreSlot(&processes) orelse {
                         state.emulated_result = 6; // KERN_RESOURCE_SHORTAGE
                         break :semaphore;
-                    }
-                    const word = &wake_words[slot];
-                    @atomicStore(u32, word, 0, .release);
-                    const operation: u32 = @bitCast(linux.FUTEX_OP{ .cmd = .WAIT, .private = false });
-                    setArguments(&regs, .{ @intFromPtr(word), operation, 0, timeout, 0, 0 });
-                    state.restore_args = args;
-                    state.semaphore_wait = .{ .endpoint = endpoint, .slot = slot, .sequence = semaphore_sequence };
-                    semaphore_sequence += 1;
+                    };
+                    prepareSemaphoreWait(&regs, state, wake_words, slot, endpoint, &semaphore_sequence, timeout);
                     host_number = @backingInt(linux.SYS.futex);
                 }
                 if (number == machNumber(40)) {
@@ -8115,7 +9335,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         0;
                 }
                 if ((arm and number == machNumber(47)) or (!arm and number == machNumber(31))) {
-                    const result = guestMachMessage(stopped_pid, &regs, session, state, task_state, topology, scratch_address, &host_number, &processes, mach_wake_words, &bootstrap, framebuffer_session, config_pid, &kernel_log);
+                    const result = guestMachMessage(stopped_pid, &regs, session, root_fd, state, task_state, topology, scratch_address, &host_number, &processes, mach_wake_words, &bootstrap, framebuffer_session, gpu_devices, config_pid, notify_pid, &kernel_log, keychain_host, &keychain_job);
                     if (result == defer_mach_mapping) {
                         // Keep the tracee at this stop until fork has finished
                         // taking its descriptor-table and mapping snapshots.
@@ -8123,13 +9343,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         parked_memory_stops += 1;
                         continue :trace_events;
                     }
-                    if (result == mach.receive_too_large or task_state.no_senders_queue_full)
-                        deliverNoSenders(&processes, mach_wake_words);
+                    if (result == mach.receive_too_large or task_state.notification_queue_full)
+                        deliverPortNotifications(&processes, mach_wake_words);
                     if (state.destroyed_semaphore) |name| {
                         state.destroyed_semaphore = null;
                         _ = wakeSemaphoreWaiters(&processes, wake_words, .{ .task = state.thread_group orelse stopped_pid, .name = name }, 37, true, false); // KERN_TERMINATED
                     }
-                    if (state.memory_call != null or state.framebuffer_unmap_message != null or state.timer_wait != null or state.mach_receive_mapping != null) {
+                    if (state.memory_call != null or state.framebuffer_unmap_message != null or state.timer_wait != null or state.mach_send_wait != null or state.mach_receive_mapping != null or state.removed_mapping != null) {
                         state.restore_args = args;
                     } else if (state.mach_out_of_line) |kind| {
                         const flags: linux.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
@@ -8137,6 +9357,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             .processor_info => topology.logical * @sizeOf(mach.ProcessorInfo),
                             .processor_ports => topology.logical * @sizeOf(u32),
                             .task_threads => scratch_slots * @sizeOf(u32),
+                            .iokit_property => state.iokit_property_data.len,
+                            .port_set_members => state.mach_port_set_members.?.len * @sizeOf(u32),
                         };
                         setArguments(&regs, .{ 0, bytes, 3, @as(u32, @bitCast(flags)), std.math.maxInt(usize), 0 });
                         state.restore_args = args;
@@ -8165,9 +9387,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             number == machNumber(20) or number == machNumber(21) or number == machNumber(22) or number == machNumber(23) or
                             number == machNumber(25) or number == machNumber(76))))
                     {
-                        state.emulated_result = localMachPort(stopped_pid, number, args, task_state);
+                        state.emulated_result = localMachPort(stopped_pid, state.thread_group orelse stopped_pid, number, args, task_state, &processes, mach_wake_words);
+                        if (state.emulated_result == 0 and (number == machNumber(19) or number == machNumber(25))) {
+                            if (number == machNumber(25) or ((args[2] == 1 or args[2] == 3) and @as(i32, @bitCast(@as(u32, @truncate(args[3])))) == -1))
+                                wakeMachReceivers(task_state, state.thread_group orelse stopped_pid, @truncate(args[1]), &processes, mach_wake_words);
+                        }
                         if (state.emulated_result == 0 and (number == machNumber(18) or number == machNumber(19) or number == machNumber(25)))
-                            deliverNoSenders(&processes, mach_wake_words);
+                            deliverPortNotifications(&processes, mach_wake_words);
                     }
                 }
                 const memory_port = args[1] >= mach.memory_port_base and args[1] < mach.memory_port_limit;
@@ -8287,6 +9513,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         }
                     }
                 }
+                // Linux may leave the first argument in x0 for a skipped syscall.
+                // Indirect Darwin syscall dispatch is unsupported. It must
+                // not return the requested syscall ordinal as a result.
+                if (host_number == -1 and state.emulated_result == null and
+                    (number == bsdNumber(0) or outOfRangeBsdCall(number)))
+                    state.emulated_result = syscallError(.NOSYS);
                 if (arm) {
                     if (restore_entry_x0 or state.restore_args != null or state.vm_allocate != null) writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     // AArch64 snapshots the syscall number separately from x8.
@@ -8487,7 +9719,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 }
                 if (state.semaphore_wait) |waiting| {
                     state.semaphore_wait = null;
-                    result = waiting.result orelse if (result == syscallError(.TIMEDOUT))
+                    if (waiting.endpoint.task == 0) named_semaphores.finishWait(waiting.endpoint.name);
+                    result = waiting.result orelse if (waiting.endpoint.task == 0)
+                        syscallError(.INTR)
+                    else if (result == syscallError(.TIMEDOUT))
                         49 // KERN_OPERATION_TIMED_OUT
                     else
                         14; // KERN_ABORTED
@@ -8521,10 +9756,30 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         }
                     }
                 }
+                if (state.mach_send_wait) |waiting| {
+                    state.mach_send_wait = null;
+                    if (result == 0 or result == syscallError(.AGAIN)) {
+                        state.mach_send_deadline = waiting.deadline;
+                        regs = waiting.registers;
+                        if (arm) {
+                            regs.x[8] = std.math.maxInt(usize);
+                            regs.pc -= 4;
+                        } else {
+                            regs.rax = machNumber(31);
+                            regs.rip -= 2;
+                        }
+                        state.pending = false;
+                        writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                        request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                        continue :trace_events;
+                    }
+                    result = if (result == syscallError(.TIMEDOUT)) 0x10000004 else 0x10000007;
+                }
                 if (state.timer_wait) |receive| {
                     state.timer_wait = null;
                     if (result == 0 or result == syscallError(.AGAIN) or result == syscallError(.TIMEDOUT)) {
                         result = receiveLocalMachMessage(stopped_pid, task_state, receive);
+                        if (result == mach.receive_invalid_name) result = mach.receive_port_died;
                         if (result < 0) {
                             const length: usize = @intCast(-result);
                             state.mach_receive_mapping = .{ .receive = receive, .length = length };
@@ -8533,8 +9788,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                             continue;
                         }
-                        if (result == mach.receive_too_large or task_state.no_senders_queue_full)
-                            deliverNoSenders(&processes, mach_wake_words);
+                        if (result == mach.receive_too_large or task_state.notification_queue_full)
+                            deliverPortNotifications(&processes, mach_wake_words);
                         if (result == mach.receive_timed_out and monotonicTicks() < receive.deadline) {
                             const wait_args = machWaitArguments(stopped_pid, task_state, receive, scratch_address, &mach_wake_words[receive.slot]) orelse return error.GuestScratchUnavailable;
                             state.timer_wait = receive;
@@ -8556,22 +9811,24 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         try MachMapping.remove(&task_state.mach_mappings, range.start, range.end);
                 }
                 if (state.backing_map) |*mapping| {
-                    const call = state.memory_call.?;
-                    if (mapping.advance(stopped_pid, state.thread_group orelse stopped_pid, scratch_address, call.size, call.protection, result, &regs)) {
+                    const call = state.memory_call;
+                    if (mapping.advance(stopped_pid, state.thread_group orelse stopped_pid, scratch_address, if (call) |value| value.size else 0, if (call) |value| value.protection else 0, result, &regs)) {
                         writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         continue;
                     }
                     result = mapping.mapping;
-                    if (result >= 0 and call.remap) {
-                        const start: usize = @intCast(result);
-                        try MachMapping.remove(&task_state.mach_mappings, start, MachMapping.endOf(start, call.size));
-                    } else if (result >= 0 and call.framebuffer_connection == null) {
-                        const backing = try std.heap.page_allocator.create(MappedMemory);
-                        backing.* = .{ .fd = mapping.backing };
-                        state.memory_call.?.backing = backing;
-                        state.memory_call.?.offset = mapping.offset;
-                        mapping.backing = -1;
+                    if (call) |value| {
+                        if (result >= 0 and value.remap) {
+                            const start: usize = @intCast(result);
+                            try MachMapping.remove(&task_state.mach_mappings, start, MachMapping.endOf(start, value.size));
+                        } else if (result >= 0 and value.framebuffer_connection == null) {
+                            const backing = try std.heap.page_allocator.create(MappedMemory);
+                            backing.* = .{ .fd = mapping.backing };
+                            state.memory_call.?.backing = backing;
+                            state.memory_call.?.offset = mapping.offset;
+                            mapping.backing = -1;
+                        }
                     }
                     mapping.deinit();
                     state.backing_map = null;
@@ -8647,7 +9904,69 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         }
                     }
                 }
+                if (state.unix_connect_retry) |*retry| {
+                    const call: ?SpawnPlan.HostCall = switch (retry.stage) {
+                        .open => if (result >= 0) call: {
+                            retry.target = @intCast(result);
+                            const close: SpawnPlan.HostCall = .{ .number = .close, .args = .{ retry.target, 0, 0, 0, 0, 0 } };
+                            var original: filesystem.Stat64 = undefined;
+                            var reopened: filesystem.Stat64 = undefined;
+                            if (linux.errno(original.read(state.socket_path_fd.?, "", linux.AT.EMPTY_PATH)) != .SUCCESS or
+                                linux.errno(readGuestDescriptorStat(stopped_pid, root_fd, @intCast(retry.target), &reopened)) != .SUCCESS or
+                                original.dev != reopened.dev or original.ino != reopened.ino)
+                            {
+                                retry.stage = .close;
+                                retry.result = syscallError(.AGAIN);
+                                break :call close;
+                            }
+                            var address: linux.sockaddr.un = .{ .path = @splat(0) };
+                            const path = std.fmt.bufPrintSentinel(&address.path, "/proc/self/fd/{d}", .{retry.target}, 0) catch unreachable;
+                            const length = @offsetOf(linux.sockaddr.un, "path") + path.len + 1;
+                            if (!writeGuest(stopped_pid, scratch_address, std.mem.asBytes(&address)[0..length])) {
+                                retry.stage = .close;
+                                retry.result = syscallError(.FAULT);
+                                break :call close;
+                            }
+                            retry.stage = .connect;
+                            break :call .{ .number = .connect, .args = .{ retry.socket, scratch_address, length, 0, 0, 0 } };
+                        } else null,
+                        .connect => call: {
+                            retry.stage = .close;
+                            retry.result = result;
+                            break :call .{ .number = .close, .args = .{ retry.target, 0, 0, 0, 0, 0 } };
+                        },
+                        .close => null,
+                    };
+                    if (call) |next| {
+                        rewindForHostCall(&regs, next.number, next.args);
+                        try writeRegisters(stopped_pid, &regs);
+                        try request(ptrace.SYSCALL, stopped_pid, 0, 0);
+                        continue;
+                    }
+                    if (retry.stage == .close) result = retry.result;
+                    if (arm) regs.x[8] = retry.syscall_register;
+                    _ = linux.close(state.socket_path_fd.?);
+                    state.socket_path_fd = null;
+                    state.unix_connect_retry = null;
+                }
                 if (state.socket_path_fd) |fd| {
+                    if (result == syscallError(.ACCES) and state.pending_socket_bind == null and task_state.guest_sandbox == null) retry: {
+                        // A guest exec may lose access to the tracer's procfs links.
+                        // The guest-owned descriptor must pin the same socket.
+                        const args = state.restore_args orelse break :retry;
+                        const pinned: filesystem.PinnedPath = .{ .fd = fd };
+                        var buffer: [linux.PATH_MAX]u8 = undefined;
+                        const path = pinned.guestPath(root_fd, &buffer) catch break :retry;
+                        const how: filesystem.OpenHow = .init(.{ .PATH = true, .CLOEXEC = true });
+                        const path_address = scratch_address + @sizeOf(filesystem.OpenHow);
+                        if (!writeGuest(stopped_pid, scratch_address, std.mem.asBytes(&how)) or
+                            !writeGuest(stopped_pid, path_address, path[0 .. path.len + 1])) break :retry;
+                        state.unix_connect_retry = .{ .socket = args[0], .syscall_register = if (arm) regs.x[8] else 0 };
+                        rewindForHostCall(&regs, .openat2, .{ @intCast(root_fd), path_address, scratch_address, @sizeOf(filesystem.OpenHow), 0, 0 });
+                        try writeRegisters(stopped_pid, &regs);
+                        try request(ptrace.SYSCALL, stopped_pid, 0, 0);
+                        continue;
+                    }
                     // Keep a bound socket's alias unique and reversible for this tracer.
                     if (result == 0 and state.pending_socket_bind != null) {
                         unix_bindings.appendAssumeCapacity(state.pending_socket_bind.?);
@@ -8723,7 +10042,30 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         if (args[1] != 0 and !finishWaitStatus(stopped_pid, args[1], if (fatal) |entry| entry.value else null))
                             result = syscallError(.FAULT);
                     }
+                    if (state.return_waitid_info and result == 0) {
+                        var host: linux.siginfo_t = undefined;
+                        if (!readGuest(stopped_pid, scratch_address, std.mem.asBytes(&host))) return error.GuestScratchUnavailable;
+                        const child = host.fields.common.first.piduid;
+                        if (child.pid != 0) {
+                            const exited = host.code >= @backingInt(linux.CLD.EXITED) and host.code <= @backingInt(linux.CLD.DUMPED);
+                            const fatal = if (exited) fatal_child_signals.get(child.pid) else null;
+                            const child_status = host.fields.common.second.sigchld.status;
+                            const child_info: DarwinFaultInfo = .{
+                                .signo = @backingInt(GuestSignal.child),
+                                .code = if (fatal != null) @backingInt(linux.CLD.KILLED) else host.code,
+                                .pid = child.pid,
+                                .uid = child.uid,
+                                .status = if (fatal) |sig| sig else if (host.code == @backingInt(linux.CLD.EXITED)) child_status else darwinWaitSignal(@truncate(@as(u32, @bitCast(child_status)))),
+                            };
+                            if (exited and args[3] & 0x20 == 0 and args[2] != 0) _ = fatal_child_signals.remove(child.pid);
+                            if (!writeGuest(stopped_pid, args[2], std.mem.asBytes(&child_info))) result = syscallError(.FAULT);
+                        }
+                    }
                     if (state.mach_out_of_line) |kind| {
+                        defer if (state.mach_port_set_members) |members| {
+                            std.heap.page_allocator.free(members);
+                            state.mach_port_set_members = null;
+                        };
                         var processor_info: [cpu.max_count]mach.ProcessorInfo = undefined;
                         var ports: [@max(cpu.max_count, scratch_slots)]u32 = undefined;
                         const bytes: []const u8 = switch (kind) {
@@ -8735,6 +10077,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                 for (ports[0..topology.logical], 0..) |*port, index| port.* = mach.processor_port_base + @as(u32, @intCast(index));
                                 break :blk std.mem.sliceAsBytes(ports[0..topology.logical]);
                             },
+                            .iokit_property => &state.iokit_property_data,
+                            .port_set_members => std.mem.sliceAsBytes(state.mach_port_set_members.?),
                             .task_threads => blk: {
                                 const group = state.thread_group orelse stopped_pid;
                                 var count: usize = 0;
@@ -8813,6 +10157,18 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             }
                         }
                     }
+                    if (state.socket_interface) |interface| switch (interface) {
+                        .set => if (result == syscallError(.ADDRNOTAVAIL)) {
+                            result = syscallError(.NXIO);
+                        },
+                        .get => |length| if (result == 0) {
+                            var index: [4]u8 = undefined;
+                            if (!readGuest(stopped_pid, scratch_address, &index)) return error.GuestScratchUnavailable;
+                            std.mem.reverse(u8, &index);
+                            if ((args[3] != 0 and length != 0 and !writeGuest(stopped_pid, args[3], index[0..length])) or
+                                !writeGuest(stopped_pid, args[4], std.mem.asBytes(&length))) result = syscallError(.FAULT);
+                        },
+                    };
                     if (state.return_socket_address) |output| {
                         if (result >= 0 and !finishSocketAddress(stopped_pid, scratch_address, output.address, output.length, unix_bindings.items))
                             result = syscallError(.FAULT);
@@ -8916,6 +10272,19 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     result = descriptors[0];
                     if (arm) regs.x[1] = descriptors[1] else regs.rdx = descriptors[1];
                 }
+                if (state.return_interface_info) |kind| {
+                    if (result == syscallError(.NODEV)) result = syscallError(.NXIO);
+                    if (result == 0) {
+                        var data: [4]u8 = undefined;
+                        const length: usize = if (kind == .flags) 2 else 4;
+                        if (!readGuest(stopped_pid, scratch_address + 16, data[0..length])) return error.GuestScratchUnavailable;
+                        if (kind == .flags) {
+                            const flags = @import("routes.zig").darwinInterfaceFlags(std.mem.readInt(u16, data[0..2], .little));
+                            std.mem.writeInt(u16, data[0..2], flags, .little);
+                        }
+                        if (!writeGuest(stopped_pid, state.restore_args.?[2] + 16, data[0..length])) result = syscallError(.FAULT);
+                    }
+                }
                 if (state.return_drm_prime and result == 0) {
                     const original = state.restore_args.?;
                     const exporting = original[1] == 0xc00c642d;
@@ -8924,6 +10293,15 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     const field: usize = if (exporting) @offsetOf(DrmPrimeHandle, "fd") else @offsetOf(DrmPrimeHandle, "handle");
                     if (!writeGuest(stopped_pid, original[2] + field, std.mem.asBytes(&output)[field..][0..4]))
                         result = syscallError(.FAULT);
+                }
+                if (state.descriptor_guard_change) |change| {
+                    state.descriptor_guard_change = null;
+                    if (result == 0) {
+                        if (change.guard) |guard|
+                            try task_state.guarded_descriptors.put(allocator, change.fd, guard)
+                        else
+                            _ = task_state.guarded_descriptors.remove(change.fd);
+                    }
                 }
                 if (state.forking) {
                     if (arm) regs.x[1] = @intFromBool(result == 0) else regs.rdx = @intFromBool(result == 0);
@@ -8973,7 +10351,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         }
         request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
         if (descriptor_listener) |listener| {
-            if (open_descriptor) |fd| try descriptor_notification.complete(listener, stopped_pid, open_cookie, fd, open_cloexec);
+            if (open_descriptor) |fd| try descriptor_notification.complete(listener, stopped_pid, open_cookie, fd, open_cloexec, &kernel_log);
         }
     }
 }
@@ -8989,6 +10367,26 @@ fn setDarwinEntry(regs: *Registers, entry: usize, stack: usize) void {
         regs.rbp = 0;
         regs.orig_rax = std.math.maxInt(usize);
     }
+}
+
+fn nextSemaphoreSlot(processes: *TraceProcesses) ?usize {
+    var used: SlotMask = 0;
+    var tasks = processes.valueIterator();
+    while (tasks.next()) |item| {
+        if (item.semaphore_wait) |waiting| used |= slotBit(waiting.slot);
+    }
+    const slot = @ctz(~used);
+    return if (slot == scratch_slots) null else slot;
+}
+
+fn prepareSemaphoreWait(regs: *Registers, state: *TraceState, words: *[scratch_slots]u32, slot: usize, endpoint: mach.Endpoint, sequence: *u64, timeout: usize) void {
+    const word = &words[slot];
+    @atomicStore(u32, word, 0, .release);
+    const operation: u32 = @bitCast(linux.FUTEX_OP{ .cmd = .WAIT, .private = false });
+    state.restore_args = syscallArguments(regs.*);
+    setArguments(regs, .{ @intFromPtr(word), operation, 0, timeout, 0, 0 });
+    state.semaphore_wait = .{ .endpoint = endpoint, .slot = slot, .sequence = sequence.* };
+    sequence.* +%= 1;
 }
 
 fn wakeSemaphoreWaiter(waiter: *SemaphoreWait, words: *[scratch_slots]u32, result: isize) void {
@@ -9057,10 +10455,13 @@ fn rewindForHostCall(regs: *Registers, number: linux.SYS, args: [6]usize) void {
     }
 }
 
-fn startForkChild(pid: linux.pid_t, spawn_exec: ?SpawnPlan) !void {
+fn startForkChild(pid: linux.pid_t, state: *TraceState) !void {
     var regs: Registers = undefined;
     try readRegisters(pid, &regs);
-    if (spawn_exec) |*plan| {
+    if (state.fork_descriptor_closes.items.len != 0) {
+        state.fork_close_registers = regs;
+        rewindForHostCall(&regs, .close, .{ @intCast(state.fork_descriptor_closes.items[state.fork_descriptor_closes.items.len - 1]), 0, 0, 0, 0, 0 });
+    } else if (state.spawned_exec) |*plan| {
         if (plan.signal_mask) |*mask|
             try request(ptrace.SETSIGMASK, pid, @sizeOf(linux.sigset_t), @intFromPtr(mask));
         const call = plan.callAt(0);
@@ -9228,8 +10629,16 @@ fn allocateLocalPort(pid: linux.pid_t, output: ?usize, port: mach.LocalPort, tas
         if (!writeGuest(pid, address, std.mem.asBytes(&name))) return null;
     }
     task.local_ports.putAssumeCapacity(name, port);
-    task.next_local_port += 1;
+    task.next_local_port += mach.local_port_stride;
     return name;
+}
+
+test "local Mach port names use distinct Darwin indexes" {
+    var task: TraceState = .{ .working_directory = try WorkingDirectory.init("/") };
+    defer task.local_ports.deinit(std.heap.page_allocator);
+    const first = allocateLocalPort(0, null, .{}, &task).?;
+    const second = allocateLocalPort(0, null, .{}, &task).?;
+    try std.testing.expectEqual((first >> 8) + 1, second >> 8);
 }
 
 fn monotonicTicks() u64 {
@@ -9291,7 +10700,11 @@ fn removeLocalPort(task: *TraceState, name: u32) void {
 }
 
 fn popLocalMessage(port: *mach.LocalPort) void {
-    port.messages[port.message_head].deinit(std.heap.page_allocator);
+    const message = port.messages[port.message_head];
+    if (message.out_of_line) |regions| for (regions) |region| {
+        port.out_of_line_bytes -= region.bytes.len;
+    };
+    message.deinit(std.heap.page_allocator);
     port.receive_sequence +%= 1;
     port.message_count -= 1;
     port.message_head = (port.message_head + 1) % port.messages.len;
@@ -9303,13 +10716,17 @@ fn receiveLocalMachMessage(pid: linux.pid_t, task: *TraceState, receive: MachRec
 }
 
 fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, receive: *MachReceive) isize {
-    const receiver = task.local_ports.getPtr(receive.name) orelse return 0x10004002; // MACH_RCV_INVALID_NAME
-    if (receiver.kind != .receive and receiver.kind != .set) return 0x10004002;
-    const now = monotonicTicks();
+    const receiver = task.local_ports.getPtr(receive.name) orelse return mach.receive_invalid_name;
+    if (receiver.kind != .receive and receiver.kind != .set) return mach.receive_invalid_name;
+    const is_set = receiver.kind == .set;
+    var direct_pending = !is_set;
     var entries = task.local_ports.iterator();
-    while (entries.next()) |entry| {
+    while (if (is_set) entries.next() else if (direct_pending) direct: {
+        direct_pending = false;
+        break :direct @as(@TypeOf(entries.next()), .{ .key_ptr = &receive.name, .value_ptr = receiver });
+    } else null) |entry| {
         const port = entry.value_ptr;
-        if (!portMatches(task, receive.name, entry.key_ptr.*)) continue;
+        if (is_set and !portMatches(task, receive.name, entry.key_ptr.*)) continue;
         if (port.message_count != 0) {
             const member = entry.key_ptr.*;
             const queued = &port.messages[port.message_head];
@@ -9323,7 +10740,7 @@ fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, recei
             }
             const page = std.heap.pageSize();
             if (queued.out_of_line) |regions| {
-                if (receive.workqueue)
+                if (receive.workqueue and regions.len != 0)
                     return reportLargeMachMessage(pid, receive.*, member, @intCast(message_size));
                 var mapping_length: usize = 0;
                 for (regions) |region| mapping_length += std.mem.alignForward(usize, region.bytes.len, page);
@@ -9335,7 +10752,7 @@ fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, recei
             const message = if (length <= small.len) small[0..length] else allocator.alloc(u8, length) catch return mach.receive_vm_space;
             defer if (length > small.len) allocator.free(message);
             @memset(message[0..trailer], 0);
-            _ = receive.trailer.write(message[trailer..], port.receive_sequence, queued.sender_task);
+            _ = receive.trailer.write(message[trailer..], port.receive_sequence, queued.sender);
             const reply_target = queued.reply_target;
             const reply_disposition = queued.reply_disposition;
             const disposition = queued.received_disposition;
@@ -9344,16 +10761,16 @@ fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, recei
             std.mem.writeInt(u32, message[12..16], member, .little);
             std.mem.writeInt(u32, message[20..24], queued.id, .little);
             @memcpy(message[24..message_size], queued.payload);
-            if (queued.out_of_line) |regions| {
-                var address = receive.mapping_address;
-                for (regions) |region| {
-                    if (!writeGuest(pid, address, region.bytes)) return mach.invalid_data;
-                    const offset = 24 + region.descriptor_offset;
-                    std.mem.writeInt(u64, message[offset..][0..8], address, .little);
-                    address += std.mem.alignForward(usize, region.bytes.len, page);
-                }
-            }
-            var installed: [mach.LocalMessage.max_port_descriptors]u32 = undefined;
+            var installed_small: [mach.LocalMessage.max_port_descriptors]u32 = undefined;
+            var required = installed_small.len;
+            if (queued.out_of_line) |regions| for (regions) |region| {
+                if (region.send_rights) |rights| required += rights.len;
+            };
+            const installed = if (required == installed_small.len)
+                &installed_small
+            else
+                allocator.alloc(u32, required) catch return mach.receive_vm_space;
+            defer if (required != installed_small.len) allocator.free(installed);
             var installed_count: usize = 0;
             var delivered = false;
             defer if (!delivered) {
@@ -9364,10 +10781,33 @@ fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, recei
                         removeLocalPort(task, name);
                 }
             };
+            if (queued.out_of_line) |regions| {
+                var address = receive.mapping_address;
+                for (regions) |region| {
+                    if (!writeGuest(pid, address, region.bytes)) return mach.invalid_data;
+                    if (region.send_rights) |rights| {
+                        for (rights, 0..) |right, index| {
+                            const endpoint = right orelse continue;
+                            const name = allocateLocalPort(pid, null, .{ .kind = .send, .refs = 1, .target = endpoint }, task) orelse
+                                return mach.receive_vm_space;
+                            installed[installed_count] = name;
+                            installed_count += 1;
+                            if (!writeGuest(pid, address + index * @sizeOf(u32), std.mem.asBytes(&name))) return mach.invalid_data;
+                        }
+                    }
+                    const offset = 24 + region.descriptor_offset;
+                    std.mem.writeInt(u64, message[offset..][0..8], address, .little);
+                    address += std.mem.alignForward(usize, region.bytes.len, page);
+                }
+            }
+            const inline_start = installed_count;
             const descriptors = queued.descriptors;
             if (descriptors) |rights| {
-                for (rights, 0..) |right, index| {
-                    const descriptor = message[28 + index * mach.LocalMessage.port_descriptor_size ..][0..mach.LocalMessage.port_descriptor_size];
+                var port_offsets: [mach.LocalMessage.max_port_descriptors]usize = undefined;
+                var region_offsets: [mach.LocalMessage.max_port_descriptors]usize = undefined;
+                const layout = parseMachDescriptorLayout(queued.payload, &port_offsets, &region_offsets).?;
+                for (rights, layout.ports) |right, offset| {
+                    const descriptor = message[24 + offset ..][0..mach.LocalMessage.port_descriptor_size];
                     @memset(descriptor, 0);
                     if (right == .empty) {
                         descriptor[10] = right.empty;
@@ -9376,6 +10816,7 @@ fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, recei
                     const name = (switch (right) {
                         .empty => unreachable,
                         .memory => |object| copyMachMemoryRight(task, object),
+                        .task => |target| allocateLocalPort(pid, null, .{ .kind = .task, .refs = 1, .target = target }, task),
                         .receive => allocateLocalPort(pid, null, .{}, task),
                         .port => |port_right| allocateLocalPort(pid, null, if (port_right.send_once)
                             .{ .kind = .send_once, .target = port_right.endpoint }
@@ -9408,16 +10849,17 @@ fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, recei
             }
             delivered = true;
             if (descriptors) |rights| {
-                var index: usize = 0;
+                var index: usize = inline_start;
                 for (rights) |right| {
                     if (right == .empty) continue;
                     // Publish the receive right only after copying the message out.
                     if (right == .receive) {
                         const moved = right.receive.?;
                         task.local_ports.getPtr(installed[index]).?.* = moved.*;
-                        if (moved.no_senders_sync != null) task.has_no_senders_watch = true;
+                        if (moved.no_senders != null) task.has_port_notification_watch = true;
                         moved.messages = &.{};
                         moved.message_count = 0;
+                        moved.out_of_line_bytes = 0;
                     }
                     index += 1;
                 }
@@ -9427,10 +10869,10 @@ fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, recei
             return 0;
         }
         if (!port.timer) continue;
-        updateMachTimer(port, now);
+        if (port.deadline != null) updateMachTimer(port, monotonicTicks());
         if (!port.timer_pending) continue;
         var message: [48 + @as(usize, @backingInt(mach.Trail.access))]u8 = @splat(0);
-        const length = 48 + receive.trailer.write(message[48..], port.receive_sequence, 0);
+        const length = 48 + receive.trailer.write(message[48..], port.receive_sequence, .{});
         if (length > receive.size) {
             if (receive.large) return reportLargeMachMessage(pid, receive.*, entry.key_ptr.*, 48);
             port.receive_sequence +%= 1;
@@ -9456,7 +10898,7 @@ fn portMatches(task: *const TraceState, receiver: u32, member: u32) bool {
     return false;
 }
 
-fn localMachPort(pid: linux.pid_t, number: usize, args: [6]usize, task: *TraceState) isize {
+fn localMachPort(pid: linux.pid_t, group: linux.pid_t, number: usize, args: [6]usize, task: *TraceState, processes: *TraceProcesses, words: *[scratch_slots]u32) isize {
     const invalid_name = 15;
     const invalid_right = 17;
     const invalid_value = 18;
@@ -9490,6 +10932,8 @@ fn localMachPort(pid: linux.pid_t, number: usize, args: [6]usize, task: *TraceSt
     const name: u32 = @intCast(args[1]);
     const port = task.local_ports.getPtr(name) orelse return invalid_name;
     if (number == machNumber(18) and port.kind == .send_once) {
+        if (queuePortNotification(processes, words, port.target.?, mach.send_once_notification, null) == .retry)
+            return 6; // KERN_RESOURCE_SHORTAGE.
         removeLocalPort(task, name);
         return 0;
     }
@@ -9544,8 +10988,18 @@ fn localMachPort(pid: linux.pid_t, number: usize, args: [6]usize, task: *TraceSt
             if (delta != -1) return invalid_value;
             if (port.guard != null) return invalid_argument;
         }
+        if (port.port_destroyed_notify) |target| {
+            switch (queuePortDestroyed(processes, words, task, group, name, port, target)) {
+                .queued => return 0,
+                .retry => {
+                    if (destruct) port.refs = @intCast(@as(i32, port.refs) - delta);
+                    return 6; // KERN_RESOURCE_SHORTAGE.
+                },
+                .dropped => {},
+            }
+        }
         removePortMemberships(task, name);
-        if (port.refs != 0) {
+        if (port.refs != 0 or port.dead_name_notify != null) {
             port.discardMessages(allocator);
             port.kind = .dead;
             port.guard = null;
@@ -9557,6 +11011,12 @@ fn localMachPort(pid: linux.pid_t, number: usize, args: [6]usize, task: *TraceSt
     const refs = @as(i64, port.refs) + delta;
     const maximum: i64 = std.math.maxInt(u16);
     if (delta < -maximum or delta > maximum or refs < 0) return invalid_value;
+    if (refs == 0 and port.kind == .send) {
+        if (port.dead_name_notify) |target| {
+            if (queuePortNotification(processes, words, target, mach.port_deleted_notification, name) == .retry)
+                return 6; // KERN_RESOURCE_SHORTAGE.
+        }
+    }
     if (port.refs != maximum or refs == 0) port.refs = @intCast(@min(maximum, refs));
     if (port.kind != .receive and port.refs == 0) removeLocalPort(task, name);
     return 0;
@@ -9592,46 +11052,263 @@ fn validIOKitMatchingNotification(message: []const u8, binary: bool) bool {
     return references <= 8 and message.len == offset + 4 + @as(usize, references) * 8;
 }
 
-fn ioKitRegistry(pid: linux.pid_t, task: *TraceState, display: ?Framebuffer.Session, destination: u32, id: u32, address: usize, sent: usize, capacity: usize) ?isize {
+fn ioKitRegistryString(message: []const u8, cursor: *usize) ?[]const u8 {
+    if (message.len < cursor.* + 8) return null;
+    if (std.mem.readInt(u32, message[cursor.*..][0..4], .little) != 0) return null;
+    const length = std.mem.readInt(u32, message[cursor.* + 4 ..][0..4], .little);
+    const start = cursor.* + 8;
+    if (length == 0 or length > 128) return null;
+    cursor.* = start + std.mem.alignForward(usize, length, 4);
+    if (message.len < cursor.* or message[start + length - 1] != 0) return null;
+    return message[start..][0 .. length - 1];
+}
+
+fn ioKitMatchesRegistryID(matching: []const u8, registry_id: u64) bool {
+    const key = "<key>IORegistryEntryID</key><integer";
+    const start = (std.mem.indexOf(u8, matching, key) orelse return false) + key.len;
+    const value_start = (std.mem.indexOfScalarPos(u8, matching, start, '>') orelse return false) + 1;
+    const value_end = std.mem.indexOfPos(u8, matching, value_start, "</integer>") orelse return false;
+    const value = std.fmt.parseInt(u64, matching[value_start..value_end], 0) catch return false;
+    return value == registry_id;
+}
+
+fn gpuRegistryID(minor: u8, parent: bool) u64 {
+    return mach.gpu_registry_id + 2 * @as(u64, minor - 128) + @intFromBool(parent);
+}
+
+fn matchingGpu(devices: []const filesystem.RenderDevice, match: mach.GpuMatch, index: usize) ?u8 {
+    var remaining = index;
+    for (devices) |device| {
+        if (match == .agx and !device.asahi) continue;
+        if (match == .pci and device.pci == null) continue;
+        if (remaining == 0) return device.minor;
+        remaining -= 1;
+    }
+    return null;
+}
+
+test "GPU service matching filters a mixed render-node inventory" {
+    const devices = [_]filesystem.RenderDevice{
+        .{ .minor = 128 },
+        .{ .minor = 129, .vendor = 0x106b, .asahi = true },
+        .{ .minor = 130, .vendor = 0x1002, .pci = .{
+            .address = "0000:03:00.0".*,
+            .device = 0x73bf,
+            .subsystem_vendor = 0x1002,
+            .subsystem_device = 0x73bf,
+            .revision = 0,
+            .class_code = 0x030000,
+        } },
+    };
+    try std.testing.expectEqual(@as(?u8, 128), matchingGpu(&devices, .all, 0));
+    try std.testing.expectEqual(@as(?u8, 129), matchingGpu(&devices, .agx, 0));
+    try std.testing.expectEqual(@as(?u8, 130), matchingGpu(&devices, .pci, 0));
+    try std.testing.expectEqual(null, matchingGpu(&devices, .agx, 1));
+    try std.testing.expectEqual(null, matchingGpu(&devices, .pci, 1));
+}
+
+fn permitsGpuConnection(policy: ?GuestSandbox) bool {
+    const sandbox = policy orelse return true;
+    const profile = sandbox.iokit_policy orelse return false;
+    if (profile.version < sandbox_profile.iokit_open_version) return false;
+    return profile.permits(sandbox_profile.iokit_open_operation, .{ .iokit_connection = "IOAccelerator" }) catch false;
+}
+
+fn openGpuRenderNode(root_fd: linux.fd_t, minor: u8) ?linux.fd_t {
+    var path_buffer: [32]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buffer, "/dev/dri/renderD{d}", .{minor}, 0) catch unreachable;
+    const pinned = filesystem.PinnedPath.open(root_fd, path, .{ .NOFOLLOW = true });
+    if (linux.errno(pinned) != .SUCCESS) return null;
+    const node: filesystem.PinnedPath = .{ .fd = @intCast(pinned) };
+    defer node.close();
+    var stat: filesystem.Stat64 = undefined;
+    if (linux.errno(stat.read(node.fd, "", linux.AT.EMPTY_PATH)) != .SUCCESS) return null;
+    const device = filesystem.RenderDevice.fromStat(stat) orelse return null;
+    if (device.minor != minor) return null;
+    var host_buffer: [64]u8 = undefined;
+    const host_path = node.hostPath(&host_buffer) catch return null;
+    const opened = linux.openat(linux.AT.FDCWD, host_path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    return if (linux.errno(opened) == .SUCCESS) @intCast(opened) else null;
+}
+
+fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task: *TraceState, display: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, destination: u32, id: u32, address: usize, sent: usize, capacity: usize, log: *sysctl.KernelMessages) ?isize {
     const no_device = 0xe00002c0;
     const not_found = 0xe00002f0;
     const port = task.local_ports.get(destination);
     const kind = if (port) |entry| entry.kind else null;
     var reply: [96]u8 = undefined;
-    var framebuffer_iterator: ?bool = null;
+    var iterator_entry: @FieldType(mach.LocalPort, "iokit_iterator_entry") = null;
+    var gpu_minor: ?u8 = null;
+    var gpu_match: ?mach.GpuMatch = null;
     var new_kind: @FieldType(mach.LocalPort, "kind") = switch (id) {
         205 => if (destination == mach.host_port) .iokit_main else return null,
-        2800 => if (kind == .framebuffer_service) {
-            if (sent != 24) return mach.invalid_data;
-            const bytes = mach.framebufferClassReply(&reply);
+        2800, 2801 => {
+            var accelerator_class: ?[]const u8 = null;
+            var pci_parent = false;
+            if (kind == .gpu_service or kind == .gpu_device) {
+                for (gpu_devices) |device| {
+                    if (device.minor != port.?.iokit_gpu_minor) continue;
+                    if (device.asahi) accelerator_class = "AGXAccelerator";
+                    if (device.pci != null) {
+                        accelerator_class = "IOGraphicsAccelerator2";
+                        pci_parent = true;
+                    }
+                    break;
+                }
+            }
+            const name: []const u8 = switch (kind orelse return null) {
+                .framebuffer_service => "IOFramebuffer",
+                .gpu_service => accelerator_class orelse "IOAccelerator",
+                .gpu_device => if (pci_parent) "IOPCIDevice" else "IOPlatformDevice",
+                else => return null,
+            };
+            const bytes = if (id == 2800) blk: {
+                if (sent != 24) return mach.invalid_data;
+                break :blk mach.iokitClassReply(name, &reply);
+            } else blk: {
+                var class_request: [40 + 128]u8 = undefined;
+                if (sent > class_request.len or !readGuest(pid, address, class_request[0..sent])) return mach.invalid_data;
+                var cursor: usize = 32;
+                const requested = ioKitRegistryString(class_request[0..sent], &cursor) orelse return mach.invalid_data;
+                if (cursor != sent) return mach.invalid_data;
+                const conforms = std.mem.eql(u8, requested, name) or
+                    (kind == .gpu_service and std.mem.eql(u8, requested, "IOAccelerator")) or
+                    std.mem.eql(u8, requested, "IOService") or
+                    std.mem.eql(u8, requested, "IORegistryEntry") or
+                    std.mem.eql(u8, requested, "OSObject");
+                break :blk mach.iokitConformanceReply(conforms, &reply);
+            };
             if (bytes.len > capacity) return mach.receive_too_large;
             return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
-        } else return null,
+        },
         2802, 2803 => if (kind == .iokit_iterator) blk: {
             if (sent != 24) return mach.invalid_data;
-            if (id == 2802 and port.?.framebuffer_iterator == true) break :blk .framebuffer_service;
+            if (id == 2802) {
+                const iterator = port.?;
+                const selected = if (iterator.iokit_gpu_match) |match|
+                    matchingGpu(gpu_devices, match, iterator.iokit_iterator_index)
+                else
+                    iterator.iokit_gpu_minor;
+                const has_entry = if (iterator.iokit_gpu_match != null) selected != null else iterator.iokit_iterator_index == 0;
+                if (has_entry) {
+                    if (iterator.iokit_iterator_entry) |entry| {
+                        gpu_minor = selected;
+                        break :blk switch (entry) {
+                            .framebuffer_service => .framebuffer_service,
+                            .gpu_service => .gpu_service,
+                            .gpu_device => .gpu_device,
+                        };
+                    }
+                }
+            }
             const bytes = mach.vmReply(id, null, null, if (id == 2802) no_device else 0, &reply);
             if (bytes.len > capacity) return mach.receive_too_large;
             if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
-            if (id == 2803 and port.?.framebuffer_iterator != null)
-                task.local_ports.getPtr(destination).?.framebuffer_iterator = true;
+            if (id == 2803) task.local_ports.getPtr(destination).?.iokit_iterator_index = 0;
             return 0;
         } else return null,
         2804, 2868, 2873, 2884 => if (kind == .iokit_main) .iokit_iterator else return null,
-        2862 => if (kind == .framebuffer_service) blk: {
+        2814 => if (kind == .gpu_service or kind == .gpu_device) blk: {
+            var plane_request: [40 + 128]u8 = undefined;
+            if (sent > plane_request.len or !readGuest(pid, address, plane_request[0..sent])) return mach.invalid_data;
+            var cursor: usize = 32;
+            const plane = ioKitRegistryString(plane_request[0..sent], &cursor) orelse return mach.invalid_data;
+            if (cursor != sent) return mach.invalid_data;
+            if (kind == .gpu_service and std.mem.eql(u8, plane, "IOService")) {
+                iterator_entry = .gpu_device;
+                gpu_minor = port.?.iokit_gpu_minor;
+            }
+            break :blk .iokit_iterator;
+        } else return null,
+        2871 => if (kind == .gpu_service or kind == .gpu_device) {
+            if (sent != 24) return mach.invalid_data;
+            const bytes = mach.iokitRegistryIDReply(id, gpuRegistryID(port.?.iokit_gpu_minor.?, kind == .gpu_device), &reply);
+            if (bytes.len > capacity) return mach.receive_too_large;
+            return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
+        } else return null,
+        2805, 2855 => if (kind == .gpu_service or kind == .gpu_device) {
+            var message: [32 + 2 * (8 + 128) + 4]u8 = undefined;
+            if (sent > message.len or !readGuest(pid, address, message[0..sent])) return mach.invalid_data;
+            var cursor: usize = 32;
+            const plane = if (id == 2855) ioKitRegistryString(message[0..sent], &cursor) orelse return mach.invalid_data else "";
+            const property = ioKitRegistryString(message[0..sent], &cursor) orelse return mach.invalid_data;
+            if (sent != cursor + @as(usize, if (id == 2855) 4 else 0)) return mach.invalid_data;
+            const options = if (id == 2855) std.mem.readInt(u32, message[cursor..][0..4], .little) else 0;
+            const search_parents = std.mem.eql(u8, plane, "IOService") and options & 3 == 3;
+            var numeric: ?u32 = null;
+            for (gpu_devices) |device| {
+                if (device.minor != port.?.iokit_gpu_minor) continue;
+                if (kind == .gpu_device or search_parents or device.asahi) {
+                    if (std.mem.eql(u8, property, "vendor-id")) numeric = device.vendor;
+                }
+                if (kind == .gpu_device or search_parents) {
+                    if (std.mem.eql(u8, property, "device-id")) if (device.pci) |pci| {
+                        numeric = pci.device;
+                    };
+                    if (device.pci) |pci| {
+                        if (std.mem.eql(u8, property, "class-code")) numeric = pci.class_code;
+                        if (std.mem.eql(u8, property, "revision-id")) numeric = pci.revision;
+                    }
+                }
+                break;
+            }
+            const bytes = if (numeric != null) mach.iokitPropertyReply(id, &reply) else mach.vmReply(id, null, null, not_found, &reply);
+            if (bytes.len > capacity) return mach.receive_too_large;
+            if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
+            if (numeric) |value| {
+                state.iokit_property_data = mach.iokitNumericProperty(value);
+                state.mach_out_of_line = .iokit_property;
+            }
+            return 0;
+        } else return null,
+        2862 => if (kind == .framebuffer_service or kind == .gpu_service) blk: {
             var open_request: [80]u8 = undefined;
             if (sent != open_request.len or !readGuest(pid, address, &open_request)) return mach.invalid_data;
             if (open_request[3] & 0x80 == 0 or std.mem.readInt(u32, open_request[24..28], .little) != 2 or
                 std.mem.readInt(u32, open_request[28..32], .little) != mach.task_port or
                 std.mem.readInt(u32, open_request[76..80], .little) != 0) return mach.invalid_data;
-            if (std.mem.readInt(u32, open_request[64..68], .little) != 0) {
-                const bytes = mach.vmReply(id, null, null, 0xe00002c7, &reply);
+            const connection_type = std.mem.readInt(u32, open_request[64..68], .little);
+            const supported = if (kind == .gpu_service) connection_type == mach.gpu_render_connection_type else connection_type == 0;
+            const allowed = kind != .gpu_service or permitsGpuConnection(task.guest_sandbox);
+            if (!supported or !allowed) {
+                if (supported and !allowed) log.print("Seatbelt: thread {d} iokit-open IOAccelerator denied (profile version {d})\n", .{
+                    pid, if (task.guest_sandbox.?.iokit_policy) |profile| profile.version else 0,
+                });
+                const bytes = mach.vmReply(id, null, null, if (supported) 0xe00002e2 else 0xe00002c7, &reply);
                 if (bytes.len > capacity) return mach.receive_too_large;
                 return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
             }
+            if (kind == .gpu_service) {
+                gpu_minor = port.?.iokit_gpu_minor;
+                break :blk .gpu_connection;
+            }
             break :blk .framebuffer_connection;
         } else return null,
-        2865 => if (kind == .framebuffer_connection) {
+        2865 => if (kind == .gpu_connection) {
+            var method_request: [84]u8 = undefined;
+            if (sent != method_request.len or !readGuest(pid, address, &method_request) or !mach.gpuFileportRequest(&method_request))
+                return mach.invalid_data;
+            if (!permitsGpuConnection(task.guest_sandbox)) {
+                const bytes = mach.vmReply(id, null, null, 0xe00002e2, &reply);
+                if (bytes.len > capacity) return mach.receive_too_large;
+                return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
+            }
+            if (capacity < 60) return mach.receive_too_large;
+            const minor = port.?.iokit_gpu_minor.?;
+            const fd = openGpuRenderNode(root_fd, minor) orelse {
+                log.print("brackish: thread {d} could not open renderD{d} for IOAccelerator\n", .{ pid, minor });
+                const bytes = mach.vmReply(id, null, null, no_device, &reply);
+                return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
+            };
+            defer _ = linux.close(fd);
+            const name = copyMachMemoryRight(task, .{ .fd = fd, .size = 0, .fileport = true }) orelse return mach.invalid_data;
+            const bytes = mach.gpuFileportReply(name, &reply);
+            if (!writeGuest(pid, address, bytes)) {
+                dropMachMemoryRight(task, name);
+                return mach.invalid_data;
+            }
+            return 0;
+        } else if (kind == .framebuffer_connection) {
             var method_request: [mach.framebuffer_method_request_max]u8 = undefined;
             if (sent > method_request.len or !readGuest(pid, address, method_request[0..sent])) return mach.invalid_data;
             var method_reply: [mach.framebuffer_method_reply_max]u8 = undefined;
@@ -9643,11 +11320,12 @@ fn ioKitRegistry(pid: linux.pid_t, task: *TraceState, display: ?Framebuffer.Sess
             if (presented) framebuffer.notifyPresent();
             return 0;
         } else return null,
-        2816 => if (kind == .framebuffer_connection) {
+        2816 => if (kind == .framebuffer_connection or kind == .gpu_connection) {
             if (sent != 24) return mach.invalid_data;
             const bytes = mach.vmReply(id, null, null, 0, &reply);
             if (bytes.len > capacity) return mach.receive_too_large;
             if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
+            if (kind == .gpu_connection) removeLocalPort(task, destination);
             return 0;
         } else return null,
         else => return null,
@@ -9667,49 +11345,88 @@ fn ioKitRegistry(pid: linux.pid_t, task: *TraceState, display: ?Framebuffer.Sess
         if (sent > matching_request.len or !readGuest(pid, address, matching_request[0..sent])) return mach.invalid_data;
         const matching = mach.iokitMatchingPayload(matching_request[0..sent]) orelse return mach.invalid_data;
         const matches_framebuffer = display != null and std.mem.indexOf(u8, matching, "<key>IOProviderClass</key><string>IOFramebuffer</string>") != null;
-        if (id == 2804 and matches_framebuffer) framebuffer_iterator = true;
-        if (id == 2873) {
-            if (matches_framebuffer) {
-                new_kind = .framebuffer_service;
-            } else {
-                const bytes = mach.vmReply(id, null, null, not_found, &reply);
-                if (bytes.len > capacity) return mach.receive_too_large;
-                return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
+        const provider = "<key>IOProviderClass</key><string>";
+        const accelerator: ?mach.GpuMatch = if (std.mem.indexOf(u8, matching, provider ++ "IOAccelerator</string>") != null)
+            .all
+        else if (std.mem.indexOf(u8, matching, provider ++ "AGXAccelerator</string>") != null)
+            .agx
+        else if (std.mem.indexOf(u8, matching, provider ++ "IOGraphicsAccelerator2</string>") != null)
+            .pci
+        else
+            null;
+        var matched: @FieldType(mach.LocalPort, "iokit_iterator_entry") = if (matches_framebuffer) .framebuffer_service else null;
+        if (accelerator) |match| {
+            gpu_minor = matchingGpu(gpu_devices, match, 0);
+            if (gpu_minor != null) matched = .gpu_service;
+        }
+        if (matched == null) {
+            for (gpu_devices) |device| {
+                const minor = device.minor;
+                if (ioKitMatchesRegistryID(matching, gpuRegistryID(minor, false))) {
+                    gpu_minor = minor;
+                    matched = .gpu_service;
+                    break;
+                }
+                if (ioKitMatchesRegistryID(matching, gpuRegistryID(minor, true))) {
+                    gpu_minor = minor;
+                    matched = .gpu_device;
+                    break;
+                }
             }
+        }
+        if (id == 2804) {
+            iterator_entry = matched;
+            if (matched == .gpu_service) gpu_match = accelerator;
+        } else if (matched) |service| {
+            new_kind = switch (service) {
+                .framebuffer_service => .framebuffer_service,
+                .gpu_service => .gpu_service,
+                .gpu_device => .gpu_device,
+            };
+        } else {
+            const bytes = mach.vmReply(id, null, null, not_found, &reply);
+            if (bytes.len > capacity) return mach.receive_too_large;
+            return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
         }
     }
     if (capacity < @as(usize, if (id == 2862) 60 else 48)) return mach.receive_too_large;
-    if (new_kind == .framebuffer_service) {
+    if (new_kind == .framebuffer_service or new_kind == .gpu_service or new_kind == .gpu_device) {
         var entries = task.local_ports.iterator();
         while (entries.next()) |entry| {
-            if (entry.value_ptr.kind != .framebuffer_service) continue;
+            if (entry.value_ptr.kind != new_kind or entry.value_ptr.iokit_gpu_minor != gpu_minor) continue;
             const bytes = mach.portReply(id, entry.key_ptr.*, &reply);
             if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
             entry.value_ptr.refs +|= 1;
-            if (id == 2802) task.local_ports.getPtr(destination).?.framebuffer_iterator = false;
+            if (id == 2802) task.local_ports.getPtr(destination).?.iokit_iterator_index += 1;
             return 0;
         }
     }
     const name = allocateLocalPort(pid, null, .{
         .kind = new_kind,
         .refs = 1,
-        .framebuffer_iterator = framebuffer_iterator,
+        .iokit_iterator_entry = iterator_entry,
+        .iokit_gpu_minor = gpu_minor,
+        .iokit_gpu_match = gpu_match,
     }, task) orelse return mach.invalid_data;
     const bytes = if (id == 2862) mach.iokitOpenReply(name, &reply) else mach.portReply(id, name, &reply);
     if (!writeGuest(pid, address, bytes)) {
         removeLocalPort(task, name);
         return mach.invalid_data;
     }
-    if (id == 2802) task.local_ports.getPtr(destination).?.framebuffer_iterator = false;
+    if (id == 2802) task.local_ports.getPtr(destination).?.iokit_iterator_index += 1;
     return 0;
 }
 
 fn machWaitArguments(pid: linux.pid_t, task: *TraceState, receive: MachReceive, scratch_address: usize, word: *u32) ?[6]usize {
     var wake = receive.deadline;
-    var entries = task.local_ports.iterator();
-    while (entries.next()) |entry| {
-        if (portMatches(task, receive.name, entry.key_ptr.*)) {
-            if (entry.value_ptr.deadline) |deadline| wake = @min(wake, deadline);
+    if (task.local_ports.getPtr(receive.name)) |receiver| {
+        if (receiver.deadline) |deadline| wake = @min(wake, deadline);
+        if (receiver.kind == .set) {
+            for (task.port_memberships.items) |membership| {
+                if (membership.set != receive.name) continue;
+                const member = task.local_ports.getPtr(membership.port) orelse continue;
+                if (member.deadline) |deadline| wake = @min(wake, deadline);
+            }
         }
     }
     var timeout: usize = 0;
@@ -9724,6 +11441,8 @@ fn machWaitArguments(pid: linux.pid_t, task: *TraceState, receive: MachReceive, 
 }
 
 fn pendingMachMember(task: *TraceState, name: u32) ?u32 {
+    const receiver = task.local_ports.getPtr(name) orelse return null;
+    if (receiver.kind != .set) return if (receiver.message_count != 0) name else null;
     var ports = task.local_ports.iterator();
     while (ports.next()) |entry| {
         const member = entry.key_ptr.*;
@@ -9748,11 +11467,11 @@ fn peekMachPort(task: *TraceState, body: *const [48]u8, reply: *[96]u8, peek_rep
     const index = sequence -% port.receive_sequence;
     if (index < port.message_count) {
         const message = &port.messages[(port.message_head + index) % port.messages.len];
-        return mach.portPeekReply(sequence, @intCast(24 + message.payload.len), message.id, trailer, message.sender_task, peek_reply);
+        return mach.portPeekReply(sequence, @intCast(24 + message.payload.len), message.id, trailer, message.sender, peek_reply);
     }
     if (port.timer and index == 0) {
         updateMachTimer(port, monotonicTicks());
-        if (port.timer_pending) return mach.portPeekReply(sequence, 48, 0, trailer, 0, peek_reply);
+        if (port.timer_pending) return mach.portPeekReply(sequence, 48, 0, trailer, .{}, peek_reply);
     }
     return mach.vmReply(id, null, null, 5, reply); // KERN_FAILURE: no matching message.
 }
@@ -9808,7 +11527,7 @@ fn guestMachPortAttributes(pid: linux.pid_t, group: linux.pid_t, task: *TraceSta
             0, // Outstanding send-once rights are not counted here.
             @intFromBool(port.refs != 0 or hasMachSendRights(processes, identity)),
             0, // No port-deleted notification.
-            @intFromBool(port.no_senders_sync != null),
+            @intFromBool(port.no_senders != null),
             (if (port.guard != null) @as(u32, 2) else 0) | (if (port.importance_receiver) @as(u32, 8) else 0),
         };
     }
@@ -9881,6 +11600,11 @@ test "Mach send routing resolves the current owner of a receive identity" {
 fn hasMachSendRights(processes: *TraceProcesses, endpoint: mach.Endpoint) bool {
     var tasks = processes.valueIterator();
     while (tasks.next()) |task| {
+        if (task.bootstrap_port == .endpoint and sameEndpoint(task.bootstrap_port.endpoint, endpoint))
+            return true;
+        for (task.registered_ports) |registered| {
+            if (registered == .endpoint and sameEndpoint(registered.endpoint, endpoint)) return true;
+        }
         var ports = task.local_ports.valueIterator();
         while (ports.next()) |port| {
             if (port.kind == .send and port.refs != 0) {
@@ -9891,6 +11615,11 @@ fn hasMachSendRights(processes: *TraceProcesses, endpoint: mach.Endpoint) bool {
             for (0..port.message_count) |offset| {
                 const message = &port.messages[(port.message_head + offset) % port.messages.len];
                 if (message.reply_disposition == 17 and sameEndpoint(message.reply_target.?, endpoint)) return true;
+                if (message.out_of_line) |regions| for (regions) |region| {
+                    for (region.send_rights orelse continue) |right| {
+                        if (right != null and sameEndpoint(right.?, endpoint)) return true;
+                    }
+                };
                 if (message.descriptors) |descriptors| {
                     for (descriptors) |right| {
                         if (right == .port and !right.port.send_once and sameEndpoint(right.port.endpoint, endpoint)) return true;
@@ -9902,42 +11631,159 @@ fn hasMachSendRights(processes: *TraceProcesses, endpoint: mach.Endpoint) bool {
     return false;
 }
 
-fn deliverNoSenders(processes: *TraceProcesses, words: *[scratch_slots]u32) void {
+fn queuePortDestroyed(processes: *TraceProcesses, words: *[scratch_slots]u32, task: *TraceState, group: linux.pid_t, name: u32, port: *mach.LocalPort, target: mach.Endpoint) enum { queued, dropped, retry } {
+    const owner = machReceiveOwner(processes, target) orelse return .dropped;
+    const destination_task = processes.getPtr(owner.task).?;
+    const destination = destination_task.local_ports.getPtr(owner.name).?;
+    if (destination == port) return .dropped;
+    if (destination.message_count == mach.port_queue_limit_kernel) return .retry;
+    const allocator = std.heap.page_allocator;
+    destination.reserveMessage(allocator) catch return .retry;
+    const payload = allocator.alloc(u8, 4 + mach.LocalMessage.port_descriptor_size) catch return .retry;
+    const descriptors = allocator.alloc(mach.LocalMessage.PortDescriptor, 1) catch {
+        allocator.free(payload);
+        return .retry;
+    };
+    const moved = allocator.create(mach.LocalPort) catch {
+        allocator.free(descriptors);
+        allocator.free(payload);
+        return .retry;
+    };
+    @memset(payload, 0);
+    std.mem.writeInt(u32, payload[0..4], 1, .little);
+    payload[14] = 16; // MOVE_RECEIVE.
+    const identity = port.receiveIdentity(.{ .task = group, .name = name });
+    moved.* = port.*;
+    moved.receive_identity = identity;
+    moved.refs = 0;
+    moved.guard = null;
+    moved.dead_name_notify = null;
+    moved.port_destroyed_notify = null;
+    moved.send_possible = .none;
+    descriptors[0] = .{ .receive = moved };
+    destination.messages[(destination.message_head + destination.message_count) % destination.messages.len] = .{
+        .id = mach.port_destroyed_notification,
+        .reply_target = null,
+        .reply_disposition = 0,
+        .received_disposition = 18,
+        .payload = payload,
+        .descriptors = descriptors,
+    };
+    destination.message_count += 1;
+    const refs = port.refs;
+    port.* = .{ .kind = .send, .refs = refs, .target = identity, .dead_name_notify = port.dead_name_notify, .send_possible = port.send_possible };
+    // The old name has lost its receive right even though the port survives.
+    wakeMachReceivers(task, group, name, processes, words);
+    removePortMemberships(task, name);
+    if (refs == 0) removeLocalPort(task, name);
+    wakeMachReceivers(destination_task, owner.task, owner.name, processes, words);
+    return .queued;
+}
+
+fn queuePortNotification(processes: *TraceProcesses, words: *[scratch_slots]u32, target: mach.Endpoint, id: u32, value: ?u32) enum { queued, dropped, retry } {
+    const owner = machReceiveOwner(processes, target);
+    const receiver_task = if (owner) |receiver| processes.getPtr(receiver.task).? else null;
+    const port = if (owner) |receiver|
+        receiver_task.?.local_ports.getPtr(receiver.name).?
+    else
+        machReceiveInTransit(processes, target) orelse return .dropped;
+    if (port.message_count == mach.port_queue_limit_kernel) {
+        if (receiver_task) |receiver| receiver.notification_queue_full = true;
+        return .retry;
+    }
+    const allocator = std.heap.page_allocator;
+    port.reserveMessage(allocator) catch return .retry;
+    const payload = allocator.alloc(u8, if (value != null) 12 else 0) catch return .retry;
+    if (value) |body| {
+        @memset(payload, 0);
+        payload[4] = 1; // NDR little-endian integer representation.
+        std.mem.writeInt(u32, payload[8..12], body, .little);
+    }
+    port.messages[(port.message_head + port.message_count) % port.messages.len] = .{
+        .id = id,
+        .reply_target = null,
+        .reply_disposition = 0,
+        .received_disposition = 18,
+        .payload = payload,
+    };
+    port.message_count += 1;
+    if (owner) |receiver|
+        wakeMachReceivers(receiver_task.?, receiver.task, receiver.name, processes, words);
+    return .queued;
+}
+
+fn deliverPortNotifications(processes: *TraceProcesses, words: *[scratch_slots]u32) void {
+    var receivers = processes.valueIterator();
+    while (receivers.next()) |receiver| receiver.notification_queue_full = false;
+    var senders = processes.valueIterator();
+    while (senders.next()) |sender| {
+        const waiting = sender.mach_send_wait orelse continue;
+        if (machReceiveOwner(processes, waiting.destination)) |owner| {
+            const receiver = processes.getPtr(owner.task).?;
+            const destination = receiver.local_ports.getPtr(owner.name).?;
+            const limit = if (waiting.bypass_limit) mach.port_queue_limit_kernel else destination.queue_limit;
+            if (destination.message_count >= limit) {
+                receiver.notification_queue_full = true;
+                continue;
+            }
+        }
+        const word = &words[waiting.slot];
+        @atomicStore(u32, word, 1, .release);
+        _ = linux.futex_4arg(word, .{ .cmd = .WAKE, .private = false }, 1, null);
+    }
     var tasks = processes.iterator();
     while (tasks.next()) |task_entry| {
         const task = task_entry.value_ptr;
-        if (!task.has_no_senders_watch) continue;
-        task.has_no_senders_watch = false;
-        task.no_senders_queue_full = false;
+        if (!task.has_port_notification_watch) continue;
+        task.has_port_notification_watch = false;
         var ports = task.local_ports.iterator();
         while (ports.next()) |entry| {
             const port = entry.value_ptr;
-            const sync = port.no_senders_sync orelse continue;
-            if (port.kind != .receive) continue;
-            task.has_no_senders_watch = true;
-            if (port.make_send_count < sync or port.refs != 0) continue;
-            if (port.message_count == mach.port_queue_limit_max) {
-                task.no_senders_queue_full = true;
-                continue;
+            if (port.dead_name_notify) |target| {
+                task.has_port_notification_watch = true;
+                if (port.kind == .send and port.target != null and
+                    machReceiveOwner(processes, port.target.?) == null and machReceiveInTransit(processes, port.target.?) == null)
+                {
+                    port.kind = .dead;
+                    port.target = null;
+                }
+                if (port.kind == .dead) switch (queuePortNotification(processes, words, target, mach.dead_name_notification, entry.key_ptr.*)) {
+                    .queued => {
+                        port.refs +|= 1;
+                        port.dead_name_notify = null;
+                    },
+                    .dropped => port.dead_name_notify = null,
+                    .retry => {},
+                };
+                if (port.send_possible == .armed and port.kind != .dead) {
+                    const owner: mach.Endpoint = .{ .task = task_entry.key_ptr.*, .name = entry.key_ptr.* };
+                    const watched = port.target orelse port.receiveIdentity(owner);
+                    const receiver = if (machReceiveOwner(processes, watched)) |destination|
+                        processes.getPtr(destination.task).?.local_ports.getPtr(destination.name)
+                    else
+                        machReceiveInTransit(processes, watched);
+                    if (receiver) |queue| {
+                        if (queue.message_count >= queue.queue_limit) {
+                            if (machReceiveOwner(processes, watched)) |destination|
+                                processes.getPtr(destination.task).?.notification_queue_full = true;
+                        }
+                        if (queue.message_count < queue.queue_limit and
+                            queuePortNotification(processes, words, target, mach.send_possible_notification, entry.key_ptr.*) != .retry)
+                        {
+                            port.dead_name_notify = null;
+                            port.send_possible = .none;
+                        }
+                    }
+                }
             }
+            const notification = port.no_senders orelse continue;
+            if (port.kind != .receive) continue;
+            task.has_port_notification_watch = true;
+            if (port.make_send_count < notification.sync or port.refs != 0) continue;
             const endpoint: mach.Endpoint = .{ .task = task_entry.key_ptr.*, .name = entry.key_ptr.* };
             if (hasMachSendRights(processes, port.receiveIdentity(endpoint))) continue;
-            port.reserveMessage(std.heap.page_allocator) catch continue;
-            const payload = std.heap.page_allocator.alloc(u8, 12) catch continue;
-            @memset(payload, 0);
-            payload[4] = 1; // NDR little-endian integer representation.
-            std.mem.writeInt(u32, payload[8..12], port.make_send_count, .little);
-            port.messages[(port.message_head + port.message_count) % port.messages.len] = .{
-                .id = mach.no_senders_notification,
-                .reply_target = null,
-                .reply_disposition = 0,
-                .received_disposition = 18,
-                .sender_task = 0,
-                .payload = payload,
-            };
-            port.message_count += 1;
-            port.no_senders_sync = null;
-            wakeMachReceivers(task, endpoint.task, endpoint.name, processes, words);
+            if (queuePortNotification(processes, words, notification.destination, mach.no_senders_notification, port.make_send_count) != .retry)
+                port.no_senders = null;
         }
     }
 }
@@ -9975,6 +11821,7 @@ fn beginMachReceive(pid: linux.pid_t, regs: *Registers, state: *TraceState, task
     var tasks = processes.valueIterator();
     while (tasks.next()) |thread| {
         if (thread.timer_wait) |waiting| used |= slotBit(waiting.slot);
+        if (thread.mach_send_wait) |waiting| used |= slotBit(waiting.slot);
     }
     receive.slot = @ctz(~used);
     if (receive.slot == scratch_slots) return mach.receive_vm_space;
@@ -9984,7 +11831,7 @@ fn beginMachReceive(pid: linux.pid_t, regs: *Registers, state: *TraceState, task
     return 0;
 }
 
-fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, registry: *BootstrapRegistry, processes: *TraceProcesses, id: u32, address: usize, sent_size: usize, capacity: usize, config_pid: ?linux.pid_t) isize {
+fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, registry: *BootstrapRegistry, processes: *TraceProcesses, id: u32, address: usize, sent_size: usize, capacity: usize, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, host_keychain: bool) isize {
     const allocator = std.heap.page_allocator;
     var input: [188]u8 = undefined;
     var reply: [96]u8 = undefined;
@@ -10001,7 +11848,12 @@ fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, 
     const end = std.mem.indexOfScalar(u8, input[32..160], 0) orelse return mach.invalid_data;
     if (end == 0) return mach.invalid_data;
     const service = input[32..][0..end];
-    const system_config = std.mem.eql(u8, service, configd_service);
+    const privileged_pid = if (std.mem.eql(u8, service, configd_service))
+        config_pid
+    else if (std.mem.eql(u8, service, notifyd_service))
+        notify_pid
+    else
+        null;
     if (id == 404 and task.guest_sandbox != null and
         task.guest_sandbox.?.named_mach.denies(service, false, task.guest_sandbox.?.mach_lookup_denied))
     {
@@ -10010,22 +11862,24 @@ fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, 
         return if (writeGuest(pid, address, result)) 0 else mach.invalid_data;
     }
     const existing = registry.get(service);
-    const endpoint = if (existing) |candidate| endpoint: {
+    const registered = if (existing) |candidate| endpoint: {
         if (machReceiveOwner(processes, candidate) != null) break :endpoint candidate;
         if (registry.fetchRemove(service)) |removed| allocator.free(removed.key);
         break :endpoint null;
     } else null;
-    // Only the session-managed configd may satisfy a privileged configd
-    // lookup for a non-root guest. An ordinary registration is unprivileged.
-    const trusted_config = system_config and config_pid != null and
-        (if (endpoint) |owner| owner.task == config_pid.? else false);
-    const error_code: u32 = if (id == 402 and system_config and config_pid != null and task_pid != config_pid.?)
+    const endpoint = registered orelse if (id == 404 and host_keychain and std.mem.eql(u8, service, secd_service))
+        host_keychain_endpoint
+    else
+        null;
+    // Only session-managed daemons may satisfy these privileged lookups.
+    const trusted_service = if (endpoint) |owner| privileged_pid == owner.task else false;
+    const error_code: u32 = if (id == 402 and privileged_pid != null and task_pid != privileged_pid.?)
         1100
     else if (id == 402 and endpoint != null)
         1101
     else if (id == 404 and endpoint == null)
         1102
-    else if (flags & privileged_server != 0 and linux.geteuid() != 0 and !trusted_config)
+    else if (flags & privileged_server != 0 and linux.geteuid() != 0 and !trusted_service)
         1100
     else
         0;
@@ -10045,7 +11899,7 @@ fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, 
         if (owned_name) |key| allocator.free(key);
         return mach.receive_vm_space;
     };
-    const bytes = mach.bootstrapReply(id, port, if (endpoint) |target| target.task else task_pid, trusted_config, &reply);
+    const bytes = mach.bootstrapReply(id, port, if (endpoint) |target| target.task else task_pid, trusted_service, &reply);
     if (!writeGuest(pid, address, bytes)) {
         removeLocalPort(task, port);
         if (owned_name) |key| allocator.free(key);
@@ -10056,6 +11910,7 @@ fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, 
 }
 
 fn builtinSendRefs(task: *TraceState, processes: *TraceProcesses, group: linux.pid_t, name: u32) ?*u16 {
+    if (name == mach.task_port) return &task.task_port_refs;
     if (name == mach.host_port) return &task.host_port_refs;
     if (name == mach.thread_port) return &task.thread_port_refs;
     if (name < thread_port_base or name >= thread_port_limit or task.local_ports.contains(name)) return null;
@@ -10078,14 +11933,11 @@ fn builtinSendModRefs(refs: *u16, deallocate: bool, args: [6]usize) isize {
     return 0;
 }
 
-fn parseMachPortDescriptors(payload: []const u8, task: *const TraceState, pid: linux.pid_t, header_move: ?u32, destination: mach.Endpoint, reply: ?mach.Endpoint, destination_in_transit: bool, output: []mach.LocalMessage.PortDescriptor) ?[]mach.LocalMessage.PortDescriptor {
-    if (payload.len < 4) return null;
-    const count = std.mem.readInt(u32, payload[0..4], .little);
+fn parseMachPortDescriptors(payload: []const u8, offsets: []const usize, task: *const TraceState, pid: linux.pid_t, header_move: ?u32, destination: mach.Endpoint, reply: ?mach.Endpoint, destination_in_transit: bool, output: []mach.LocalMessage.PortDescriptor) ?[]mach.LocalMessage.PortDescriptor {
+    const count = offsets.len;
     const size = mach.LocalMessage.port_descriptor_size;
-    if (count > output.len or count > (payload.len - 4) / size) return null;
-    for (output[0..count], 0..) |*right, index| {
-        const descriptor = payload[4 + index * size ..][0..size];
-        if (descriptor[11] != 0) return null; // MACH_MSG_PORT_DESCRIPTOR
+    for (output[0..count], offsets, 0..) |*right, descriptor_offset, index| {
+        const descriptor = payload[descriptor_offset..][0..size];
         const name = std.mem.readInt(u32, descriptor[0..4], .little);
         if (name == 0) {
             right.* = .{ .empty = switch (descriptor[10]) {
@@ -10099,9 +11951,15 @@ fn parseMachPortDescriptors(payload: []const u8, task: *const TraceState, pid: l
         var moves: usize = 1 + @as(usize, @intFromBool(header_move == name));
         if (descriptor[10] == 17) {
             for (0..index) |previous_index| {
-                const previous = payload[4 + previous_index * size ..][0..size];
+                const previous = payload[offsets[previous_index]..][0..size];
                 if (previous[10] == 17 and std.mem.readInt(u32, previous[0..4], .little) == name) moves += 1;
             }
+        }
+        if (name == mach.task_port) {
+            if ((descriptor[10] != 17 and descriptor[10] != 19) or task.task_port_refs == 0 or
+                (descriptor[10] == 17 and moves > task.task_port_refs)) return null;
+            right.* = .{ .task = .{ .task = pid, .name = task.task_generation } };
+            continue;
         }
         if (name >= mach.memory_port_base and name < mach.memory_port_limit) {
             if (descriptor[10] != 17 and descriptor[10] != 19) return null;
@@ -10115,6 +11973,12 @@ fn parseMachPortDescriptors(payload: []const u8, task: *const TraceState, pid: l
         }
         const port = task.local_ports.getPtr(name) orelse return null;
         if (port.timer) return null;
+        if (port.kind == .task) {
+            if ((descriptor[10] != 17 and descriptor[10] != 19) or port.refs == 0 or
+                (descriptor[10] == 17 and moves > port.refs)) return null;
+            right.* = .{ .task = port.target.? };
+            continue;
+        }
         switch (descriptor[10]) {
             16 => { // MOVE_RECEIVE
                 const identity = port.receiveIdentity(.{ .task = pid, .name = name });
@@ -10123,7 +11987,7 @@ fn parseMachPortDescriptors(payload: []const u8, task: *const TraceState, pid: l
                     (reply != null and sameEndpoint(identity, reply.?))) return null;
                 for (0..count) |other_index| {
                     if (other_index == index) continue;
-                    const other = payload[4 + other_index * size ..][0..size];
+                    const other = payload[offsets[other_index]..][0..size];
                     if (std.mem.readInt(u32, other[0..4], .little) == name) return null;
                 }
                 // Keep transfer messages out of an in-transit queue so
@@ -10147,7 +12011,7 @@ fn parseMachPortDescriptors(payload: []const u8, task: *const TraceState, pid: l
             18 => { // MOVE_SEND_ONCE
                 if (port.kind != .send_once or port.target == null or header_move == name) return null;
                 for (0..index) |previous_index| {
-                    const previous = payload[4 + previous_index * size ..][0..size];
+                    const previous = payload[offsets[previous_index]..][0..size];
                     if (previous[10] == 18 and std.mem.readInt(u32, previous[0..4], .little) == name) return null;
                 }
             },
@@ -10228,30 +12092,88 @@ fn unmapFramebuffer(pid: linux.pid_t, regs: *Registers, state: *TraceState, task
     return if (writeGuest(pid, message, bytes)) 0 else mach.invalid_data;
 }
 
-fn copyMachOutOfLine(pid: linux.pid_t, allocator: std.mem.Allocator, payload: []u8) ![]mach.LocalMessage.OutOfLine {
+const MachDescriptorLayout = struct { ports: []const usize, regions: []const usize };
+
+fn parseMachDescriptorLayout(payload: []const u8, port_offsets: *[mach.LocalMessage.max_port_descriptors]usize, region_offsets: *[mach.LocalMessage.max_port_descriptors]usize) ?MachDescriptorLayout {
+    if (payload.len < 4) return null;
     const count = std.mem.readInt(u32, payload[0..4], .little);
-    if (count == 0 or count > 2 or payload.len < 4 + count * 16) return error.InvalidDescriptor;
-    var regions: [2]mach.LocalMessage.OutOfLine = undefined;
+    if (count > mach.LocalMessage.max_port_descriptors) return null;
+    var offset: usize = 4;
+    var port_count: usize = 0;
+    var region_count: usize = 0;
+    for (0..count) |_| {
+        if (payload.len - offset < 12) return null;
+        switch (payload[offset + 11]) {
+            0 => {
+                port_offsets[port_count] = offset;
+                port_count += 1;
+                offset += 12;
+            },
+            1, 2, 3 => { // OOL memory, OOL ports, OOL volatile memory.
+                if (payload.len - offset < 16) return null;
+                region_offsets[region_count] = offset;
+                region_count += 1;
+                offset += 16;
+            },
+            else => return null,
+        }
+    }
+    return .{ .ports = port_offsets[0..port_count], .regions = region_offsets[0..region_count] };
+}
+
+const MachSendSpace = struct { task: *const TraceState, group: linux.pid_t };
+
+fn copyMachOutOfLine(pid: linux.pid_t, allocator: std.mem.Allocator, payload: []u8, offsets: []const usize, queued_bytes: usize, sender_unmap: ?*@FieldType(TraceState, "removed_mapping"), space: ?MachSendSpace) ![]mach.LocalMessage.OutOfLine {
+    var regions: [mach.LocalMessage.max_port_descriptors]mach.LocalMessage.OutOfLine = undefined;
     var used: usize = 0;
-    errdefer for (regions[0..used]) |region| allocator.free(region.bytes);
-    var available: usize = mach.LocalMessage.payload_capacity;
-    for (0..count) |index| {
-        const offset = 4 + index * 16;
+    errdefer for (regions[0..used]) |region| region.deinit(allocator);
+    var copied: usize = 0;
+    for (offsets) |offset| {
         const descriptor = payload[offset..][0..16];
-        const size = std.mem.readInt(u32, descriptor[12..16], .little);
-        // Accept byte descriptors and empty optional port arrays.
-        if (descriptor[11] != 1 and !(index == 1 and descriptor[11] == 2 and size == 0))
-            return error.InvalidDescriptor;
-        if (descriptor[11] == 1 and (descriptor[8] > 1 or (descriptor[8] == 1 and size != 0) or descriptor[9] > 1 or size > available))
-            return error.InvalidDescriptor;
+        const port_array = descriptor[11] == 2;
+        const count = std.mem.readInt(u32, descriptor[12..16], .little);
+        const size = if (port_array) @as(usize, count) * @sizeOf(u32) else count;
+        if (descriptor[8] > 1 or descriptor[9] > 1) return error.InvalidDescriptor;
+        if (size > mach.port_out_of_line_capacity - copied) return error.InvalidDescriptor;
+        copied += size;
+        if (copied > mach.port_out_of_line_capacity - queued_bytes) return error.QueueFull;
         const source = std.mem.readInt(u64, descriptor[0..8], .little);
+        if (descriptor[8] == 1 and size != 0) {
+            const unmap = sender_unmap orelse return error.InvalidDescriptor;
+            if (unmap.* != null) return error.InvalidDescriptor;
+            const page = std.heap.pageSize();
+            const start = std.mem.alignBackward(usize, source, page);
+            const end = std.math.add(usize, source, size) catch return error.InvalidDescriptor;
+            const rounded_end = std.mem.alignBackward(usize, std.math.add(usize, end, page - 1) catch return error.InvalidDescriptor, page);
+            unmap.* = .{ .start = start, .end = rounded_end };
+        }
         @memset(descriptor[0..8], 0);
         if (size == 0) continue;
         const bytes = try allocator.alloc(u8, size);
         regions[used] = .{ .bytes = bytes, .descriptor_offset = offset };
         used += 1;
         if (!readGuest(pid, source, bytes)) return error.InvalidDescriptor;
-        available -= size;
+        if (port_array) {
+            const sender = space orelse return error.InvalidDescriptor;
+            const make_send = descriptor[10] == 20;
+            if (!make_send and descriptor[10] != 19) return error.InvalidDescriptor;
+            const rights = try allocator.alloc(?mach.Endpoint, count);
+            regions[used - 1].send_rights = rights;
+            regions[used - 1].make_send = make_send;
+            for (rights, 0..) |*right, index| {
+                const name = std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little);
+                if (name == 0 or name == std.math.maxInt(u32)) {
+                    right.* = null;
+                    continue;
+                }
+                const port = sender.task.local_ports.getPtr(name) orelse return error.InvalidDescriptor;
+                if (port.timer or port.semaphore_count != null or
+                    (port.kind != .receive and (make_send or port.kind != .send)) or
+                    (!make_send and port.refs == 0)) return error.InvalidDescriptor;
+                right.* = port.target orelse port.receiveIdentity(.{ .task = sender.group, .name = name });
+            }
+            descriptor[10] = 17; // Copyout produces send rights.
+        }
     }
     return allocator.dupe(mach.LocalMessage.OutOfLine, regions[0..used]);
 }
@@ -10262,7 +12184,140 @@ fn logMachMapShortage(log: *sysctl.KernelMessages, pid: linux.pid_t, reason: []c
     log.append(line);
 }
 
-fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, state: *TraceState, task_state: *TraceState, topology: cpu.Topology, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, config_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages) isize {
+const KeychainJob = struct {
+    const Result = struct {
+        message: ?mach.LocalMessage = null,
+        failure: ?anyerror = null,
+    };
+
+    ready: std.atomic.Value(bool) = .init(false),
+    future: ?std.Io.Future(Result) = null,
+    recipient: mach.Endpoint = undefined,
+    identity: mach.Endpoint = undefined,
+    generation: u32 = 0,
+
+    fn work(ready: *std.atomic.Value(bool), host: SecretService.Host, call: KeychainCall, regions: []mach.LocalMessage.OutOfLine, executable: [32]u8) Result {
+        defer ready.store(true, .release);
+        const allocator = std.heap.page_allocator;
+        defer freeRequest(regions);
+        var backend = host.connectInteractive(allocator) catch |err| return .{
+            .message = call.encodeReply(allocator, @import("keychain_message.zig").backendFailure(err)) catch null,
+            .failure = err,
+        };
+        defer backend.deinit();
+        const application = std.fmt.bytesToHex(executable, .lower);
+        const message = call.handle(allocator, &backend, &host.guest_scope, &application) catch |err| return .{
+            .message = call.encodeReply(allocator, @import("keychain_message.zig").backendFailure(err)) catch null,
+            .failure = err,
+        };
+        return .{ .message = message };
+    }
+
+    fn freeRequest(regions: []mach.LocalMessage.OutOfLine) void {
+        const allocator = std.heap.page_allocator;
+        for (regions) |region| {
+            std.crypto.secureZero(u8, region.bytes);
+            allocator.free(region.bytes);
+        }
+        allocator.free(regions);
+    }
+
+    fn cancel(self: *KeychainJob, io: std.Io) void {
+        if (self.future) |*future| {
+            const result = future.cancel(io);
+            if (result.message) |message| message.deinit(std.heap.page_allocator);
+        }
+    }
+
+    fn deliver(self: *KeychainJob, io: std.Io, processes: *TraceProcesses, words: *[scratch_slots]u32, log: *sysctl.KernelMessages) void {
+        const future = if (self.future) |*future| future else return;
+        if (!self.ready.load(.acquire)) return;
+        const result = future.await(io);
+        self.future = null;
+        if (result.failure) |err| switch (err) {
+            error.DuplicateKeychainItem => {},
+            else => log.print("Keychain: host request failed ({s})\n", .{@errorName(err)}),
+        };
+        const reply = result.message orelse return;
+        var delivered = false;
+        defer if (!delivered) reply.deinit(std.heap.page_allocator);
+        const task = processes.getPtr(self.recipient.task) orelse return;
+        if (task.task_generation != self.generation) return;
+        const port = task.local_ports.getPtr(self.recipient.name) orelse return;
+        const identity = port.receiveIdentity(self.recipient);
+        if (port.kind != .receive or identity.task != self.identity.task or identity.name != self.identity.name or
+            port.message_count == mach.port_queue_limit_kernel) return;
+        const bytes = reply.out_of_line.?[0].bytes.len;
+        if (bytes > mach.port_out_of_line_capacity - port.out_of_line_bytes) return;
+        port.reserveMessage(std.heap.page_allocator) catch return;
+        port.messages[(port.message_head + port.message_count) % port.messages.len] = reply;
+        port.message_count += 1;
+        port.out_of_line_bytes += bytes;
+        delivered = true;
+        wakeMachReceivers(task, self.recipient.task, self.recipient.name, processes, words);
+    }
+};
+
+fn queueHostKeychainReply(pid: linux.pid_t, address: usize, sent_size: usize, id: u32, bits: u32, reply_identity: ?mach.Endpoint, reply_name: u32, task_pid: linux.pid_t, task: *TraceState, host: SecretService.Host, job: *KeychainJob, kernel_log: *sysctl.KernelMessages) ?isize {
+    const executable = task.executable_identity orelse return null;
+    const target = reply_identity orelse return null;
+    const port = task.local_ports.getPtr(reply_name) orelse return null;
+    var payload: [56]u8 = undefined;
+    if (id != 0 or bits & mach.LocalMessage.complex_bit == 0 or sent_size != 24 + payload.len or
+        !readGuest(pid, address + 24, &payload)) return null;
+    const count = std.mem.readInt(u32, payload[16..20], .little);
+    if (count == 0 or count > 64 * 1024 or payload[15] != 1 or payload[31] != 2)
+        return null;
+    const allocator = std.heap.page_allocator;
+    const regions = copyMachOutOfLine(pid, allocator, &payload, &.{ 4, 20 }, 0, null, null) catch return null;
+    var submitted = false;
+    defer if (!submitted) KeychainJob.freeRequest(regions);
+    const call = KeychainCall.decode(.{
+        .id = id,
+        .payload = &payload,
+        .out_of_line = regions,
+        .reply_target = target,
+        .reply_disposition = 0,
+        .received_disposition = 17,
+    }) catch return null;
+    _ = call.request.genericPassword() catch |err| {
+        const persistent = ((call.request.query.find("r_PersistentRef") catch null) != null or
+            (call.request.query.find("v_PersistentRef") catch null) != null);
+        kernel_log.print("Keychain: pid {d} {s} not handled by host bridge ({s}{s})\n", .{
+            task_pid, @tagName(call.request.operation), @errorName(err), if (persistent) ", persistent reference" else "",
+        });
+        return null;
+    };
+    if (task.guest_sandbox) |policy| {
+        if (policy.named_mach.denies(secd_service, false, policy.mach_lookup_denied))
+            return mach.invalid_destination;
+    }
+    if (job.future != null or port.message_count >= port.queue_limit) return 0x10000004; // MACH_SEND_TIMED_OUT
+    job.recipient = .{ .task = task_pid, .name = reply_name };
+    job.identity = target;
+    job.generation = task.task_generation;
+    job.ready.store(false, .monotonic);
+    job.future = host.io.concurrent(KeychainJob.work, .{ &job.ready, host, call, regions, executable }) catch return mach.receive_vm_space;
+    submitted = true;
+    return 0;
+}
+
+fn guestTaskInfo(pid: linux.pid_t, task: *const TraceState, message: *const [40]u8, reply: *[96]u8) ?[]const u8 {
+    if (std.mem.readInt(u32, message[32..36], .little) == 15) { // TASK_AUDIT_TOKEN
+        if (std.mem.readInt(u32, message[36..40], .little) < 8)
+            return mach.vmReply(3405, null, null, 4, reply);
+        var token = guest_process.auditToken(pid, if (task.audit_pid_version != 0) task.audit_pid_version else task.task_generation) orelse return null;
+        if (task.namespace_pid) |guest_pid| token[5] = @intCast(guest_pid);
+        if (task.guest_init) @memset(token[1..5], 0);
+        return mach.taskAuditTokenReply(token, reply);
+    }
+    const usage = guest_process.taskUsage(pid) orelse return null;
+    return mach.taskInfoReply(message, usage, reply);
+}
+
+fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task_state: *TraceState, topology: cpu.Topology, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages, keychain_host: ?SecretService.Host, keychain_job: *KeychainJob) isize {
+    const retry_deadline = state.mach_send_deadline;
+    state.mach_send_deadline = null;
     const args = syscallArguments(regs.*);
     const address = args[0];
     const options = args[1];
@@ -10278,7 +12333,7 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
     const message_id = if (arm) args[4] >> 32 else std.mem.readInt(u32, request_bytes[20..24], .little);
     const task_pid = state.thread_group orelse pid;
     if (destination == mach.bootstrap_port and options & 3 == 3)
-        return bootstrapMessage(pid, task_pid, task_state, bootstrap, processes, @truncate(message_id), address, sent_size, receive_size, config_pid);
+        return bootstrapMessage(pid, task_pid, task_state, bootstrap, processes, @truncate(message_id), address, sent_size, receive_size, config_pid, notify_pid, keychain_host != null);
     if (options & 3 == 3 and message_id <= std.math.maxInt(u32)) {
         const id: u32 = @intCast(message_id);
         if (framebuffer_session) |display| {
@@ -10290,7 +12345,24 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
                 };
             }
         }
-        if (ioKitRegistry(pid, task_state, framebuffer_session, destination, id, address, sent_size, receive_size)) |result| return result;
+        if (ioKitRegistry(pid, root_fd, state, task_state, framebuffer_session, gpu_devices, destination, id, address, sent_size, receive_size, kernel_log)) |result| return result;
+        if (id == 3405) { // task_info: a task name permits metadata queries.
+            if (task_state.local_ports.getPtr(destination)) |right| {
+                if (right.kind == .task) {
+                    const identity = right.target orelse return mach.invalid_destination;
+                    const owner = processes.getPtr(identity.task) orelse return mach.invalid_destination;
+                    if (right.refs == 0 or owner.task_generation != identity.name or owner.exit_status != null)
+                        return mach.invalid_destination;
+                    var info_request: [40]u8 = undefined;
+                    if (sent_size != info_request.len or !readGuest(pid, address, &info_request) or info_request[3] & 0x80 != 0)
+                        return mach.invalid_data;
+                    var reply: [96]u8 = undefined;
+                    const bytes = guestTaskInfo(identity.task, owner, &info_request, &reply) orelse return mach.invalid_destination;
+                    if (bytes.len > receive_size) return mach.receive_too_large;
+                    return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
+                }
+            }
+        }
     }
     if (task_state.clock_port == destination) {
         if (message_id != 1000 or options & 3 != 3) return mach.invalid_destination;
@@ -10330,13 +12402,61 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
         } else if (!once and (destination_right.kind != .receive and destination_right.kind != .send or destination_right.refs == 0))
             return mach.invalid_destination;
         const identity = destination_right.target orelse destination_right.receiveIdentity(.{ .task = task_pid, .name = destination });
+        if (keychain_host) |host| {
+            const builtin_keychain = std.meta.eql(identity, host_keychain_endpoint);
+            const registered_keychain = if (bootstrap.get(secd_service)) |service| std.meta.eql(identity, service) else false;
+            if ((builtin_keychain or registered_keychain) and disposition == 19 and message_id == 0) {
+                if (queueHostKeychainReply(pid, address, sent_size, 0, bits, reply_identity, reply_target, task_pid, task_state, host, keychain_job, kernel_log)) |result| {
+                    if (result != 0 or options & 3 == 1) return result;
+                    return beginMachReceive(pid, regs, state, task_state, scratch_address, host_number, processes, wake_words, args, receive_size);
+                }
+            }
+            if (builtin_keychain) return mach.invalid_destination;
+        }
         const endpoint = machReceiveOwner(processes, identity);
         const port = if (endpoint) |owner|
             processes.getPtr(owner.task).?.local_ports.getPtr(owner.name).?
         else
             machReceiveInTransit(processes, identity) orelse return mach.invalid_destination;
         if (port.kind != .receive or port.semaphore_count != null) return mach.invalid_destination;
-        if (port.message_count >= port.queue_limit) return 0x10000004; // MACH_SEND_TIMED_OUT
+        if (port.message_count >= port.queue_limit and options & 0x80 != 0 and destination_right.send_possible == .registered) {
+            destination_right.send_possible = .armed;
+            if (endpoint) |owner| processes.getPtr(owner.task).?.notification_queue_full = true;
+        }
+        const bypass_limit = once or make_once;
+        const limit = if (bypass_limit) mach.port_queue_limit_kernel else port.queue_limit;
+        if (port.message_count >= limit) {
+            const timeout: u32 = @truncate(if (arm) regs.x[7] else args[5]);
+            const now = monotonicTicks();
+            const deadline = retry_deadline orelse if (options & 0x10 != 0)
+                now +| (@as(u64, timeout) * std.time.ns_per_ms)
+            else
+                std.math.maxInt(u64);
+            if (now >= deadline) return 0x10000004; // MACH_SEND_TIMED_OUT.
+            const owner = endpoint orelse return 0x1000000d; // MACH_SEND_NO_BUFFER.
+            var used: SlotMask = 0;
+            var threads = processes.valueIterator();
+            while (threads.next()) |thread| {
+                if (thread.timer_wait) |waiter| used |= slotBit(waiter.slot);
+                if (thread.mach_send_wait) |waiter| used |= slotBit(waiter.slot);
+            }
+            const slot = @ctz(~used);
+            if (slot == scratch_slots) return 0x1000000d;
+            var until_address: usize = 0;
+            if (deadline != std.math.maxInt(u64)) {
+                const until: linux.kernel_timespec = .{ .sec = @intCast(deadline / std.time.ns_per_s), .nsec = @intCast(deadline % std.time.ns_per_s) };
+                if (!writeGuest(pid, scratch_address, std.mem.asBytes(&until))) return mach.invalid_data;
+                until_address = scratch_address;
+            }
+            const word = &wake_words[slot];
+            @atomicStore(u32, word, 0, .release);
+            const operation: u32 = @bitCast(linux.FUTEX_OP{ .cmd = .WAIT_BITSET, .private = false });
+            state.mach_send_wait = .{ .registers = regs.*, .destination = identity, .deadline = deadline, .slot = slot, .bypass_limit = bypass_limit };
+            processes.getPtr(owner.task).?.notification_queue_full = true;
+            setArguments(regs, .{ @intFromPtr(word), operation, 0, until_address, 0, std.math.maxInt(u32) });
+            host_number.* = @backingInt(linux.SYS.futex);
+            return 0;
+        }
         const payload_address = std.math.add(usize, address, 24) catch return mach.invalid_data;
         const allocator = std.heap.page_allocator;
         port.reserveMessage(allocator) catch return mach.receive_vm_space;
@@ -10345,17 +12465,37 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
             allocator.free(payload);
             return mach.invalid_data;
         }
-        const out_of_line = if (bits & mach.LocalMessage.complex_bit != 0 and payload.len >= 20 and
-            payload[15] == 1)
-            copyMachOutOfLine(pid, allocator, payload) catch |err| {
+        var port_offsets: [mach.LocalMessage.max_port_descriptors]usize = undefined;
+        var region_offsets: [mach.LocalMessage.max_port_descriptors]usize = undefined;
+        const layout: MachDescriptorLayout = if (bits & mach.LocalMessage.complex_bit != 0)
+            parseMachDescriptorLayout(payload, &port_offsets, &region_offsets) orelse {
                 allocator.free(payload);
-                return if (err == error.OutOfMemory) mach.receive_vm_space else mach.invalid_data;
+                return mach.invalid_data;
+            }
+        else
+            .{ .ports = &.{}, .regions = &.{} };
+        var sender_unmap: @FieldType(TraceState, "removed_mapping") = null;
+        const out_of_line = if (layout.regions.len != 0)
+            copyMachOutOfLine(pid, allocator, payload, layout.regions, port.out_of_line_bytes, if (options & 3 == 1) &sender_unmap else null, .{ .task = task_state, .group = task_pid }) catch |err| {
+                allocator.free(payload);
+                return switch (err) {
+                    error.OutOfMemory => mach.receive_vm_space,
+                    error.QueueFull => 0x10000004, // MACH_SEND_TIMED_OUT
+                    else => mach.invalid_data,
+                };
             }
         else
             null;
-        const descriptors = if (bits & mach.LocalMessage.complex_bit != 0 and out_of_line == null) descriptors: {
+        var queued = false;
+        defer if (!queued) {
+            if (out_of_line) |regions| {
+                for (regions) |region| region.deinit(allocator);
+                allocator.free(regions);
+            }
+        };
+        const descriptors = if (bits & mach.LocalMessage.complex_bit != 0 and (layout.ports.len != 0 or out_of_line == null)) descriptors: {
             var rights: [mach.LocalMessage.max_port_descriptors]mach.LocalMessage.PortDescriptor = undefined;
-            const parsed = parseMachPortDescriptors(payload, task_state, task_pid, if (move_send or once) destination else null, identity, reply_identity, endpoint == null, &rights) orelse {
+            const parsed = parseMachPortDescriptors(payload, layout.ports, task_state, task_pid, if (move_send or once) destination else null, identity, reply_identity, endpoint == null, &rights) orelse {
                 allocator.free(payload);
                 return mach.invalid_data;
             };
@@ -10388,24 +12528,43 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
             }
             break :descriptors retained;
         } else null;
+        for (layout.regions) |offset| {
+            const descriptor = payload[offset..][0..16];
+            // XNU derives the receiver's deallocate bit from the copy mode.
+            if (descriptor[11] != 2) descriptor[8] = @intFromBool(descriptor[9] == 1);
+        }
         port.messages[(port.message_head + port.message_count) % port.messages.len] = .{
             .id = @truncate(message_id),
             .out_of_line = out_of_line,
             .reply_target = reply_identity,
             .reply_disposition = reply_disposition,
             .received_disposition = if (once or make_once) 18 else 17,
-            .sender_task = task_pid,
+            .sender = if (task_state.guest_init)
+                .{ .pid = task_state.namespace_pid orelse task_pid }
+            else
+                mach.Sender.current(task_state.namespace_pid orelse task_pid),
             .payload = payload,
             .descriptors = descriptors,
         };
         port.message_count += 1;
+        queued = true;
+        if (out_of_line) |regions| for (regions) |region| {
+            port.out_of_line_bytes += region.bytes.len;
+            if (region.make_send) {
+                for (region.send_rights.?, 0..) |right, index| {
+                    if (right == null) continue;
+                    const name = std.mem.readInt(u32, region.bytes[index * 4 ..][0..4], .little);
+                    task_state.local_ports.getPtr(name).?.make_send_count +%= 1;
+                }
+            }
+        };
         if (make_send) port.make_send_count +%= 1;
         if (local == 20) task_state.local_ports.getPtr(reply_target).?.make_send_count +%= 1;
         if (descriptors) |rights| {
             const size = mach.LocalMessage.port_descriptor_size;
-            for (rights, 0..) |transferred, index| {
+            for (rights, layout.ports) |transferred, offset| {
                 if (transferred == .empty) continue;
-                const descriptor = payload[4 + index * size ..][0..size];
+                const descriptor = payload[offset..][0..size];
                 const name = std.mem.readInt(u32, descriptor[0..4], .little);
                 if (transferred == .receive) {
                     const right = task_state.local_ports.getPtr(name).?;
@@ -10414,8 +12573,10 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
                     const moved_identity = right.receiveIdentity(.{ .task = task_pid, .name = name });
                     moved.receive_identity = moved_identity;
                     moved.refs = 0;
+                    moved.dead_name_notify = null;
+                    moved.send_possible = .none;
                     const refs = right.refs;
-                    right.* = .{ .kind = .send, .refs = refs, .target = moved_identity };
+                    right.* = .{ .kind = .send, .refs = refs, .target = moved_identity, .dead_name_notify = right.dead_name_notify, .send_possible = right.send_possible };
                     wakeMachReceivers(task_state, task_pid, name, processes, wake_words);
                     removePortMemberships(task_state, name);
                     // Removing a different entry does not relocate hash-map values.
@@ -10435,9 +12596,13 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
                     dropMachMemoryRight(task_state, name);
                     continue;
                 }
+                if (name == mach.task_port) {
+                    task_state.task_port_refs -= 1;
+                    continue;
+                }
                 const right = task_state.local_ports.getPtr(name).?;
                 right.refs -= 1;
-                if (right.kind == .send and right.refs == 0) removeLocalPort(task_state, name);
+                if ((right.kind == .send or right.kind == .task) and right.refs == 0) removeLocalPort(task_state, name);
             }
         }
         if (once) {
@@ -10446,35 +12611,121 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
             destination_right.refs -= 1;
             if (destination_right.kind == .send and destination_right.refs == 0)
                 removeLocalPort(task_state, destination);
-            deliverNoSenders(processes, wake_words);
+            deliverPortNotifications(processes, wake_words);
         }
         if (endpoint) |owner|
             wakeMachReceivers(processes.getPtr(owner.task).?, owner.task, owner.name, processes, wake_words);
+        if (sender_unmap) |range| {
+            state.removed_mapping = range;
+            setArguments(regs, .{ range.start, range.end - range.start, 0, 0, 0, 0 });
+            host_number.* = @backingInt(linux.SYS.munmap);
+        }
         if (options & 3 == 1) return 0;
         return beginMachReceive(pid, regs, state, task_state, scratch_address, host_number, processes, wake_words, args, receive_size);
     }
     var reply: [96]u8 = undefined;
     var stats_reply: [mach.host_statistics64_reply_size]u8 = undefined;
     var peek_reply: [112]u8 = undefined;
+    var suppression_reply: [mach.task_suppression_reply_size]u8 = undefined;
     var out_of_line: @FieldType(TraceState, "mach_out_of_line") = null;
     var returns_host_port = false;
-    const bytes = if (destination == mach.task_port and message_id == 3409) blk: { // task_get_special_port
+    var task_category: ?u32 = null;
+    const bytes = if (destination == mach.task_port and message_id == 3403) blk: { // mach_ports_register3
+        var input: [64]u8 = undefined;
+        if (sent_size != input.len or !readGuest(pid, address, &input) or std.mem.readInt(u32, input[24..28], .little) != 3)
+            return mach.invalid_data;
+        var registered: [3]RegisteredPort = @splat(.none);
+        var committed = false;
+        defer if (!committed) RegisteredPort.release(registered);
+        for (&registered, 0..) |*slot, index| {
+            const offset = 28 + index * mach.LocalMessage.port_descriptor_size;
+            if (input[offset + 10] != 19 or input[offset + 11] != 0) return mach.invalid_data;
+            const name = std.mem.readInt(u32, input[offset..][0..4], .little);
+            if (name == 0) continue;
+            for (task_state.memory_entries.items) |entry| {
+                if (entry.port != name) continue;
+                slot.* = (RegisteredPort{ .memory = .{ .object = entry.object, .name = name } }).duplicate() catch
+                    break :blk mach.vmReply(3403, null, null, 6, &reply);
+                break;
+            }
+            if (slot.* != .none) continue;
+            const port = task_state.local_ports.getPtr(name) orelse break :blk mach.vmReply(3403, null, null, 17, &reply);
+            if ((port.kind != .send and port.kind != .receive) or port.refs == 0 or port.semaphore_count != null)
+                break :blk mach.vmReply(3403, null, null, 17, &reply);
+            slot.* = .{ .endpoint = port.target orelse port.receiveIdentity(.{ .task = task_pid, .name = name }) };
+        }
+        const message = mach.vmReply(3403, null, null, 0, &reply);
+        if (message.len > receive_size) return mach.receive_too_large;
+        if (!writeGuest(pid, address, message)) return mach.invalid_data;
+        RegisteredPort.release(task_state.registered_ports);
+        task_state.registered_ports = registered;
+        committed = true;
+        deliverPortNotifications(processes, wake_words);
+        return 0;
+    } else if (destination == mach.task_port and message_id == 3404) blk: { // mach_ports_lookup3
+        if (sent_size != 24) return mach.invalid_data;
+        var names: [3]u32 = @splat(0);
+        var delivered = false;
+        defer if (!delivered) for (names) |name| {
+            if (name >= mach.memory_port_base and name < mach.memory_port_limit)
+                dropMachMemoryRight(task_state, name)
+            else if (name != 0)
+                removeLocalPort(task_state, name);
+        };
+        for (&task_state.registered_ports, &names) |*slot, *name| switch (slot.*) {
+            .none => {},
+            .endpoint => |target| {
+                if (machReceiveOwner(processes, target) == null and machReceiveInTransit(processes, target) == null) continue;
+                name.* = allocateLocalPort(pid, null, .{ .kind = .send, .refs = 1, .target = target }, task_state) orelse
+                    break :blk mach.vmReply(3404, null, null, 6, &reply);
+            },
+            .memory => |*memory| {
+                for (task_state.memory_entries.items) |*entry| {
+                    if (entry.port != memory.name) continue;
+                    if (entry.send_refs == std.math.maxInt(u16)) break :blk mach.vmReply(3404, null, null, 6, &reply);
+                    entry.send_refs += 1;
+                    name.* = entry.port;
+                    break;
+                } else {
+                    name.* = copyMachMemoryRight(task_state, memory.object) orelse break :blk mach.vmReply(3404, null, null, 6, &reply);
+                    memory.name = name.*;
+                }
+            },
+        };
+        const message = mach.registeredPortsReply(names, &reply);
+        if (message.len > receive_size) return mach.receive_too_large;
+        if (!writeGuest(pid, address, message)) return mach.invalid_data;
+        delivered = true;
+        return 0;
+    } else if (destination == mach.task_port and message_id == 3409) blk: { // task_get_special_port
         if (sent_size != 36 or !readGuest(pid, address, request_bytes[0..36])) return mach.invalid_data;
         const selector = std.mem.readInt(u32, request_bytes[32..36], .little);
-        const name = switch (selector) {
+        const name: u32 = switch (selector) {
             1 => mach.task_port,
             2 => mach.host_port,
-            4 => task_state.bootstrap_port orelse mach.bootstrap_port,
+            4 => switch (task_state.bootstrap_port) {
+                .builtin => mach.bootstrap_port,
+                .none, .endpoint => 0,
+            },
             else => break :blk mach.vmReply(3409, null, null, 4, &reply), // KERN_INVALID_ARGUMENT
         };
         returns_host_port = name == mach.host_port;
-        if (selector != 4 or name == 0 or name == mach.bootstrap_port) break :blk mach.portReply(3409, name, &reply);
-        const port = task_state.local_ports.getPtr(name) orelse break :blk mach.portReply(3409, 0, &reply);
-        if (port.kind != .receive) break :blk mach.portReply(3409, 0, &reply);
-        const message = mach.portReply(3409, name, &reply);
+        if (selector != 4 or task_state.bootstrap_port != .endpoint) break :blk mach.portReply(3409, name, &reply);
+        const target = task_state.bootstrap_port.endpoint;
+        const owner = machReceiveOwner(processes, target) orelse break :blk mach.portReply(3409, 0, &reply);
+        const local = owner.task == task_pid;
+        const port_name = if (local) owner.name else allocateLocalPort(pid, null, .{
+            .kind = .send,
+            .refs = 1,
+            .target = target,
+        }, task_state) orelse break :blk mach.vmReply(3409, null, null, 6, &reply);
+        const message = mach.portReply(3409, port_name, &reply);
+        var delivered = false;
+        defer if (!local and !delivered) removeLocalPort(task_state, port_name);
         if (message.len > receive_size) return mach.receive_too_large;
         if (!writeGuest(pid, address, message)) return mach.invalid_data;
-        port.refs +|= 1;
+        if (local) task_state.local_ports.getPtr(port_name).?.refs +|= 1;
+        delivered = true;
         return 0;
     } else if (destination == mach.task_port and message_id == 3410) blk: { // task_set_special_port
         var request_bytes_with_port: [52]u8 = undefined;
@@ -10485,16 +12736,51 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
         const selector = std.mem.readInt(u32, request_body[48..52], .little);
         if (selector != 4) break :blk mach.vmReply(3410, null, null, 4, &reply);
         const name = std.mem.readInt(u32, request_body[28..32], .little);
-        if (name != 0) {
+        const replacement: @FieldType(TraceState, "bootstrap_port") = if (name == 0) .none else replacement: {
             const port = task_state.local_ports.getPtr(name) orelse break :blk mach.vmReply(3410, null, null, 17, &reply); // KERN_INVALID_RIGHT
-            if (port.kind != .receive or port.refs == 0 or port.semaphore_count != null)
+            if ((port.kind != .receive and port.kind != .send) or port.refs == 0 or port.semaphore_count != null)
                 break :blk mach.vmReply(3410, null, null, 17, &reply);
-        }
+            break :replacement .{ .endpoint = port.target orelse port.receiveIdentity(.{ .task = task_pid, .name = name }) };
+        };
         const message = mach.vmReply(3410, null, null, 0, &reply);
         if (message.len > receive_size) return mach.receive_too_large;
         if (!writeGuest(pid, address, message)) return mach.invalid_data;
-        task_state.bootstrap_port = name;
+        task_state.bootstrap_port = replacement;
+        deliverPortNotifications(processes, wake_words);
         return 0;
+    } else if (destination == mach.task_port and message_id == mach.task_set_exception_ports_id) blk: {
+        var body: [60]u8 = undefined;
+        if (sent_size != body.len or !readGuest(pid, address, &body) or body[3] & 0x80 == 0 or
+            std.mem.readInt(u32, body[24..28], .little) != 1 or body[38] != 19 or body[39] != 0)
+            return mach.invalid_data;
+        const name = std.mem.readInt(u32, body[28..32], .little);
+        const mask = std.mem.readInt(u32, body[48..52], .little);
+        const behavior = std.mem.readInt(u32, body[52..56], .little);
+        const flavor = std.mem.readInt(u32, body[56..60], .little);
+        if (mask & ~mach.exception_mask_valid != 0) break :blk mach.vmReply(@intCast(message_id), null, null, 4, &reply);
+        switch (flavor) {
+            0...7, 9, 10, 14...17, 27 => {},
+            else => break :blk mach.vmReply(@intCast(message_id), null, null, 4, &reply),
+        }
+        // Handler registration also requires delivery of Mach exceptions.
+        if (name != 0) break :blk mach.vmReply(@intCast(message_id), null, null, 46, &reply); // KERN_NOT_SUPPORTED.
+        const message = mach.vmReply(@intCast(message_id), null, null, 0, &reply);
+        if (message.len > receive_size) return mach.receive_too_large;
+        if (!writeGuest(pid, address, message)) return mach.invalid_data;
+        for (&task_state.exception_port_metadata, 0..) |*action, i| {
+            if (mask & (@as(u32, 1) << @intCast(i)) != 0) action.* = .{ .behavior = behavior, .flavor = flavor };
+        }
+        return 0;
+    } else if (destination == mach.task_port and message_id == mach.task_get_exception_ports_id) blk: {
+        var body: [36]u8 = undefined;
+        if (sent_size != body.len or !readGuest(pid, address, &body) or body[3] & 0x80 != 0)
+            return mach.invalid_data;
+        const mask = std.mem.readInt(u32, body[32..36], .little);
+        if (mask & ~mach.exception_mask_valid != 0) break :blk mach.vmReply(@intCast(message_id), null, null, 4, &reply);
+        var exception_reply: [mach.exception_ports_reply_capacity]u8 = undefined;
+        const message = mach.exceptionPortsReply(mask, &task_state.exception_port_metadata, &exception_reply);
+        if (message.len > receive_size) return mach.receive_too_large;
+        return if (writeGuest(pid, address, message)) 0 else mach.invalid_data;
     } else if (destination == mach.task_port and message_id == mach.port_extract_right_id) blk: {
         if (sent_size != request_bytes.len or !readGuest(pid, address, &request_bytes)) return mach.invalid_data;
         const name = std.mem.readInt(u32, request_bytes[32..36], .little);
@@ -10504,9 +12790,22 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
         switch (disposition) {
             19 => if ((port.kind != .send and port.kind != .receive) or port.refs == 0)
                 break :blk mach.vmReply(mach.port_extract_right_id, null, null, 17, &reply),
-            20 => if (port.kind != .receive or port.semaphore_count != null)
+            20, 21 => if (port.kind != .receive or port.semaphore_count != null)
                 break :blk mach.vmReply(mach.port_extract_right_id, null, null, 17, &reply),
             else => break :blk mach.vmReply(mach.port_extract_right_id, null, null, 4, &reply),
+        }
+        if (disposition == 21) { // MAKE_SEND_ONCE
+            if (receive_size < 48) return mach.receive_too_large;
+            const identity = port.receiveIdentity(.{ .task = task_pid, .name = name });
+            const extracted = allocateLocalPort(pid, null, .{ .kind = .send_once, .target = identity }, task_state) orelse
+                break :blk mach.vmReply(mach.port_extract_right_id, null, null, 6, &reply);
+            const message = mach.portReply(mach.port_extract_right_id, extracted, &reply);
+            reply[38] = 18; // MACH_MSG_TYPE_PORT_SEND_ONCE
+            if (!writeGuest(pid, address, message)) {
+                removeLocalPort(task_state, extracted);
+                return mach.invalid_data;
+            }
+            return 0;
         }
         const message = mach.portReply(mach.port_extract_right_id, name, &reply);
         if (message.len > receive_size) return mach.receive_too_large;
@@ -10515,6 +12814,48 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
         port.refs +|= 1;
         if (disposition == 20) port.make_send_count +%= 1;
         return 0;
+    } else if (destination == mach.task_port and message_id == mach.port_destroy_id) blk: {
+        var body: [36]u8 = undefined;
+        if (sent_size != body.len or !readGuest(pid, address, &body) or body[3] & 0x80 != 0)
+            return mach.invalid_data;
+        const id = mach.port_destroy_id;
+        const name = std.mem.readInt(u32, body[32..36], .little);
+        const message = mach.vmReply(id, null, null, 0, &reply);
+        if (message.len > receive_size) return mach.receive_too_large;
+        const port = task_state.local_ports.getPtr(name) orelse
+            break :blk mach.vmReply(id, null, null, 15, &reply); // KERN_INVALID_NAME
+        if (port.guard != null)
+            break :blk mach.vmReply(id, null, null, 17, &reply); // KERN_INVALID_RIGHT
+        if (port.kind == .send_once) {
+            const status = localMachPort(pid, task_pid, machNumber(18), .{ mach.task_port, name, 0, 0, 0, 0 }, task_state, processes, wake_words);
+            if (status != 0) break :blk mach.vmReply(id, null, null, @intCast(status), &reply);
+        } else {
+            if (port.dead_name_notify) |target| {
+                if (queuePortNotification(processes, wake_words, target, mach.port_deleted_notification, name) == .retry)
+                    break :blk mach.vmReply(id, null, null, 6, &reply);
+                port.dead_name_notify = null;
+            }
+            if (port.kind == .receive) if (port.port_destroyed_notify) |target| {
+                const refs = port.refs;
+                port.refs = 0;
+                switch (queuePortDestroyed(processes, wake_words, task_state, task_pid, name, port, target)) {
+                    .queued => {
+                        deliverPortNotifications(processes, wake_words);
+                        break :blk message;
+                    },
+                    .retry => {
+                        port.refs = refs;
+                        break :blk mach.vmReply(id, null, null, 6, &reply);
+                    },
+                    .dropped => {},
+                }
+            };
+            wakeMachReceivers(task_state, task_pid, name, processes, wake_words);
+            removePortMemberships(task_state, name);
+            removeLocalPort(task_state, name);
+        }
+        deliverPortNotifications(processes, wake_words);
+        break :blk message;
     } else if (destination == mach.task_port and message_id == mach.port_get_refs_id) blk: {
         if (sent_size != request_bytes.len or !readGuest(pid, address, &request_bytes)) return mach.invalid_data;
         const name = std.mem.readInt(u32, request_bytes[32..36], .little);
@@ -10541,6 +12882,56 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
         var body: [48]u8 = undefined;
         if (sent_size != body.len or !readGuest(pid, address, &body)) return mach.invalid_data;
         break :blk peekMachPort(task_state, &body, &reply, &peek_reply);
+    } else if (destination == mach.task_port and message_id == mach.port_get_set_status_id) {
+        var body: [36]u8 = undefined;
+        if (sent_size != body.len or !readGuest(pid, address, &body)) return mach.invalid_data;
+        const name = std.mem.readInt(u32, body[32..36], .little);
+        const port = task_state.local_ports.get(name);
+        if (port == null or port.?.kind != .set) {
+            const failure = mach.vmReply(mach.port_get_set_status_id, null, null, if (port == null) 15 else 17, &reply);
+            if (failure.len > receive_size) return mach.receive_too_large;
+            return if (writeGuest(pid, address, failure)) 0 else mach.invalid_data;
+        }
+        var count: u32 = 0;
+        for (task_state.port_memberships.items) |membership| {
+            if (membership.set == name) count += 1;
+        }
+        const response = mach.portSetStatusReply(count, &reply);
+        if (response.len > receive_size) return mach.receive_too_large;
+        if (count == 0) return if (writeGuest(pid, address, response)) 0 else mach.invalid_data;
+        const allocator = std.heap.page_allocator;
+        const members = allocator.alloc(u32, count) catch return mach.receive_vm_space;
+        var kept = false;
+        defer if (!kept) allocator.free(members);
+        var index: usize = 0;
+        for (task_state.port_memberships.items) |membership| {
+            if (membership.set != name) continue;
+            members[index] = membership.port;
+            index += 1;
+        }
+        if (!writeGuest(pid, address, response)) return mach.invalid_data;
+        state.mach_port_set_members = members;
+        state.mach_out_of_line = .port_set_members;
+        kept = true;
+        return 0;
+    } else if (destination == mach.task_port and message_id == mach.port_get_attributes_id) blk: {
+        var body: [44]u8 = undefined;
+        if (sent_size != body.len or !readGuest(pid, address, &body)) return mach.invalid_data;
+        const id = mach.port_get_attributes_id;
+        const name = std.mem.readInt(u32, body[32..36], .little);
+        const flavor = std.mem.readInt(u32, body[36..40], .little);
+        const count = std.mem.readInt(u32, body[40..44], .little);
+        if (flavor != 2 or count < 10) break :blk mach.vmReply(id, null, null, 4, &reply);
+        const port = task_state.local_ports.get(name) orelse break :blk mach.vmReply(id, null, null, 15, &reply);
+        if (port.kind != .receive) break :blk mach.vmReply(id, null, null, 17, &reply);
+        var sets: u32 = 0;
+        for (task_state.port_memberships.items) |membership| {
+            if (membership.port == name) sets += 1;
+        }
+        break :blk mach.portReceiveStatusReply(.{
+            sets, port.receive_sequence,        port.make_send_count,                             port.queue_limit,                      @intCast(port.message_count),
+            0,    @intFromBool(port.refs != 0), @intFromBool(port.port_destroyed_notify != null), @intFromBool(port.no_senders != null), 0,
+        }, &reply);
     } else if (destination == mach.task_port and message_id == mach.port_set_attributes_id) blk: {
         var body: [48]u8 = undefined;
         if ((sent_size != 44 and sent_size != body.len) or !readGuest(pid, address, body[0..sent_size])) return mach.invalid_data;
@@ -10569,16 +12960,37 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
         const name = std.mem.readInt(u32, body[48..52], .little);
         const id = std.mem.readInt(u32, body[52..56], .little);
         const sync = std.mem.readInt(u32, body[56..60], .little);
+        const send_possible = id == mach.send_possible_notification;
+        const dead_name = id == mach.dead_name_notification or send_possible;
+        const destroyed = id == mach.port_destroyed_notification;
         if (std.mem.readInt(u32, body[24..28], .little) != 1 or body[39] != 0 or
-            id != mach.no_senders_notification or (notify != 0 and (notify != name or body[38] != 21)))
+            (!dead_name and !destroyed and id != mach.no_senders_notification) or (notify != 0 and body[38] != 21) or
+            (destroyed and (sync != 0 or notify == name)))
             break :blk mach.vmReply(mach.port_request_notification_id, null, null, 4, &reply);
         const watched = task_state.local_ports.getPtr(name) orelse
             break :blk mach.vmReply(mach.port_request_notification_id, null, null, 15, &reply);
-        if (watched.kind != .receive or watched.semaphore_count != null)
+        if ((!dead_name and watched.kind != .receive) or
+            (dead_name and watched.kind != .send and watched.kind != .dead and watched.kind != .receive) or watched.semaphore_count != null)
             break :blk mach.vmReply(mach.port_request_notification_id, null, null, 17, &reply);
+        if (dead_name) {
+            const live = watched.kind == .receive or if (watched.target) |target|
+                machReceiveOwner(processes, target) != null or machReceiveInTransit(processes, target) != null
+            else
+                false;
+            if (!live and (sync == 0 or notify == 0))
+                break :blk mach.vmReply(mach.port_request_notification_id, null, null, 4, &reply);
+        }
+        const notify_destination = if (notify != 0) destination: {
+            const receiver = task_state.local_ports.getPtr(notify) orelse
+                break :blk mach.vmReply(mach.port_request_notification_id, null, null, 15, &reply);
+            if (receiver.kind != .receive or receiver.semaphore_count != null)
+                break :blk mach.vmReply(mach.port_request_notification_id, null, null, 17, &reply);
+            break :destination receiver.receiveIdentity(.{ .task = task_pid, .name = notify });
+        } else null;
         if (receive_size < 48) return mach.receive_too_large;
-        const previous = if (watched.no_senders_sync != null)
-            allocateLocalPort(pid, null, .{ .kind = .send_once, .target = watched.receiveIdentity(.{ .task = task_pid, .name = name }) }, task_state) orelse
+        const previous_destination = if (destroyed) watched.port_destroyed_notify else if (dead_name) watched.dead_name_notify else if (watched.no_senders) |old| old.destination else null;
+        const previous = if (previous_destination) |old|
+            allocateLocalPort(pid, null, .{ .kind = .send_once, .target = old }, task_state) orelse
                 break :blk mach.vmReply(mach.port_request_notification_id, null, null, 6, &reply)
         else
             0;
@@ -10587,10 +12999,18 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
             if (previous != 0) removeLocalPort(task_state, previous);
             return mach.invalid_data;
         }
-        task_state.local_ports.getPtr(name).?.no_senders_sync = if (notify == 0) null else sync;
-        if (notify != 0) {
-            task_state.has_no_senders_watch = true;
-            deliverNoSenders(processes, wake_words);
+        const port = task_state.local_ports.getPtr(name).?;
+        if (destroyed) {
+            port.port_destroyed_notify = notify_destination;
+        } else if (dead_name) {
+            port.dead_name_notify = notify_destination;
+            port.send_possible = if (!send_possible or notify_destination == null) .none else if (sync != 0) .armed else .registered;
+        } else {
+            port.no_senders = if (notify_destination) |receiver| .{ .sync = sync, .destination = receiver } else null;
+        }
+        if (notify_destination != null) {
+            task_state.has_port_notification_watch = true;
+            deliverPortNotifications(processes, wake_words);
         }
         return 0;
     } else if (destination == mach.task_port and message_id == mach.vm_read_overwrite_id) blk: {
@@ -10729,7 +13149,7 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
             if ((maximum != 1 and maximum != 3) or inheritance == 1)
                 break :blk mach.vmReply(mach.memory_entry_map_id, null, null, 4, &reply);
             const object = for (task_state.memory_entries.items) |entry| {
-                if (entry.port != name) continue;
+                if (entry.port != name or entry.object.fileport) continue;
                 if (maximum & ~entry.object.maximum != 0)
                     break :blk mach.vmReply(mach.memory_entry_map_id, null, null, 17, &reply); // KERN_INVALID_RIGHT
                 if (offset < entry.object.size and size <= entry.object.size - offset)
@@ -10811,6 +13231,33 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
         task_state.clock_port = name;
         task_state.local_ports.getPtr(name).?.refs +|= 1;
         return 0;
+    } else if (destination == mach.task_port and (message_id == mach.task_policy_set_id or message_id == mach.task_policy_get_id)) blk: {
+        if (task_state.task_port_refs == 0) return mach.invalid_destination;
+        const id: u32 = @intCast(message_id);
+        const setting = id == mach.task_policy_set_id;
+        var policy_request: [40 + 16 * 4]u8 = undefined;
+        if (sent_size < 40 or sent_size > policy_request.len or
+            !readGuest(pid, address, policy_request[0..sent_size]) or policy_request[3] & 0x80 != 0)
+            return mach.invalid_data;
+        const flavor = std.mem.readInt(u32, policy_request[32..36], .little);
+        const count = std.mem.readInt(u32, policy_request[36..40], .little);
+        if (count == 0 or count > 16)
+            break :blk mach.vmReply(id, null, null, 4, &reply);
+        if (sent_size != (if (setting) 40 + @as(usize, count) * 4 else @as(usize, 44)))
+            return mach.invalid_data;
+        const value = std.mem.readInt(u32, policy_request[40..44], .little);
+        // Guest tasks have no Darwin suppression policy applied.
+        if (flavor == 3 and !setting and count == mach.task_suppression_policy_count)
+            break :blk mach.taskSuppressionReply(value != 0, &suppression_reply);
+        if (flavor != 1)
+            break :blk mach.vmReply(id, null, null, 4, &reply);
+        if (!setting)
+            break :blk mach.taskCategoryReply(if (value != 0) 0 else task_state.task_category, value != 0, &reply);
+        // These are the unprivileged foreground, background and default roles.
+        if (value != 1 and value != 2 and value != 7)
+            break :blk mach.vmReply(id, null, null, 4, &reply);
+        task_category = value;
+        break :blk mach.vmReply(id, null, null, 0, &reply);
     } else if (destination == mach.task_port and message_id == mach.task_threads_id) blk: {
         if (sent_size != 24) return mach.invalid_data;
         out_of_line = .task_threads;
@@ -10847,21 +13294,30 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
         var region_request: [48]u8 = undefined;
         if (sent_size != region_request.len or !readGuest(pid, address, &region_request)) return mach.invalid_data;
         const flavor = std.mem.readInt(u32, region_request[40..44], .little);
-        if (flavor != 9) break :blk mach.vmReply(mach.vm_region_64_id, null, null, 4, &reply);
+        const count = std.mem.readInt(u32, region_request[44..48], .little);
+        const required: u32 = switch (flavor) {
+            mach.vm_region_basic_info_64 => 9,
+            mach.vm_region_top_info => 5,
+            else => break :blk mach.vmReply(mach.vm_region_64_id, null, null, 4, &reply),
+        };
+        if (count < required) break :blk mach.vmReply(mach.vm_region_64_id, null, null, 4, &reply);
         const cursor = std.mem.readInt(u64, region_request[32..40], .little);
         const mapping = guest_process.nextMapping(task_pid, cursor) orelse
             break :blk mach.vmReply(mach.vm_region_64_id, null, null, 1, &reply);
-        break :blk mach.vmRegion64Reply(mapping, &peek_reply);
+        break :blk mach.vmRegion64Reply(mapping, flavor, &peek_reply);
     } else if (message_id == 3405 and (destination == mach.task_port or destination & 0xc0000000 == mach.task_read_prefix)) blk: {
         const target: linux.pid_t = if (destination == mach.task_port) pid else @intCast(destination & ~mach.task_read_prefix);
         if (target != pid and !guest_process.contains(session, target)) return mach.invalid_destination;
         if (sent_size < request_bytes.len or !readGuest(pid, address, &request_bytes)) return mach.invalid_data;
+        if (destination == mach.task_port)
+            break :blk guestTaskInfo(task_pid, task_state, &request_bytes, &reply) orelse return mach.invalid_destination;
         const usage = guest_process.taskUsage(target) orelse return mach.invalid_destination;
         break :blk mach.taskInfoReply(&request_bytes, usage, &reply);
     } else return mach.invalid_destination;
     if (bytes.len > receive_size) return mach.receive_too_large;
     if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
     if (returns_host_port) task_state.host_port_refs +|= 1;
+    if (task_category) |role| task_state.task_category = role;
     state.mach_out_of_line = out_of_line;
     return 0;
 }
@@ -10869,6 +13325,19 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, st
 fn guestOpenFlags(flags: u32) ?linux.O {
     const execute = 0x40000000;
     const directory = 0x00100000;
+    const event_only = 0x00008000;
+    const sync = 0x80;
+    const data_sync = 0x00400000;
+    if (flags & event_only != 0) {
+        const accepted = event_only | directory | 0x01000000 | 0x20000 | 0x100 | 4;
+        if (flags & ~@as(u32, accepted) != 0) return null;
+        return .{
+            .PATH = true,
+            .DIRECTORY = flags & directory != 0,
+            .CLOEXEC = flags & 0x01000000 != 0,
+            .NOFOLLOW = flags & 0x100 != 0,
+        };
+    }
     if (flags & execute != 0) {
         // Darwin O_SEARCH opens a directory for use as a lookup base.
         const search = execute | directory;
@@ -10877,7 +13346,7 @@ fn guestOpenFlags(flags: u32) ?linux.O {
         if (flags & search != search or flags & ~@as(u32, accepted) != 0) return null;
         return .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = flags & 0x01000000 != 0, .NOFOLLOW = flags & 0x100 != 0 };
     }
-    const accepted = 0x01000000 | directory | 0x20000 | 0xf00 | 0xf;
+    const accepted = 0x01000000 | directory | 0x20000 | 0xf00 | 0xf | sync | data_sync;
     if (flags & ~@as(u32, accepted) != 0 or flags & 3 == 3) return null;
     return .{
         .ACCMODE = @fromBackingInt(@intCast(flags & 3)),
@@ -10887,6 +13356,8 @@ fn guestOpenFlags(flags: u32) ?linux.O {
         .NOCTTY = flags & 0x20000 != 0,
         .NONBLOCK = flags & 4 != 0,
         .APPEND = flags & 8 != 0,
+        .SYNC = flags & sync != 0,
+        .DSYNC = flags & (sync | data_sync) != 0,
         .CREAT = flags & 0x200 != 0,
         .TRUNC = flags & 0x400 != 0,
         .EXCL = flags & 0x800 != 0,
@@ -10906,9 +13377,14 @@ fn validateSpawn(pid: linux.pid_t, root: linux.fd_t, address: usize, replace: *b
         if (descriptor[0] < @sizeOf(u16) or descriptor[1] == 0) return syscallError(.INVAL);
         var flags: u16 = undefined;
         if (!readGuest(pid, descriptor[1], std.mem.asBytes(&flags))) return syscallError(.FAULT);
-        if (flags & ~@as(u16, 0x404a) != 0) return syscallError(.NOSYS);
+        if (flags & ~@as(u16, 0x404e) != 0) return syscallError(.NOSYS);
         replace.* = flags & 0x40 != 0; // POSIX_SPAWN_SETEXEC
-        if (replace.* and flags & 0x400a != 0) return syscallError(.NOSYS);
+        if (replace.* and flags & 0x400e != 0) return syscallError(.NOSYS);
+        if (flags & 4 != 0) { // POSIX_SPAWN_SETSIGDEF
+            if (descriptor[0] < 8) return syscallError(.INVAL);
+            const defaults_address = std.math.add(usize, descriptor[1], 4) catch return syscallError(.FAULT);
+            if (!readGuest(pid, defaults_address, std.mem.asBytes(&plan.signal_defaults))) return syscallError(.FAULT);
+        }
         if (flags & 0x4000 != 0) plan.cloexec_root = root; // POSIX_SPAWN_CLOEXEC_DEFAULT
         if (flags & 2 != 0) { // POSIX_SPAWN_SETPGROUP
             if (descriptor[0] < 16) return syscallError(.INVAL);
@@ -11267,7 +13743,131 @@ fn guestTermios(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, descri
     return @bitCast(linux.ioctl(fd, request_number, @intFromPtr(&current)));
 }
 
-fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, args: [6]usize, kernel_log: *const sysctl.KernelMessages) isize {
+fn checkProcDescriptorAccess(pid: linux.pid_t, target: linux.pid_t, session: linux.pid_t) isize {
+    if (!guest_process.contains(session, target)) return syscallError(.SRCH);
+    const caller = guest_process.auditToken(pid, 0) orelse return syscallError(.PERM);
+    const owner = guest_process.auditToken(target, 0) orelse return syscallError(.SRCH);
+    if (caller[1] != owner[1]) return syscallError(.PERM);
+    return 0;
+}
+
+fn guestProcListFds(pid: linux.pid_t, target: linux.pid_t, root: linux.fd_t, session: linux.pid_t, output: usize, capacity: usize) isize {
+    const FdInfo = extern struct { fd: i32, kind: u32 };
+    const access = checkProcDescriptorAccess(pid, target, session);
+    if (access != 0) return access;
+    if (output != 0 and capacity < @sizeOf(FdInfo)) return syscallError(.NOMEM);
+
+    var path: [64]u8 = undefined;
+    const name = std.fmt.bufPrintSentinel(&path, "/proc/{d}/fd", .{target}, 0) catch unreachable;
+    const opened = linux.openat(linux.AT.FDCWD, name, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return @bitCast(opened);
+    const directory: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(directory);
+    var bytes: [4096]u8 = undefined;
+    var count: usize = 0;
+    while (output == 0 or count < capacity / @sizeOf(FdInfo)) {
+        const size = linux.getdents64(directory, &bytes, bytes.len);
+        if (linux.errno(size) == .INTR) continue;
+        if (linux.errno(size) != .SUCCESS) return @bitCast(size);
+        if (size == 0) break;
+        var offset: usize = 0;
+        while (offset + 19 < size) {
+            if (output != 0 and count == capacity / @sizeOf(FdInfo)) break;
+            const length = std.mem.readInt(u16, bytes[offset + 16 ..][0..2], .little);
+            if (length < 20 or length > size - offset) return syscallError(.IO);
+            const entry = bytes[offset + 19 .. offset + length];
+            offset += length;
+            const end = std.mem.indexOfScalar(u8, entry, 0) orelse continue;
+            const descriptor = std.fmt.parseInt(linux.fd_t, entry[0..end], 10) catch continue;
+            if (descriptor == root) continue;
+            if (output != 0) {
+                var info: filesystem.Stat64 = undefined;
+                if (linux.errno(readGuestDescriptorStat(target, root, descriptor, &info)) != .SUCCESS) continue;
+                const record: FdInfo = .{ .fd = descriptor, .kind = switch (info.mode & linux.S.IFMT) {
+                    linux.S.IFSOCK => 2,
+                    linux.S.IFIFO => 6,
+                    else => 1,
+                } };
+                const address = std.math.add(usize, output, count * @sizeOf(FdInfo)) catch return syscallError(.FAULT);
+                if (!writeGuest(pid, address, std.mem.asBytes(&record))) return syscallError(.FAULT);
+            }
+            count += 1;
+        }
+    }
+    return @intCast((count + if (output == 0) @as(usize, 20) else 0) * @sizeOf(FdInfo));
+}
+
+fn guestProcSocketInfo(pid: linux.pid_t, target: linux.pid_t, root: linux.fd_t, session: linux.pid_t, args: [6]usize) isize {
+    const access = checkProcDescriptorAccess(pid, target, session);
+    if (access != 0) return access;
+    const descriptor = std.math.cast(linux.fd_t, args[3]) orelse return syscallError(.BADF);
+    if (descriptor == root) return syscallError(.BADF);
+    // struct socket_fdinfo from Darwin's sys/proc_info.h.
+    var info: [792]u8 = @splat(0);
+    if (args[5] < info.len) return syscallError(.NOMEM);
+    const opened = duplicateGuestDescriptor(target, descriptor);
+    if (linux.errno(opened) != .SUCCESS) return @bitCast(opened);
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    var protocol: u32 = 0;
+    var protocol_size: u32 = @sizeOf(u32);
+    const queried = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PROTOCOL, std.mem.asBytes(&protocol), &protocol_size);
+    if (linux.errno(queried) != .SUCCESS) return @bitCast(queried);
+    if (protocol != linux.IPPROTO.TCP) return syscallError(.OPNOTSUPP);
+    var local: linux.sockaddr.in6 = undefined;
+    var remote: linux.sockaddr.in6 = undefined;
+    var local_size: u32 = @sizeOf(linux.sockaddr.in6);
+    var remote_size: u32 = @sizeOf(linux.sockaddr.in6);
+    const local_result = linux.getsockname(fd, @ptrCast(&local), &local_size);
+    if (linux.errno(local_result) != .SUCCESS) return @bitCast(local_result);
+    const remote_result = linux.getpeername(fd, @ptrCast(&remote), &remote_size);
+    const connected = linux.errno(remote_result) == .SUCCESS;
+    if (!connected and linux.errno(remote_result) != .NOTCONN) return @bitCast(remote_result);
+    const ipv4 = local.family == linux.AF.INET;
+    if (!ipv4 and local.family != linux.AF.INET6) return syscallError(.AFNOSUPPORT);
+    var stat: filesystem.Stat64 = undefined;
+    const stated = stat.read(fd, "", linux.AT.EMPTY_PATH);
+    if (linux.errno(stated) != .SUCCESS) return @bitCast(stated);
+    var tcp: [256]u8 = undefined;
+    var tcp_size: u32 = tcp.len;
+    const tcp_result = linux.getsockopt(fd, linux.IPPROTO.TCP, linux.TCP.INFO, &tcp, &tcp_size);
+    if (linux.errno(tcp_result) != .SUCCESS) return @bitCast(tcp_result);
+    if (tcp_size == 0) return syscallError(.IO);
+    const state: u32 = switch (tcp[0]) {
+        1 => 4, // ESTABLISHED
+        2 => 2, // SYN_SENT
+        3, 12 => 3, // SYN_RECEIVED
+        4 => 6, // FIN_WAIT_1
+        5 => 9, // FIN_WAIT_2
+        6 => 10, // TIME_WAIT
+        8 => 5, // CLOSE_WAIT
+        9 => 8, // LAST_ACK
+        10 => 1, // LISTEN
+        11 => 7, // CLOSING
+        else => 0, // CLOSED
+    };
+    const open_flags = linux.fcntl(fd, linux.F.GETFL, 0);
+    if (linux.errno(open_flags) != .SUCCESS) return @bitCast(open_flags);
+    // proc_fileinfo uses FREAD/FWRITE, one above the O_ACCMODE values.
+    std.mem.writeInt(u32, info[0..4], @intCast(darwinFileFlags(@bitCast(open_flags)) + 1), .little);
+    std.mem.writeInt(u32, info[16..20], 2, .little); // PROX_FDTYPE_SOCKET
+    std.mem.writeInt(u64, info[32..40], stat.ino, .little);
+    std.mem.writeInt(u32, info[176..180], linux.SOCK.STREAM, .little);
+    std.mem.writeInt(u32, info[180..184], protocol, .little);
+    std.mem.writeInt(u32, info[184..188], if (ipv4) linux.AF.INET else darwin_af_inet6, .little);
+    std.mem.writeInt(u32, info[256..260], 2, .little); // SOCKINFO_TCP
+    info[288] = if (ipv4) 1 else 2;
+    for ([_]*const linux.sockaddr.in6{ &local, &remote }, [_]usize{ 268, 264 }, [_]usize{ 312, 296 }, 0..) |address, port_offset, address_offset, index| {
+        if (index == 1 and !connected) break;
+        std.mem.writeInt(u32, info[port_offset..][0..4], address.port, .little);
+        const source = std.mem.asBytes(address);
+        if (ipv4) @memcpy(info[address_offset + 12 ..][0..4], source[4..8]) else @memcpy(info[address_offset..][0..16], source[8..24]);
+    }
+    std.mem.writeInt(u32, info[344..348], state, .little);
+    return if (writeGuest(pid, args[4], &info)) info.len else syscallError(.FAULT);
+}
+
+fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, processes: *const TraceProcesses, task: *const TraceState, args: [6]usize, kernel_log: *const sysctl.KernelMessages) isize {
     const target: u32 = @truncate(args[1]);
     const flavor: u32 = @truncate(args[2]);
     const output = args[4];
@@ -11276,17 +13876,21 @@ fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, args:
         1 => { // PROC_INFO_CALL_LISTPIDS
             if (target < 1 or target > 6) return syscallError(.INVAL);
             var entries: [256]guest_process.Entry = undefined;
-            const count = guest_process.snapshot(session, 0, 0, &entries);
+            const selector: u32 = switch (target) {
+                4 => 5, // PROC_UID_ONLY -> KERN_PROC_UID
+                5 => 6, // PROC_RUID_ONLY -> KERN_PROC_RUID
+                else => 0,
+            };
+            const count = guest_process.snapshotView(session, task.namespace_pid != null, selector, flavor, &entries);
             if (output == 0) return @intCast((count + 20) * @sizeOf(u32));
             if (capacity < @sizeOf(u32)) return syscallError(.NOMEM);
             var pids: [entries.len]u32 = undefined;
             var copied: usize = 0;
             for (entries[0..count]) |entry| {
                 const matches = switch (target) {
-                    1 => true,
+                    1, 4, 5 => true,
                     2 => entry.group == flavor,
                     3 => entry.tty != 0 and entry.tty == flavor,
-                    4, 5 => flavor == 0,
                     6 => entry.parent == flavor,
                     else => unreachable,
                 };
@@ -11299,10 +13903,12 @@ fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, args:
             return if (bytes.len == 0 or writeGuest(pid, output, bytes)) @intCast(bytes.len) else syscallError(.FAULT);
         },
         2 => { // PROC_INFO_CALL_PIDINFO
+            const host_pid = resolveGuestPid(processes, task, target) orelse return syscallError(.SRCH);
+            if (flavor == 1) return guestProcListFds(pid, host_pid, root, session, output, capacity); // PROC_PIDLISTFDS
             if (flavor == 31) { // PROC_PIDREGIONPATH
                 const RegionPath = extern struct { address: u64, length: u64, path: [1024]u8 };
                 if (capacity < @sizeOf(RegionPath)) return syscallError(.NOMEM);
-                const target_pid = std.math.cast(linux.pid_t, target) orelse return syscallError(.SRCH);
+                const target_pid = host_pid;
                 if (!guest_process.contains(session, target_pid)) return syscallError(.SRCH);
                 var maps: [64 * 1024]u8 = undefined;
                 const region = guest_process.fileRegion(target_pid, args[3], &maps) orelse return syscallError(.INVAL);
@@ -11316,7 +13922,7 @@ fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, args:
                 if (capacity < 1024) return syscallError(.NOMEM);
                 if (capacity > 4096) return syscallError(.OVERFLOW);
                 var buffer: [guest_process.argument_limit]u8 = undefined;
-                const record = guest_process.arguments(session, target, &buffer) orelse return syscallError(.SRCH);
+                const record = guest_process.arguments(session, @intCast(host_pid), &buffer) orelse return syscallError(.SRCH);
                 const path = record[@sizeOf(u32)..];
                 const end = std.mem.indexOfScalar(u8, path, 0) orelse unreachable;
                 const bytes = path[0 .. end + 1];
@@ -11329,11 +13935,17 @@ fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, args:
                 4 => 96, // PROC_PIDTASKINFO
                 5 => 112, // PROC_PIDTHREADINFO
                 6 => 8, // PROC_PIDLISTTHREADS
+                13 => @sizeOf(guest_process.BsdShortInfo), // PROC_PIDT_SHORTBSDINFO
                 else => return syscallError(.NOSYS),
             };
             if (capacity < size) return syscallError(.NOMEM);
             var entry: [1]guest_process.Entry = undefined;
-            if (guest_process.snapshot(session, 1, target, &entry) != 1) return syscallError(.SRCH);
+            if (guest_process.snapshotView(session, task.namespace_pid != null, 1, target, &entry) != 1) return syscallError(.SRCH);
+            if (flavor == 13) {
+                const did_exec = if (processes.getPtr(host_pid)) |state| state.audit_pid_version != 0 else false;
+                const info = entry[0].bsdShortInfo(host_pid, did_exec or host_pid == session) orelse return syscallError(.SRCH);
+                return if (writeGuest(pid, output, std.mem.asBytes(&info))) @intCast(size) else syscallError(.FAULT);
+            }
             if (flavor == 6) {
                 // A guest task currently has one thread with the same ID as
                 // thread_selfid, which maps to the Linux task ID.
@@ -11342,18 +13954,23 @@ fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, args:
             }
             if (flavor == 5) {
                 if (args[3] != target) return syscallError(.SRCH);
-                const usage = guest_process.taskUsage(@intCast(target)) orelse return syscallError(.SRCH);
+                const usage = guest_process.taskUsage(host_pid) orelse return syscallError(.SRCH);
                 const bytes = usage.threadInfo(entry[0]);
                 return if (writeGuest(pid, output, &bytes)) bytes.len else syscallError(.FAULT);
             }
             var bytes: [232]u8 = undefined;
             const bsd_size: usize = if (flavor == 4) 0 else 136;
-            if (bsd_size != 0) bytes[0..136].* = entry[0].bsdInfo();
+            if (bsd_size != 0) bytes[0..136].* = entry[0].bsdInfo(host_pid) orelse return syscallError(.SRCH);
             if (flavor != 3) {
-                const usage = guest_process.taskUsage(@intCast(target)) orelse return syscallError(.SRCH);
+                const usage = guest_process.taskUsage(host_pid) orelse return syscallError(.SRCH);
                 bytes[bsd_size..][0..96].* = usage.taskInfo(entry[0]);
             }
             return if (writeGuest(pid, output, bytes[0..size])) @intCast(size) else syscallError(.FAULT);
+        },
+        3 => { // PROC_INFO_CALL_PIDFDINFO
+            if (flavor != 3) return syscallError(.NOSYS); // PROC_PIDFDSOCKETINFO
+            const host_pid = resolveGuestPid(processes, task, target) orelse return syscallError(.SRCH);
+            return guestProcSocketInfo(pid, host_pid, root, session, args);
         },
         4 => { // PROC_INFO_CALL_KERNMSGBUF
             const messages = kernel_log.snapshot(capacity);
@@ -11363,11 +13980,11 @@ fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, args:
     }
 }
 
-fn guestProcessList(pid: linux.pid_t, session: linux.pid_t, selector: u32, flag: u32, output: usize, length: usize) isize {
+fn guestProcessList(pid: linux.pid_t, session: linux.pid_t, isolated: bool, selector: u32, flag: u32, output: usize, length: usize) isize {
     if (selector != 0 and selector != 1 and selector != 2 and selector != 4 and selector != 5 and selector != 6)
         return syscallError(.INVAL);
     var entries: [256]guest_process.Entry = undefined;
-    const count = guest_process.snapshot(session, selector, flag, &entries);
+    const count = guest_process.snapshotView(session, isolated, selector, flag, &entries);
     var size = count * guest_process.record_size;
     if (output != 0) {
         var capacity: usize = undefined;

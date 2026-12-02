@@ -82,7 +82,7 @@ pub fn mountRuntimeSocket(root: linux.fd_t, source: [:0]const u8, name: [:0]cons
         return error.SocketMountFailed;
 }
 
-pub fn mountAvailableAsahiRenderNode(root: linux.fd_t) void {
+pub fn mountAvailableRenderNodes(root: linux.fd_t) void {
     const opened = linux.openat(linux.AT.FDCWD, "/dev/dri", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
     if (linux.errno(opened) != .SUCCESS) return;
     const directory: linux.fd_t = @intCast(opened);
@@ -96,23 +96,22 @@ pub fn mountAvailableAsahiRenderNode(root: linux.fd_t) void {
         defer _ = linux.close(source);
         var stat: filesystem.Stat64 = undefined;
         if (linux.errno(stat.read(source, "", linux.AT.EMPTY_PATH)) != .SUCCESS) continue;
-        const minor = filesystem.asahiRenderMinor(stat) orelse continue;
-        if (minor != candidate) continue;
+        const device = filesystem.RenderDevice.fromStat(stat) orelse continue;
+        if (device.minor != candidate) continue;
         if (linux.errno(linux.faccessat(source, "", linux.R_OK | linux.W_OK, linux.AT.EMPTY_PATH | 0x200)) != .SUCCESS) // AT_EACCESS
             continue;
-        mountAsahiRenderNode(root, source, name) catch continue;
-        return;
+        mountRenderNode(root, source, name) catch continue;
     }
 }
 
-fn mountAsahiRenderNode(root: linux.fd_t, source: linux.fd_t, name: [:0]const u8) !void {
+fn mountRenderNode(root: linux.fd_t, source: linux.fd_t, name: [:0]const u8) !void {
     const dev = try openGuestDirectory(root, "/dev");
     defer _ = linux.close(dev);
     try makeGuestDirectory(dev, "dri", 0o755);
     const dri = try openGuestDirectory(root, "/dev/dri");
     defer _ = linux.close(dri);
     const created = linux.openat(dri, name, .{ .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(created) != .SUCCESS) return error.AsahiRenderMountFailed;
+    if (linux.errno(created) != .SUCCESS) return error.RenderNodeMountFailed;
     const destination: linux.fd_t = @intCast(created);
     defer _ = linux.close(destination);
     errdefer _ = linux.unlinkat(dri, name, 0);
@@ -121,7 +120,7 @@ fn mountAsahiRenderNode(root: linux.fd_t, source: linux.fd_t, name: [:0]const u8
     const from = try std.fmt.bufPrintSentinel(&source_buffer, "/proc/self/fd/{d}", .{source}, 0);
     const to = try std.fmt.bufPrintSentinel(&target_buffer, "/proc/self/fd/{d}", .{destination}, 0);
     if (linux.errno(linux.mount(from, to, null, linux.MS.BIND, 0)) != .SUCCESS)
-        return error.AsahiRenderMountFailed;
+        return error.RenderNodeMountFailed;
 }
 
 fn fileType(fd: linux.fd_t) ?u16 {
@@ -185,6 +184,23 @@ fn makeGuestDirectory(root: linux.fd_t, name: [:0]const u8, mode: linux.mode_t) 
 }
 
 fn prepareRuntimeParents(lower: [:0]const u8, upper: [:0]const u8) !void {
+    try prepareWritableGuestPath(lower, upper, guest_runtime_parent, &.{ guest_runtime_parent, "/var/run", "/var", "/" }, 0o755);
+}
+
+fn prepareUserFolders(lower: [:0]const u8, upper: [:0]const u8) !void {
+    const directory = "/private/var/folders";
+    try prepareWritableGuestPath(lower, upper, directory, &.{ directory, "/private/var", "/private", "/" }, 0o755);
+}
+
+fn prepareSecurityDirectory(lower: [:0]const u8, upper: [:0]const u8) !void {
+    var buffer: [linux.PATH_MAX]u8 = undefined;
+    const secd = try std.fmt.bufPrintSentinel(&buffer, "{s}/usr/libexec/secd", .{lower}, 0);
+    if (linux.errno(linux.faccessat(linux.AT.FDCWD, secd, linux.X_OK, 0)) != .SUCCESS) return;
+    const directory = "/var/db/secd";
+    try prepareWritableGuestPath(lower, upper, directory, &.{ directory, "/var/db", "/var", "/" }, 0o700);
+}
+
+fn prepareWritableGuestPath(lower: [:0]const u8, upper: [:0]const u8, target: []const u8, prefixes: []const [:0]const u8, leaf_mode: linux.mode_t) !void {
     const flags: linux.O = .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
     const lower_opened = linux.openat(linux.AT.FDCWD, lower, flags, 0);
     if (linux.errno(lower_opened) != .SUCCESS) return error.RuntimeDirectoryUnavailable;
@@ -195,7 +211,6 @@ fn prepareRuntimeParents(lower: [:0]const u8, upper: [:0]const u8) !void {
     // guest symlink. Root ownership in the lower layer may be unmapped.
     var canonical: [linux.PATH_MAX]u8 = undefined;
     var path: [linux.PATH_MAX]u8 = undefined;
-    const prefixes = [_][:0]const u8{ guest_runtime_parent, "/var/run", "/var", "/" };
     const relative = for (prefixes) |prefix| {
         const fd = openGuestDirectory(lower_fd, prefix) catch |err| switch (err) {
             error.RuntimeDirectoryNotFound => continue,
@@ -208,7 +223,7 @@ fn prepareRuntimeParents(lower: [:0]const u8, upper: [:0]const u8) !void {
         if (linux.errno(length) != .SUCCESS or length >= canonical.len or !overlaps(lower, canonical[0..length]))
             return error.RuntimeDirectoryUnavailable;
         const parent = std.mem.trim(u8, canonical[lower.len..length], "/");
-        const tail = std.mem.trim(u8, guest_runtime_parent[prefix.len..], "/");
+        const tail = std.mem.trim(u8, target[prefix.len..], "/");
         break try std.fmt.bufPrint(&path, "{s}/{s}", .{ parent, tail });
     } else return error.RuntimeDirectoryUnavailable;
 
@@ -220,7 +235,7 @@ fn prepareRuntimeParents(lower: [:0]const u8, upper: [:0]const u8) !void {
     while (parts.next()) |part| {
         var buffer: [linux.PATH_MAX]u8 = undefined;
         const name = try std.fmt.bufPrintSentinel(&buffer, "{s}", .{part}, 0);
-        try makeGuestDirectory(directory, name, 0o755);
+        try makeGuestDirectory(directory, name, if (parts.peek() == null) leaf_mode else 0o755);
         const next = linux.openat(directory, name, flags, 0);
         if (linux.errno(next) != .SUCCESS) return error.RuntimeDirectoryUnavailable;
         _ = linux.close(directory);
@@ -380,6 +395,9 @@ pub fn mount(lower_path: [:0]const u8, workspace_path: [:0]const u8, expose_host
     try prepareTemporaryDirectory(lower, upper);
     try prepareHomeDirectory(lower, upper);
     try prepareRuntimeParents(lower, upper);
+    try prepareWritableGuestPath(lower, upper, "/var/tmp", &.{ "/var/tmp", "/var", "/" }, 0o1777);
+    try prepareUserFolders(lower, upper);
+    try prepareSecurityDirectory(lower, upper);
     var dev_buffer: [linux.PATH_MAX]u8 = undefined;
     const dev = try makeDirectory(upper, "dev", &dev_buffer);
     var pts_buffer: [linux.PATH_MAX]u8 = undefined;

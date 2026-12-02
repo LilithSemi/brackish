@@ -6,6 +6,22 @@ pub const record_size = 648;
 pub const argument_limit = 256 * 1024;
 const eproc_offset = 296;
 
+pub const BsdShortInfo = extern struct {
+    pid: u32,
+    parent: u32,
+    group: u32,
+    status: u32,
+    command: [16]u8,
+    flags: u32,
+    uid: u32,
+    gid: u32,
+    real_uid: u32,
+    real_gid: u32,
+    saved_uid: u32,
+    saved_gid: u32,
+    reserved: u32 = 0,
+};
+
 pub const Entry = struct {
     pid: u32,
     parent: u32,
@@ -31,20 +47,61 @@ pub const Entry = struct {
         return bytes;
     }
 
-    pub fn bsdInfo(self: Entry) [136]u8 {
+    pub fn bsdInfo(self: Entry, host_pid: linux.pid_t) ?[136]u8 {
+        var path: [64]u8 = undefined;
+        const target = std.fmt.bufPrintSentinel(&path, "/proc/{d}/status", .{host_pid}, 0) catch unreachable;
+        var buffer: [4096]u8 = undefined;
+        const status = readProc(target, &buffer) orelse return null;
+        const uid = credentialIds(status, "\nUid:") orelse return null;
+        const gid = credentialIds(status, "\nGid:") orelse return null;
+        const slots = statusField(status, "\nFDSize:") orelse return null;
+        const descriptor_capacity = std.fmt.parseInt(u32, std.mem.trim(u8, slots, " \t"), 10) catch return null;
         var bytes: [136]u8 = @splat(0);
         std.mem.writeInt(u32, bytes[0..4], if (self.tty == 0) 0x10 else 0x90, .little);
         std.mem.writeInt(u32, bytes[4..8], self.state, .little);
         std.mem.writeInt(u32, bytes[12..16], self.pid, .little);
         std.mem.writeInt(u32, bytes[16..20], self.parent, .little);
+        for ([_]u32{ uid[1], gid[1], uid[0], gid[0], uid[2], gid[2] }, 0..) |id, index|
+            std.mem.writeInt(u32, bytes[20 + index * 4 ..][0..4], id, .little);
         @memcpy(bytes[48..64], &self.name);
+        std.mem.writeInt(u32, bytes[96..100], descriptor_capacity, .little);
         std.mem.writeInt(u32, bytes[100..104], self.group, .little);
         std.mem.writeInt(u32, bytes[108..112], if (self.tty == 0) std.math.maxInt(u32) else self.tty, .little);
         std.mem.writeInt(i64, bytes[120..128], @divFloor(self.start_us, std.time.us_per_s), .little);
         std.mem.writeInt(i64, bytes[128..136], @mod(self.start_us, std.time.us_per_s), .little);
         return bytes;
     }
+
+    pub fn bsdShortInfo(self: Entry, host_pid: linux.pid_t, did_exec: bool) ?BsdShortInfo {
+        var path: [64]u8 = undefined;
+        const target = std.fmt.bufPrintSentinel(&path, "/proc/{d}/status", .{host_pid}, 0) catch unreachable;
+        var buffer: [4096]u8 = undefined;
+        const status = readProc(target, &buffer) orelse return null;
+        const uid = credentialIds(status, "\nUid:") orelse return null;
+        const gid = credentialIds(status, "\nGid:") orelse return null;
+        return .{
+            .pid = self.pid,
+            .parent = self.parent,
+            .group = self.group,
+            .status = self.state,
+            .command = self.name,
+            .flags = 0x10 | (if (self.tty != 0) @as(u32, 0x80) else 0) | (if (did_exec) @as(u32, 0x4000) else 0),
+            .uid = uid[1],
+            .gid = gid[1],
+            .real_uid = uid[0],
+            .real_gid = gid[0],
+            .saved_uid = uid[2],
+            .saved_gid = gid[2],
+        };
+    }
 };
+
+fn credentialIds(status: []const u8, key: []const u8) ?[3]u32 {
+    var fields = std.mem.tokenizeAny(u8, statusField(status, key) orelse return null, " \t");
+    var ids: [3]u32 = undefined;
+    for (&ids) |*id| id.* = std.fmt.parseInt(u32, fields.next() orelse return null, 10) catch return null;
+    return ids;
+}
 
 pub fn markGuest(path: []const u8) void {
     var name: [16]u8 = @splat(0);
@@ -101,6 +158,10 @@ fn collectOtherThreadsChildren(pid: linux.pid_t, guest_parent: u32, tasks: []Sna
 }
 
 pub fn snapshot(session: linux.pid_t, selector: u32, flag: u32, output: []Entry) usize {
+    return snapshotView(session, false, selector, flag, output);
+}
+
+pub fn snapshotView(session: linux.pid_t, isolated: bool, selector: u32, flag: u32, output: []Entry) usize {
     const boot_us = bootTimeMicros();
     const ticks_per_second = linux.getauxval(std.elf.AT.CLKTCK);
     var tasks: [256]SnapshotTask = undefined;
@@ -119,13 +180,23 @@ pub fn snapshot(session: linux.pid_t, selector: u32, flag: u32, output: []Entry)
         pending += collectChildren(pid, pid, guest_parent, tasks[pending..]);
         if (guest == null or guest.?.threads > 1)
             pending += collectOtherThreadsChildren(pid, guest_parent, tasks[pending..]);
-        const entry = guest orelse continue;
+        var entry = guest orelse continue;
+        if (isolated) {
+            entry.pid = @intCast(nestedPid(pid) orelse continue);
+            entry.parent = if (entry.parent == 0) 0 else @intCast(nestedPid(@intCast(entry.parent)) orelse 0);
+            entry.group = nestedGroup(pid) orelse 0;
+        }
         const matches = switch (selector) {
             0 => true,
             1 => entry.pid == flag,
             2 => entry.group == flag,
             4 => entry.tty == flag,
-            5, 6 => flag == 0,
+            5, 6 => uid: {
+                const status_path = std.fmt.bufPrintSentinel(&path, "/proc/{d}/status", .{pid}, 0) catch unreachable;
+                const status = readProc(status_path, &bytes) orelse break :uid false;
+                const ids = credentialIds(status, "\nUid:") orelse break :uid false;
+                break :uid ids[if (selector == 5) 1 else 0] == flag;
+            },
             else => false,
         };
         if (matches) {
@@ -270,6 +341,43 @@ fn readProc(path: [:0]const u8, buffer: []u8) ?[]const u8 {
     return buffer[0..length];
 }
 
+/// Return the innermost PID when the process sits in a child PID namespace.
+pub fn nestedPid(pid: linux.pid_t) ?linux.pid_t {
+    return nestedId(linux.pid_t, pid, "\nNSpid:");
+}
+
+pub fn nestedGroup(pid: linux.pid_t) ?u32 {
+    return nestedId(u32, pid, "\nNSpgid:");
+}
+
+fn nestedId(comptime T: type, pid: linux.pid_t, field: []const u8) ?T {
+    var path: [64]u8 = undefined;
+    const target = std.fmt.bufPrintSentinel(&path, "/proc/{d}/status", .{pid}, 0) catch unreachable;
+    var buffer: [4096]u8 = undefined;
+    const status = readProc(target, &buffer) orelse return null;
+    var ids = std.mem.tokenizeAny(u8, statusField(status, field) orelse return null, " \t");
+    _ = ids.next();
+    var inner = ids.next() orelse return null;
+    while (ids.next()) |id| inner = id;
+    return std.fmt.parseInt(T, inner, 10) catch null;
+}
+
+/// The guest runtime has no audit login or audit session. Credentials come from
+/// the tracked process, and pid_version identifies its current executable image.
+pub fn auditToken(pid: linux.pid_t, pid_version: u32) ?[8]u32 {
+    var path: [64]u8 = undefined;
+    const target_path = std.fmt.bufPrintSentinel(&path, "/proc/{d}/status", .{pid}, 0) catch return null;
+    var buffer: [4096]u8 = undefined;
+    const status = readProc(target_path, &buffer) orelse return null;
+    var users = std.mem.tokenizeAny(u8, statusField(status, "\nUid:") orelse return null, " \t");
+    var groups = std.mem.tokenizeAny(u8, statusField(status, "\nGid:") orelse return null, " \t");
+    const uid = std.fmt.parseInt(u32, users.next() orelse return null, 10) catch return null;
+    const euid = std.fmt.parseInt(u32, users.next() orelse return null, 10) catch return null;
+    const gid = std.fmt.parseInt(u32, groups.next() orelse return null, 10) catch return null;
+    const egid = std.fmt.parseInt(u32, groups.next() orelse return null, 10) catch return null;
+    return .{ std.math.maxInt(u32), euid, egid, uid, gid, @intCast(pid), 0, pid_version };
+}
+
 pub const BindCredentials = struct { effective_capabilities: u64, umask: u32 };
 
 pub fn bindCredentials(pid: linux.pid_t) ?BindCredentials {
@@ -328,6 +436,8 @@ pub const Mapping = struct {
     protection: u32,
     max_protection: u32,
     shared: bool,
+    private_resident_kib: u64 = 0,
+    shared_resident_kib: u64 = 0,
 };
 
 pub fn nextMapping(pid: linux.pid_t, address: usize) ?Mapping {
@@ -350,6 +460,11 @@ pub fn nextMapping(pid: linux.pid_t, address: usize) ?Mapping {
             const line = buffer[start..end];
             start = end + 1;
             if (region) |*mapping| {
+                if (std.mem.startsWith(u8, line, "Private_Clean:") or std.mem.startsWith(u8, line, "Private_Dirty:")) {
+                    mapping.private_resident_kib +|= smapsKib(line);
+                } else if (std.mem.startsWith(u8, line, "Shared_Clean:") or std.mem.startsWith(u8, line, "Shared_Dirty:")) {
+                    mapping.shared_resident_kib +|= smapsKib(line);
+                }
                 if (!std.mem.startsWith(u8, line, "VmFlags:")) continue;
                 var flags = std.mem.tokenizeAny(u8, line["VmFlags:".len..], " \t");
                 while (flags.next()) |flag| {
@@ -365,6 +480,12 @@ pub fn nextMapping(pid: linux.pid_t, address: usize) ?Mapping {
         std.mem.copyForwards(u8, buffer[0..pending], buffer[start..length]);
     }
     return region;
+}
+
+fn smapsKib(line: []const u8) u64 {
+    var fields = std.mem.tokenizeAny(u8, line, " \t");
+    _ = fields.next();
+    return std.fmt.parseInt(u64, fields.next() orelse return 0, 10) catch 0;
 }
 
 fn parseMapping(line: []const u8, address: usize) ?Mapping {

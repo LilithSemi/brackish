@@ -20,4 +20,10 @@ test {
     _ = @import("brackish/descriptor_notification.zig");
     _ = @import("brackish/MachMemoryBacking.zig");
     _ = @import("brackish/TraceMemory.zig");
+    _ = @import("brackish/xpc_dictionary.zig");
+    _ = @import("brackish/launch_message.zig");
+    _ = @import("brackish/keychain_request.zig");
+    _ = @import("brackish/keychain_reply.zig");
+    _ = @import("brackish/keychain_message.zig");
+    _ = @import("brackish/SecretService.zig");
 }

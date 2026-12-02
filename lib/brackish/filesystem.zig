@@ -80,6 +80,78 @@ fn copyLoginName(line: []const u8, uid: linux.uid_t, login: []u8) bool {
     return true;
 }
 
+pub const RenderDevice = struct {
+    minor: u8,
+    vendor: ?u32 = null,
+    asahi: bool = false,
+    pci: ?Pci = null,
+
+    pub const Pci = struct {
+        address: [12]u8,
+        device: u16,
+        subsystem_vendor: u16,
+        subsystem_device: u16,
+        revision: u16,
+        class_code: ?u32 = null,
+    };
+
+    pub fn fromStat(stat: Stat64) ?RenderDevice {
+        if (asahiRenderMinor(stat)) |minor| return .{ .minor = @intCast(minor), .vendor = 0x106b, .asahi = true };
+        if (stat.mode & linux.S.IFMT != linux.S.IFCHR or stat.rdev >> 24 != 226) return null;
+        const minor = stat.rdev & 0xffffff;
+        if (minor < 128 or minor > 255) return null;
+        return .{
+            .minor = @intCast(minor),
+            .vendor = if (pciIdentifier(minor, "vendor")) |vendor| vendor else null,
+            .pci = pciDevice(minor),
+        };
+    }
+
+    fn pciDevice(minor: u32) ?Pci {
+        return .{
+            .address = pciAddress(minor) orelse return null,
+            .device = pciIdentifier(minor, "device") orelse return null,
+            .subsystem_vendor = pciIdentifier(minor, "subsystem_vendor") orelse return null,
+            .subsystem_device = pciIdentifier(minor, "subsystem_device") orelse return null,
+            .revision = pciIdentifier(minor, "revision") orelse return null,
+            .class_code = pciField(u32, minor, "class"),
+        };
+    }
+
+    fn pciAddress(minor: u32) ?[12]u8 {
+        var buffer: [64]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buffer, "/sys/dev/char/226:{d}/device", .{minor}, 0) catch return null;
+        var link: [linux.PATH_MAX]u8 = undefined;
+        const length = linux.readlinkat(linux.AT.FDCWD, path, &link, link.len);
+        if (linux.errno(length) != .SUCCESS or length >= link.len) return null;
+        const name = std.fs.path.basename(link[0..length]);
+        if (name.len != 12) return null;
+        for (name, "0000:00:00.0") |byte, pattern| {
+            if (pattern == '0') {
+                if (!std.ascii.isHex(byte)) return null;
+            } else if (byte != pattern) return null;
+        }
+        return name[0..12].*;
+    }
+
+    fn pciIdentifier(minor: u32, field: []const u8) ?u16 {
+        return pciField(u16, minor, field);
+    }
+
+    fn pciField(comptime T: type, minor: u32, field: []const u8) ?T {
+        var buffer: [64]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&buffer, "/sys/dev/char/226:{d}/device/{s}", .{ minor, field }, 0) catch return null;
+        const opened = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+        if (linux.errno(opened) != .SUCCESS) return null;
+        const fd: linux.fd_t = @intCast(opened);
+        defer _ = linux.close(fd);
+        var content: [16]u8 = undefined;
+        const length = linux.read(fd, &content, content.len);
+        if (linux.errno(length) != .SUCCESS or length == content.len) return null;
+        return std.fmt.parseInt(T, std.mem.trimEnd(u8, content[0..length], "\n"), 0) catch null;
+    }
+};
+
 pub fn asahiRenderMinor(stat: Stat64) ?u32 {
     if (stat.mode & linux.S.IFMT != linux.S.IFCHR) return null;
     const major = stat.rdev >> 24;
@@ -165,7 +237,9 @@ pub const PinnedPath = struct {
             return errnoResult(.NOTDIR);
         const kind = info.mode & linux.S.IFMT;
         const read_directory = kind == linux.S.IFDIR and requested.ACCMODE == .RDONLY and !requested.TRUNC;
-        if (kind != linux.S.IFREG and !read_directory)
+        // The tracer must never wait for the other endpoint to open a FIFO.
+        const nonblocking_fifo = kind == linux.S.IFIFO and requested.NONBLOCK and !requested.TRUNC;
+        if (kind != linux.S.IFREG and !read_directory and !nonblocking_fifo and !self.isRenderNode(root, info, requested))
             return errnoResult(.OPNOTSUPP);
 
         if (!self.permits(root, accessOperations(requested), policy))
@@ -177,6 +251,16 @@ pub const PinnedPath = struct {
         flags.CLOEXEC = true;
         flags.NOFOLLOW = false; // The procfs link names the already-resolved object.
         return linux.openat(linux.AT.FDCWD, pinned, flags, 0);
+    }
+
+    fn isRenderNode(self: PinnedPath, root: linux.fd_t, info: Stat64, flags: linux.O) bool {
+        if (flags.TRUNC) return false;
+        const device = RenderDevice.fromStat(info) orelse return false;
+        var path_buffer: [linux.PATH_MAX]u8 = undefined;
+        const path = self.guestPath(root, &path_buffer) catch return false;
+        var node_buffer: [32]u8 = undefined;
+        const node = std.fmt.bufPrint(&node_buffer, "/dev/dri/renderD{d}", .{device.minor}) catch unreachable;
+        return std.mem.eql(u8, path, node);
     }
 
     pub fn permits(self: PinnedPath, root: linux.fd_t, operations: u32, policy: ?sandbox_profile.Profile) bool {
@@ -219,6 +303,10 @@ pub const PinnedPath = struct {
             if (status == .SUCCESS) {
                 const object: PinnedPath = .{ .fd = @intCast(opened) };
                 defer object.close();
+                if (requested.PATH) {
+                    if (!object.permits(root, accessOperations(requested), profile)) return errnoResult(.PERM);
+                    return linux.fcntl(object.fd, linux.F.DUPFD_CLOEXEC, 0);
+                }
                 var flags = requested;
                 flags.CREAT = false;
                 return object.openRegular(root, flags, profile);
@@ -397,7 +485,7 @@ comptime {
         @compileError("incorrect Darwin legacy stat layout");
 }
 
-const LinuxStatfs = extern struct {
+pub const LinuxStatfs = extern struct {
     kind: u64,
     block_size: u64,
     blocks: u64,
@@ -410,6 +498,10 @@ const LinuxStatfs = extern struct {
     fragment_size: u64,
     flags: u64,
     spare: [4]u64,
+
+    pub fn read(out: *LinuxStatfs, fd: linux.fd_t) usize {
+        return linux.syscall2(.fstatfs, @as(u32, @bitCast(fd)), @intFromPtr(out));
+    }
 };
 
 pub const Statfs64 = extern struct {
@@ -440,7 +532,7 @@ pub const Statfs64 = extern struct {
 
     pub fn read(out: *Statfs64, fd: linux.fd_t) usize {
         var host: LinuxStatfs = undefined;
-        const result = linux.syscall2(.fstatfs, @as(u32, @bitCast(fd)), @intFromPtr(&host));
+        const result = host.read(fd);
         if (linux.errno(result) != .SUCCESS) return result;
         out.* = .{
             .block_size = @intCast(@min(host.fragment_size, std.math.maxInt(u32))),

@@ -29,7 +29,7 @@ pub fn openOverlay(io: std.Io, allocator: std.mem.Allocator, root_path: [:0]cons
     var environment = try open(io, allocator, try overlay.mount(root_path, workspace, true, &buffer));
     environment.has_runtime_dir = true;
     environment.private_ipc = true;
-    overlay.mountAvailableAsahiRenderNode(environment.root.handle);
+    overlay.mountAvailableRenderNodes(environment.root.handle);
     return environment;
 }
 
@@ -94,6 +94,20 @@ fn stageResolver(io: std.Io, allocator: std.mem.Allocator, root_path: []const u8
     const resolver = cwd.readFileAlloc(io, "/etc/resolv.conf", allocator, .limited(64 * 1024)) catch return;
     defer allocator.free(resolver);
     if (resolver.len == 0) return;
+    // Darwin's DNS configuration parser expects the directive at column one.
+    // Skip blank lines and strip indentation from the host configuration.
+    var lines = std.mem.splitScalar(u8, resolver, '\n');
+    var length: usize = 0;
+    while (lines.next()) |line| {
+        const directive = std.mem.trimStart(u8, line, " \t");
+        if (directive.len == 0) continue;
+        std.mem.copyForwards(u8, resolver[length..][0..directive.len], directive);
+        length += directive.len;
+        if (lines.index != null) {
+            resolver[length] = '\n';
+            length += 1;
+        }
+    }
     const root = try cwd.openDir(io, root_path, .{});
     defer root.close(io);
     const etc = filesystem.configurationDirectory(root.handle) catch return;
@@ -101,7 +115,7 @@ fn stageResolver(io: std.Io, allocator: std.mem.Allocator, root_path: []const u8
     defer allocator.free(upper_etc);
     const directory = try cwd.createDirPathOpen(io, upper_etc, .{});
     defer directory.close(io);
-    try directory.writeFile(io, .{ .sub_path = "resolv.conf", .data = resolver });
+    try directory.writeFile(io, .{ .sub_path = "resolv.conf", .data = resolver[0..length] });
 }
 
 /// Make a host Wayland socket available by pathname inside a private overlay.

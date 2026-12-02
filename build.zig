@@ -15,6 +15,8 @@ pub fn build(b: *std.Build) void {
     });
     const chorus = b.dependency("chorus", .{ .target = target, .optimize = optimize });
     runtime.addImport("chorus", chorus.module("chorus"));
+    const dbus = b.dependency("dbus", .{ .target = target, .optimize = optimize });
+    runtime.addImport("dbus", dbus.module("dbus"));
 
     const exe = b.addExecutable(.{
         .name = "brackish",

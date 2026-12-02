@@ -38,7 +38,8 @@ pub fn main(init: std.process.Init) !u8 {
         else => false,
     };
     var bus_path: [linux.PATH_MAX]u8 = undefined;
-    if (read_only or guest_launch.sessionBusSocket(init.io, init.environ_map, &bus_path) != null or
+    if (read_only or std.mem.eql(u8, guest_path, "/sbin/launchd") or
+        guest_launch.sessionBusSocket(init.io, init.environ_map, &bus_path) != null or
         try brackish.Account.fromEnvironment(allocator, init.environ_map) != null)
         return runTemporaryGuest(init, args[2..], null) catch |err| {
             guest_launch.writeDiagnostic(init.io, "brackish: {s}: {s}\n", .{ args[2], @errorName(err) });

@@ -20,8 +20,10 @@ pub const network_inbound: u32 = 0x200;
 pub const signal_version = 2;
 pub const mach_lookup_version = 3;
 pub const transport_version = 4;
+pub const iokit_open_version = 5;
 pub const signal_operation = 0x400;
 pub const mach_lookup_operation = 0x800;
+pub const iokit_open_operation = 0x1000;
 
 pub const Action = enum(u8) { allow, deny };
 
@@ -43,6 +45,7 @@ pub const Filter = enum(u8) {
     udp_localhost,
     xpc_service_name,
     xpc_service_regex,
+    iokit_connection,
 };
 
 pub const Subject = union(enum) {
@@ -52,6 +55,7 @@ pub const Subject = union(enum) {
     signal: struct { self: bool, same_sandbox: bool },
     mach_service: struct { name: []const u8, local: bool },
     xpc_service: []const u8,
+    iokit_connection: []const u8,
 
     fn pathName(self: Subject) ?[]const u8 {
         return switch (self) {
@@ -78,7 +82,7 @@ pub const Profile = struct {
         if (bytes.len < header_size or bytes.len > max_size or word(bytes, 0) != magic)
             return error.InvalidProfile;
         const version = word(bytes, 4);
-        if (version < 1 or version > transport_version) return error.InvalidProfile;
+        if (version < 1 or version > iokit_open_version) return error.InvalidProfile;
         const action = std.enums.fromInt(Action, word(bytes, 8)) orelse return error.InvalidProfile;
         const count = word(bytes, 12);
         const strings_size = word(bytes, 16);
@@ -155,7 +159,8 @@ pub const Profile = struct {
         const operations = word(bytes, 0);
         const allowed = legacy_operations |
             (if (self.version >= signal_version) @as(u32, signal_operation) else 0) |
-            (if (self.version >= mach_lookup_version) @as(u32, mach_lookup_operation) else 0);
+            (if (self.version >= mach_lookup_version) @as(u32, mach_lookup_operation) else 0) |
+            (if (self.version >= iokit_open_version) @as(u32, iokit_open_operation) else 0);
         if (operations == 0 or operations & ~allowed != 0) return error.InvalidProfile;
         const action = std.enums.fromInt(Action, bytes[4]) orelse return error.InvalidProfile;
         const filter = std.enums.fromInt(Filter, bytes[5]) orelse return error.InvalidProfile;
@@ -163,6 +168,8 @@ pub const Profile = struct {
             .any, .literal, .subpath, .regex => {},
             else => return error.InvalidProfile,
         };
+        if (operations & iokit_open_operation != 0 and filter != .any and filter != .iokit_connection)
+            return error.InvalidProfile;
         const pattern = switch (filter) {
             .any, .ip, .ip_localhost => "",
             .tcp, .tcp_localhost, .udp, .udp_localhost => blk: {
@@ -174,7 +181,8 @@ pub const Profile = struct {
                 if (self.version < signal_version or operations != signal_operation) return error.InvalidProfile;
                 break :blk "";
             },
-            .literal, .subpath, .regex, .unix_literal, .mach_global_name, .mach_local_name, .xpc_service_name, .xpc_service_regex => blk: {
+            .literal, .subpath, .regex, .unix_literal, .mach_global_name, .mach_local_name, .xpc_service_name, .xpc_service_regex, .iokit_connection => blk: {
+                if (filter == .iokit_connection and operations != iokit_open_operation) return error.InvalidProfile;
                 if ((filter == .mach_global_name or filter == .mach_local_name or filter == .xpc_service_name or filter == .xpc_service_regex) and
                     (self.version < mach_lookup_version or operations != mach_lookup_operation))
                     return error.InvalidProfile;
@@ -212,8 +220,32 @@ fn matches(rule_entry: Rule, subject: Subject) RegexError!bool {
             std.mem.eql(u8, subject.mach_service.name, pattern),
         .xpc_service_name => subject == .xpc_service and std.mem.eql(u8, subject.xpc_service, pattern),
         .xpc_service_regex => subject == .xpc_service and try regexMatches(pattern, subject.xpc_service),
+        .iokit_connection => subject == .iokit_connection and std.mem.eql(u8, subject.iokit_connection, pattern),
         .regex => if (subject.pathName()) |path| try regexMatches(pattern, path) else false,
     };
+}
+
+test "IOKit connection filters preserve the operation and exact name" {
+    const name = "IOAccelerator";
+    var bytes: [header_size + rule_size + name.len + 1]u8 = @splat(0);
+    std.mem.writeInt(u32, bytes[0..4], magic, .little);
+    bytes[4] = iokit_open_version;
+    bytes[8] = @backingInt(Action.deny);
+    bytes[12] = 1;
+    bytes[16] = name.len + 1;
+    std.mem.writeInt(u32, bytes[24..28], iokit_open_operation, .little);
+    bytes[29] = @backingInt(Filter.iokit_connection);
+    bytes[36] = name.len;
+    @memcpy(bytes[40..][0..name.len], name);
+    const profile = try Profile.parse(&bytes);
+    try std.testing.expect(try profile.permits(iokit_open_operation, .{ .iokit_connection = name }));
+    try std.testing.expect(!try profile.permits(iokit_open_operation, .{ .iokit_connection = "IOFramebuffer" }));
+    try std.testing.expect(!try profile.permits(iokit_open_operation, .{ .path = name }));
+    bytes[4] = transport_version;
+    try std.testing.expectError(error.InvalidProfile, Profile.parse(&bytes));
+    bytes[4] = iokit_open_version;
+    std.mem.writeInt(u32, bytes[24..28], file_read_data, .little);
+    try std.testing.expectError(error.InvalidProfile, Profile.parse(&bytes));
 }
 
 test "XPC service filters do not grant access to Mach bootstrap names" {

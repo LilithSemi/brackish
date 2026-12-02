@@ -110,7 +110,7 @@ pub fn takeListener(channel: linux.fd_t) !?linux.fd_t {
     return listener;
 }
 
-pub fn complete(listener: linux.fd_t, task: linux.pid_t, cookie: usize, descriptor: linux.fd_t, close_on_exec: bool) !void {
+pub fn complete(listener: linux.fd_t, task: linux.pid_t, cookie: usize, descriptor: linux.fd_t, close_on_exec: bool, log: ?*@import("sysctl.zig").KernelMessages) !void {
     var watched = [1]linux.pollfd{.{ .fd = listener, .events = linux.POLL.IN, .revents = 0 }};
     for (0..100) |_| {
         const ready = linux.poll(&watched, 1, 50);
@@ -132,13 +132,17 @@ pub fn complete(listener: linux.fd_t, task: linux.pid_t, cookie: usize, descript
             else => return error.DescriptorNotificationFailed,
         }
         if (notification.pid != @as(u32, @intCast(task)) or notification.data.nr != syscall_number or notification.data.arg1 != cookie) {
+            if (log) |messages| messages.print("Seatbelt: thread {d} rejected descriptor notification from thread {d}\n", .{ task, notification.pid });
             if (returnError(listener, notification.id, .PERM) != .SUCCESS)
                 return error.DescriptorNotificationFailed;
             continue;
         }
         const outcome = returnDescriptor(listener, notification.id, descriptor, close_on_exec);
-        if (outcome != .SUCCESS and outcome != .NOENT and returnError(listener, notification.id, outcome) != .SUCCESS)
-            return error.DescriptorNotificationFailed;
+        if (outcome != .SUCCESS and outcome != .NOENT) {
+            if (log) |messages| messages.print("Seatbelt: thread {d} descriptor delivery failed ({s})\n", .{ task, @tagName(outcome) });
+            if (returnError(listener, notification.id, outcome) != .SUCCESS)
+                return error.DescriptorNotificationFailed;
+        }
         return;
     }
     return error.DescriptorNotificationMissing;
@@ -273,7 +277,7 @@ test "ARM64 ptrace syscall rewrite reaches the descriptor listener" {
     const descriptor = linux.openat(fixture.dir.handle, "file", .{ .CLOEXEC = true }, 0);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(descriptor));
     defer _ = linux.close(@intCast(descriptor));
-    try complete(listener, child, cookie, @intCast(descriptor), true);
+    try complete(listener, child, cookie, @intCast(descriptor), true, null);
     try std.testing.expectEqual(child_result, linux.waitpid(child, &status, 0));
     reaped = status & 0xff != 0x7f;
     try std.testing.expectEqual(@as(i32, 0x857f), status);

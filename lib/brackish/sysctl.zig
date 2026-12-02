@@ -3,9 +3,12 @@ const std = @import("std");
 const linux = std.os.linux;
 const process = @import("process.zig");
 const cpu = @import("cpu.zig");
+const filesystem = @import("filesystem.zig");
+const sandbox_profile = @import("sandbox_profile.zig");
 
 const machine = if (builtin.cpu.arch == .aarch64) "arm64" else "x86_64";
 pub const cpu_type = if (builtin.cpu.arch == .aarch64) std.macho.CPU_TYPE_ARM64 else std.macho.CPU_TYPE_X86_64;
+pub const proc_cputype_oid: [2]u32 = .{ 0, 0x7000 };
 const cpu_subtype_arm64_all: i32 = 0;
 pub const cpu_subtype = if (builtin.cpu.arch == .aarch64) cpu_subtype_arm64_all else std.macho.CPU_SUBTYPE_X86_64_ALL;
 const cpu_type_bytes = std.mem.toBytes(cpu_type);
@@ -69,16 +72,31 @@ test "kernel log retains its newest bytes and terminates each snapshot" {
 pub const Storage = [64]u8;
 const dri_major_oid = [2]u32{ 1, 1000 };
 const dri_devices_oid = [2]u32{ 1, 1001 };
+const sandbox_profile_version = std.mem.toBytes(@as(u32, sandbox_profile.iokit_open_version));
 
-pub fn dri(mib: [2]u32, minor: ?u32, storage: *Storage) ?[]const u8 {
-    const render = minor orelse return null;
+pub const DriStorage = [128 * "255 pci:0000:00:00.0 ffff ffff ffff ffff ffff\n".len + 1]u8;
+
+pub fn dri(mib: [2]u32, devices: []const filesystem.RenderDevice, storage: *DriStorage) ?[]const u8 {
+    if (devices.len == 0) return null;
     if (std.mem.eql(u32, &mib, &dri_major_oid)) {
         std.mem.writeInt(u32, storage[0..4], 226, .little);
         return storage[0..4];
     }
     if (!std.mem.eql(u32, &mib, &dri_devices_oid)) return null;
-    const devices = std.fmt.bufPrintSentinel(storage, "{d} platform:asahi apple,agx\n", .{render}, 0) catch unreachable;
-    return devices[0 .. devices.len + 1];
+    var length: usize = 0;
+    for (devices) |device| {
+        const line = if (device.pci) |pci|
+            std.fmt.bufPrint(storage[length..], "{d} pci:{s} {x} {x} {x} {x} {x}\n", .{
+                device.minor, &pci.address, device.vendor orelse continue, pci.device, pci.subsystem_vendor, pci.subsystem_device, pci.revision,
+            }) catch unreachable
+        else if (device.asahi)
+            std.fmt.bufPrint(storage[length..], "{d} platform:asahi apple,agx\n", .{device.minor}) catch unreachable
+        else
+            continue;
+        length += line.len;
+    }
+    storage[length] = 0;
+    return storage[0 .. length + 1];
 }
 const load_scale = 1000;
 
@@ -93,6 +111,7 @@ pub fn loadAverages() ?[3]u32 {
 
 pub fn numeric(mib: [2]u32, topology: cpu.Topology, storage: *Storage) ?[]const u8 {
     return switch (mib[0]) {
+        0 => if (mib[1] == proc_cputype_oid[1]) &cpu_type_bytes else null,
         1 => switch (mib[1]) { // CTL_KERN
             1 => "Darwin\x00",
             2 => release ++ "\x00",
@@ -110,6 +129,7 @@ pub fn numeric(mib: [2]u32, topology: cpu.Topology, storage: *Storage) ?[]const 
             100 => &kernel_message_size,
             101 => product_version ++ "\x00",
             102 => &hv_vmm_present,
+            1002 => &sandbox_profile_version,
             else => null,
         },
         2 => switch (mib[1]) { // CTL_VM
@@ -163,6 +183,7 @@ const Oid = struct {
 };
 
 const oids = [_]Oid{
+    .{ .name = "sysctl.proc_cputype", .mib = proc_cputype_oid, .kind = 1, .format = "I" },
     .{ .name = "kern.ostype", .mib = .{ 1, 1 }, .kind = 3, .format = "A" },
     .{ .name = "kern.osrelease", .mib = .{ 1, 2 }, .kind = 3, .format = "A" },
     .{ .name = "kern.version", .mib = .{ 1, 4 }, .kind = 3, .format = "A" },
@@ -175,6 +196,7 @@ const oids = [_]Oid{
     .{ .name = "kern.hv_vmm_present", .mib = .{ 1, 102 }, .kind = 2, .format = "I" },
     .{ .name = "kern.pd_dri.major", .mib = dri_major_oid, .kind = 2, .format = "I" },
     .{ .name = "kern.pd_dri.devices", .mib = dri_devices_oid, .kind = 3, .format = "A" },
+    .{ .name = "kern.brackish.sandbox_profile_version", .mib = .{ 1, 1002 }, .kind = 2, .format = "I" },
     .{ .name = "vm.loadavg", .mib = .{ 2, 2 }, .kind = 5, .format = "S,loadavg" },
     .{ .name = "hw.machine", .mib = .{ 6, 1 }, .kind = 3, .format = "A" },
     .{ .name = "hw.ncpu", .mib = .{ 6, 3 }, .kind = 2, .format = "I" },
@@ -221,4 +243,23 @@ pub fn metadata(operation: u32, mib: []const u32, storage: *Storage, has_dri: bo
         };
     }
     return null;
+}
+
+test "DRI devices report platform and PCI render nodes" {
+    const devices = [_]filesystem.RenderDevice{
+        .{ .minor = 128, .vendor = 0x106b, .asahi = true },
+        .{ .minor = 130 },
+        .{ .minor = 129, .vendor = 0x1002, .pci = .{
+            .address = "0000:03:00.0".*,
+            .device = 0x73bf,
+            .subsystem_vendor = 0x1043,
+            .subsystem_device = 0x875e,
+            .revision = 0xc1,
+        } },
+    };
+    var storage: DriStorage = undefined;
+    try std.testing.expectEqualStrings(
+        "128 platform:asahi apple,agx\n129 pci:0000:03:00.0 1002 73bf 1043 875e c1\n\x00",
+        dri(dri_devices_oid, &devices, &storage).?,
+    );
 }

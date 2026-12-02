@@ -12,7 +12,9 @@ pub const thread_port = 0x403;
 
 pub const invalid_destination = 0x10000003;
 pub const invalid_data = 0x10000002;
+pub const receive_invalid_name = 0x10004002;
 pub const receive_too_large = 0x10004004;
+pub const receive_port_died = 0x10004009;
 pub const receive_vm_space = 0x1000500c;
 pub const receive_timed_out = 0x10004003;
 pub const vm_read_overwrite_id = 4808;
@@ -22,17 +24,42 @@ pub const memory_entry_map_id = 4811;
 pub const memory_port_base: u32 = 0x20000000;
 pub const memory_port_limit: u32 = 0x40000000;
 pub const port_type_send: u32 = 1 << 16;
+pub const port_destroy_id = 3205;
 pub const port_get_refs_id = 3207;
 pub const port_peek_id = 3209;
+pub const port_get_set_status_id = 3211;
+pub const port_get_attributes_id = 3217;
 pub const port_set_attributes_id = 3218;
 pub const port_request_notification_id = 3213;
 pub const port_extract_right_id = 3215;
 pub const no_senders_notification = 0o106;
-pub const local_port_base: u32 = 0x80000000;
-pub const local_port_limit: u32 = 0x90000000;
+pub const port_destroyed_notification = 0o105;
+pub const send_once_notification = 0o107;
+pub const dead_name_notification = 0o110;
+pub const port_deleted_notification = 0o101;
+pub const send_possible_notification = 0o102;
+// Darwin reserves the low byte for the name generation. Keep task-local
+// indexes compact for clients that index dispatch tables by MACH_PORT_INDEX.
+pub const local_port_base: u32 = 0x00010003;
+pub const local_port_limit: u32 = 0x10000000;
+pub const local_port_stride: u32 = 0x100;
 pub const bootstrap_port = 0x903;
 
 pub const Endpoint = struct { task: std.os.linux.pid_t, name: u32 };
+
+pub const Sender = struct {
+    pid: std.os.linux.pid_t = 0,
+    uid: u32 = 0,
+    euid: u32 = 0,
+    gid: u32 = 0,
+    egid: u32 = 0,
+
+    pub fn current(pid: std.os.linux.pid_t) Sender {
+        if (pid == 0) return .{};
+        const linux = std.os.linux;
+        return .{ .pid = pid, .uid = linux.getuid(), .euid = linux.geteuid(), .gid = linux.getgid(), .egid = linux.getegid() };
+    }
+};
 
 pub const Trail = enum(u8) {
     minimal = 8,
@@ -55,23 +82,19 @@ pub const Trail = enum(u8) {
         };
     }
 
-    pub fn write(self: Trail, bytes: []u8, sequence: u32, task: std.os.linux.pid_t) usize {
+    pub fn write(self: Trail, bytes: []u8, sequence: u32, sender: Sender) usize {
         const size = @backingInt(self);
         @memset(bytes[0..size], 0);
         std.mem.writeInt(u32, bytes[4..8], size, .little);
         if (size >= 12) std.mem.writeInt(u32, bytes[8..12], sequence, .little);
-        if (size >= 20 and task != 0) {
-            const linux = std.os.linux;
-            std.mem.writeInt(u32, bytes[12..16], linux.geteuid(), .little);
-            std.mem.writeInt(u32, bytes[16..20], linux.getegid(), .little);
+        if (size >= 20) {
+            std.mem.writeInt(u32, bytes[12..16], sender.euid, .little);
+            std.mem.writeInt(u32, bytes[16..20], sender.egid, .little);
         }
         if (size >= 52) {
             std.mem.writeInt(u32, bytes[20..24], std.math.maxInt(u32), .little); // no audit login identity
-            if (task != 0) {
-                const linux = std.os.linux;
-                const identity = [_]u32{ linux.geteuid(), linux.getegid(), linux.getuid(), linux.getgid(), @intCast(task) };
-                for (identity, 0..) |field, index| std.mem.writeInt(u32, bytes[24 + index * 4 ..][0..4], field, .little);
-            }
+            const identity = [_]u32{ sender.euid, sender.egid, sender.uid, sender.gid, @intCast(sender.pid) };
+            for (identity, 0..) |field, index| std.mem.writeInt(u32, bytes[24 + index * 4 ..][0..4], field, .little);
         }
         return size;
     }
@@ -82,6 +105,7 @@ pub const MemoryRight = struct {
     size: usize,
     offset: usize = 0,
     maximum: u32 = 3,
+    fileport: bool = false,
 };
 
 pub const LocalMessage = struct {
@@ -93,6 +117,7 @@ pub const LocalMessage = struct {
         empty: u8,
         port: struct { endpoint: Endpoint, send_once: bool },
         memory: MemoryRight,
+        task: Endpoint,
         receive: ?*LocalPort,
 
         pub fn deinit(self: PortDescriptor, allocator: std.mem.Allocator) void {
@@ -109,6 +134,13 @@ pub const LocalMessage = struct {
     pub const OutOfLine = struct {
         bytes: []u8,
         descriptor_offset: usize,
+        send_rights: ?[]?Endpoint = null,
+        make_send: bool = false,
+
+        pub fn deinit(self: OutOfLine, allocator: std.mem.Allocator) void {
+            allocator.free(self.bytes);
+            if (self.send_rights) |rights| allocator.free(rights);
+        }
     };
 
     id: u32,
@@ -116,14 +148,14 @@ pub const LocalMessage = struct {
     reply_target: ?Endpoint,
     reply_disposition: u32,
     received_disposition: u32,
-    sender_task: std.os.linux.pid_t,
+    sender: Sender = .{},
     payload: []u8,
     descriptors: ?[]PortDescriptor = null,
 
     pub fn deinit(self: LocalMessage, allocator: std.mem.Allocator) void {
         allocator.free(self.payload);
         if (self.out_of_line) |regions| {
-            for (regions) |region| allocator.free(region.bytes);
+            for (regions) |region| region.deinit(allocator);
             allocator.free(regions);
         }
         if (self.descriptors) |descriptors| {
@@ -134,11 +166,18 @@ pub const LocalMessage = struct {
 };
 
 pub const port_queue_limit_max = 1024;
+pub const port_queue_limit_kernel = 65534;
+pub const port_out_of_line_capacity = 16 * 1024 * 1024;
+
+pub const GpuMatch = enum { all, agx, pci };
 
 pub const LocalPort = struct {
-    kind: enum { receive, set, dead, send, send_once, clock, iokit_main, iokit_iterator, framebuffer_service, framebuffer_connection } = .receive,
+    kind: enum { receive, set, dead, send, send_once, task, clock, iokit_main, iokit_iterator, framebuffer_service, gpu_service, gpu_device, gpu_connection, framebuffer_connection } = .receive,
     refs: u16 = 0,
-    framebuffer_iterator: ?bool = null,
+    iokit_iterator_entry: ?enum { framebuffer_service, gpu_service, gpu_device } = null,
+    iokit_iterator_index: usize = 0,
+    iokit_gpu_minor: ?u8 = null,
+    iokit_gpu_match: ?GpuMatch = null,
     target: ?Endpoint = null,
     receive_identity: ?Endpoint = null,
     guard: ?u64 = null,
@@ -146,6 +185,7 @@ pub const LocalPort = struct {
     messages: []LocalMessage = &.{},
     message_head: usize = 0,
     message_count: usize = 0,
+    out_of_line_bytes: usize = 0,
     receive_sequence: u32 = 0,
     timer: bool = false,
     deadline: ?u64 = null,
@@ -153,7 +193,10 @@ pub const LocalPort = struct {
     semaphore_count: ?u32 = null,
     semaphore_lifo: bool = false,
     make_send_count: u32 = 0,
-    no_senders_sync: ?u32 = null,
+    no_senders: ?struct { sync: u32, destination: Endpoint } = null,
+    port_destroyed_notify: ?Endpoint = null,
+    dead_name_notify: ?Endpoint = null,
+    send_possible: enum { none, registered, armed } = .none,
     importance_receiver: bool = false,
 
     pub fn receiveIdentity(self: *const LocalPort, owner: Endpoint) Endpoint {
@@ -167,11 +210,12 @@ pub const LocalPort = struct {
         self.messages = &.{};
         self.message_head = 0;
         self.message_count = 0;
+        self.out_of_line_bytes = 0;
     }
 
     pub fn reserveMessage(self: *LocalPort, allocator: std.mem.Allocator) !void {
         if (self.message_count < self.messages.len) return;
-        const capacity = @min(port_queue_limit_max, @max(4, self.messages.len * 2));
+        const capacity = @min(port_queue_limit_kernel, @max(4, self.messages.len * 2));
         if (capacity <= self.message_count) return error.QueueFull;
         const messages = try allocator.alloc(LocalMessage, capacity);
         for (messages[0..self.message_count], 0..) |*message, offset|
@@ -188,7 +232,7 @@ pub const LocalPort = struct {
             .set => 1 << 19,
             .send_once => 1 << 18,
             .dead => 1 << 20,
-            .send, .clock, .iokit_main, .iokit_iterator, .framebuffer_service, .framebuffer_connection => port_type_send,
+            .send, .task, .clock, .iokit_main, .iokit_iterator, .framebuffer_service, .gpu_service, .gpu_device, .gpu_connection, .framebuffer_connection => port_type_send,
         };
     }
 
@@ -230,7 +274,7 @@ pub fn portRefsReply(refs: ?u32, status: u32, reply: *[96]u8) []const u8 {
     return bytes;
 }
 
-pub fn portPeekReply(sequence: u32, size: u32, id: u32, trailer: Trail, sender: std.os.linux.pid_t, reply: *[112]u8) []const u8 {
+pub fn portPeekReply(sequence: u32, size: u32, id: u32, trailer: Trail, sender: Sender, reply: *[112]u8) []const u8 {
     const trailer_size = @backingInt(trailer);
     const bytes = migReply(port_peek_id, 52 + @as(usize, trailer_size), false, reply);
     reply[28] = 1;
@@ -255,6 +299,29 @@ pub fn vmReply(id: u32, output: ?u64, port: ?u32, status: u32, reply: *[96]u8) [
         std.mem.writeInt(u32, reply[32..36], status, .little);
         if (output) |value| std.mem.writeInt(u64, reply[36..44], value, .little);
     }
+    return bytes;
+}
+
+pub const task_policy_set_id = 3420;
+pub const task_policy_get_id = 3421;
+pub const task_suppression_policy_count = 16;
+pub const task_suppression_reply_size = 44 + task_suppression_policy_count * 4 + 8;
+
+pub fn taskSuppressionReply(get_default: bool, reply: *[task_suppression_reply_size]u8) []const u8 {
+    const message_size = task_suppression_reply_size - 8;
+    const bytes = migReply(task_policy_get_id, message_size, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[36..40], task_suppression_policy_count, .little);
+    std.mem.writeInt(u32, reply[message_size - 4 ..][0..4], @intFromBool(get_default), .little);
+    return bytes;
+}
+
+pub fn taskCategoryReply(role: u32, get_default: bool, reply: *[96]u8) []const u8 {
+    const bytes = migReply(task_policy_get_id, 48, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[36..40], 1, .little);
+    std.mem.writeInt(u32, reply[40..44], role, .little);
+    std.mem.writeInt(u32, reply[44..48], @intFromBool(get_default), .little);
     return bytes;
 }
 
@@ -283,9 +350,11 @@ test "memory entry reply carries a send right and rounded size" {
 }
 
 pub const vm_region_64_id = 4816;
+pub const vm_region_basic_info_64 = 9;
+pub const vm_region_top_info = 12;
 
-pub fn vmRegion64Reply(region: @import("process.zig").Mapping, reply: *[112]u8) []const u8 {
-    const info_count = 9; // VM_REGION_BASIC_INFO_COUNT_64
+pub fn vmRegion64Reply(region: @import("process.zig").Mapping, flavor: u32, reply: *[112]u8) []const u8 {
+    const info_count: u32 = if (flavor == vm_region_top_info) 5 else 9;
     const bytes = migReply(vm_region_64_id, 68 + info_count * 4, true, reply);
     std.mem.writeInt(u32, reply[24..28], 1, .little);
     reply[38] = 17; // Null memory-object send right
@@ -293,6 +362,14 @@ pub fn vmRegion64Reply(region: @import("process.zig").Mapping, reply: *[112]u8) 
     std.mem.writeInt(u64, reply[48..56], region.start, .little);
     std.mem.writeInt(u64, reply[56..64], region.end - region.start, .little);
     std.mem.writeInt(u32, reply[64..68], info_count, .little);
+    if (flavor == vm_region_top_info) {
+        const page_kib = std.heap.pageSize() / 1024;
+        // Linux doesn't expose Mach VM object IDs or reference counts.
+        std.mem.writeInt(u32, reply[76..80], @intCast(@min(region.private_resident_kib / page_kib, std.math.maxInt(u32))), .little);
+        std.mem.writeInt(u32, reply[80..84], @intCast(@min(region.shared_resident_kib / page_kib, std.math.maxInt(u32))), .little);
+        reply[84] = if (region.shared) 4 else if (region.shared_resident_kib != 0) 1 else 2; // SM_SHARED, SM_COW, SM_PRIVATE
+        return bytes;
+    }
     std.mem.writeInt(u32, reply[68..72], region.protection, .little);
     std.mem.writeInt(u32, reply[72..76], region.max_protection, .little);
     std.mem.writeInt(u32, reply[76..80], if (region.shared) 0 else 1, .little);
@@ -323,6 +400,49 @@ pub fn hostProcessorsReply(count: u32, reply: *[96]u8) []const u8 {
 }
 
 pub const task_threads_id = 3402;
+pub const task_set_exception_ports_id = 3413;
+pub const task_get_exception_ports_id = 3414;
+pub const exception_mask_valid: u32 = 0x3ffe;
+
+pub const ExceptionPortMetadata = struct {
+    behavior: u32 = 0,
+    flavor: u32 = 0,
+};
+
+pub const exception_type_count = 14;
+pub const exception_ports_reply_capacity = 424 + 12 * exception_type_count + 8;
+
+pub fn exceptionPortsReply(mask: u32, actions: *const [exception_type_count]ExceptionPortMetadata, reply: *[exception_ports_reply_capacity]u8) []const u8 {
+    var groups: [exception_type_count]ExceptionPortMetadata = undefined;
+    var masks: [exception_type_count]u32 = undefined;
+    var count: usize = 0;
+    for (actions, 0..) |action, i| {
+        const bit = @as(u32, 1) << @intCast(i);
+        if (mask & bit == 0) continue;
+        const group = for (groups[0..count], 0..) |existing, j| {
+            if (existing.behavior == action.behavior and existing.flavor == action.flavor) break j;
+        } else count;
+        if (group == count) {
+            groups[group] = action;
+            masks[group] = 0;
+            count += 1;
+        }
+        masks[group] |= bit;
+    }
+
+    // MIG uses 32 fixed port descriptors before the variable-length arrays.
+    const bytes = migReply(task_get_exception_ports_id, 424 + 12 * count, true, reply);
+    std.mem.writeInt(u32, reply[24..28], 32, .little);
+    for (0..32) |i| reply[38 + 12 * i] = 17; // MOVE_SEND, including null descriptors.
+    reply[416] = 1; // Little-endian NDR.
+    std.mem.writeInt(u32, reply[420..424], @intCast(count), .little);
+    for (groups[0..count], masks[0..count], 0..) |group, group_mask, i| {
+        std.mem.writeInt(u32, reply[424 + i * 4 ..][0..4], group_mask, .little);
+        std.mem.writeInt(u32, reply[424 + (count + i) * 4 ..][0..4], group.behavior, .little);
+        std.mem.writeInt(u32, reply[424 + (2 * count + i) * 4 ..][0..4], group.flavor, .little);
+    }
+    return bytes;
+}
 
 pub fn outOfLinePortsReply(id: u32, count: u32, reply: *[96]u8) []const u8 {
     _ = portReply(id, 0, reply);
@@ -335,6 +455,27 @@ pub fn outOfLinePortsReply(id: u32, count: u32, reply: *[96]u8) []const u8 {
     std.mem.writeInt(u32, reply[52..56], count, .little);
     std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
     return reply[0 .. size + 8];
+}
+
+pub fn portSetStatusReply(count: u32, reply: *[96]u8) []const u8 {
+    const bytes = migReply(port_get_set_status_id, 56, true, reply);
+    std.mem.writeInt(u32, reply[24..28], 1, .little);
+    reply[37] = 1; // MACH_MSG_VIRTUAL_COPY.
+    reply[39] = 1; // MACH_MSG_OOL_DESCRIPTOR.
+    std.mem.writeInt(u32, reply[40..44], count * @sizeOf(u32), .little);
+    reply[44..52].* = .{ 0, 0, 0, 0, 1, 0, 0, 0 };
+    std.mem.writeInt(u32, reply[52..56], count, .little);
+    return bytes;
+}
+
+pub fn portReceiveStatusReply(info: [10]u32, reply: *[96]u8) []const u8 {
+    const bytes = migReply(port_get_attributes_id, 80, false, reply);
+    reply[28] = 1; // Little-endian NDR.
+    std.mem.writeInt(u32, reply[36..40], info.len, .little);
+    for (info, 0..) |word, index| {
+        std.mem.writeInt(u32, reply[40 + index * 4 ..][0..4], word, .little);
+    }
+    return bytes;
 }
 
 pub fn processorInfoReply(index: u32, reply: *[96]u8) []const u8 {
@@ -422,6 +563,15 @@ pub fn hostStatistics64Reply(request: *const [40]u8, reply: *[host_statistics64_
     }
     std.mem.writeInt(u32, reply[size + 4 ..][0..4], 8, .little);
     return reply[0 .. size + 8];
+}
+
+pub fn taskAuditTokenReply(token: [8]u32, reply: *[96]u8) []const u8 {
+    const bytes = migReply(3405, 72, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[36..40], token.len, .little);
+    for (token, 0..) |value, index|
+        std.mem.writeInt(u32, reply[40 + index * 4 ..][0..4], value, .little);
+    return bytes;
 }
 
 pub fn taskInfoReply(request: *const [40]u8, usage: TaskUsage, reply: *[96]u8) []const u8 {
@@ -608,13 +758,48 @@ pub fn framebufferMethodReply(message: []const u8, geometry: @import("Framebuffe
     return bytes;
 }
 
-pub fn framebufferClassReply(reply: *[96]u8) []const u8 {
-    const name = "IOFramebuffer";
+pub const gpu_registry_id: u64 = 0x100000001;
+// IOKit vendor-id is a four-byte little-endian OSData property.
+pub const IOKitProperty = ["<data>axAAAA==</data>\x00".len]u8;
+
+pub fn iokitNumericProperty(value: u32) IOKitProperty {
+    var property: IOKitProperty = "<data>........</data>\x00".*;
+    var data: [4]u8 = undefined;
+    std.mem.writeInt(u32, &data, value, .little);
+    _ = std.base64.standard.Encoder.encode(property[6..14], &data);
+    return property;
+}
+
+pub fn iokitPropertyReply(id: u32, reply: *[96]u8) []const u8 {
+    const bytes = migReply(id, 56, true, reply);
+    std.mem.writeInt(u32, reply[24..28], 1, .little);
+    reply[39] = 1; // MACH_MSG_OOL_DESCRIPTOR
+    std.mem.writeInt(u32, reply[40..44], @sizeOf(IOKitProperty), .little);
+    reply[48] = 1;
+    std.mem.writeInt(u32, reply[52..56], @sizeOf(IOKitProperty), .little);
+    return bytes;
+}
+
+pub fn iokitRegistryIDReply(id: u32, registry_id: u64, reply: *[96]u8) []const u8 {
+    const bytes = migReply(id, 44, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u64, reply[36..44], registry_id, .little);
+    return bytes;
+}
+
+pub fn iokitClassReply(name: []const u8, reply: *[96]u8) []const u8 {
     const count = name.len + 1;
     const bytes = migReply(2800, 44 + std.mem.alignForward(usize, count, 4), false, reply);
     reply[28] = 1;
-    std.mem.writeInt(u32, reply[40..44], count, .little);
+    std.mem.writeInt(u32, reply[40..44], @intCast(count), .little);
     @memcpy(reply[44..][0..name.len], name);
+    return bytes;
+}
+
+pub fn iokitConformanceReply(conforms: bool, reply: *[96]u8) []const u8 {
+    const bytes = migReply(2801, 40, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[36..40], @intFromBool(conforms), .little);
     return bytes;
 }
 
@@ -624,6 +809,24 @@ pub fn framebufferMapReply(address: ?usize, size: usize, reply: *[96]u8) []const
     reply[28] = 1;
     std.mem.writeInt(u64, reply[36..44], mapped, .little);
     std.mem.writeInt(u64, reply[44..52], size, .little);
+    return bytes;
+}
+
+// PureDarwin render-node connection type and fileport method.
+pub const gpu_render_connection_type = 0x5044524d;
+
+pub fn gpuFileportRequest(message: []const u8) bool {
+    if (message.len != 84 or message[3] & 0x80 != 0) return false;
+    if (std.mem.readInt(u32, message[32..36], .little) != 0) return false;
+    if (std.mem.readInt(u32, message[64..68], .little) != 1) return false;
+    return std.mem.allEqual(u8, message[36..64], 0) and std.mem.allEqual(u8, message[68..84], 0);
+}
+
+pub fn gpuFileportReply(port: u32, reply: *[96]u8) []const u8 {
+    const bytes = migReply(2865, 60, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[40..44], 1, .little);
+    std.mem.writeInt(u64, reply[44..52], port, .little);
     return bytes;
 }
 
@@ -650,6 +853,17 @@ pub fn portReply(id: u32, port: u32, reply: *[96]u8) []const u8 {
     return reply[0 .. size + 8];
 }
 
+pub fn registeredPortsReply(ports: [3]u32, reply: *[96]u8) []const u8 {
+    const bytes = migReply(3404, 64, true, reply);
+    std.mem.writeInt(u32, reply[24..28], ports.len, .little);
+    for (ports, 0..) |name, index| {
+        const offset = 28 + index * LocalMessage.port_descriptor_size;
+        std.mem.writeInt(u32, reply[offset..][0..4], name, .little);
+        reply[offset + 10] = 17; // MOVE_SEND.
+    }
+    return bytes;
+}
+
 pub fn bootstrapReply(id: u32, port: u32, task: std.os.linux.pid_t, system_service: bool, reply: *[96]u8) []const u8 {
     if (id == 402) {
         const bytes = migReply(id, 64, true, reply);
@@ -661,7 +875,7 @@ pub fn bootstrapReply(id: u32, port: u32, task: std.os.linux.pid_t, system_servi
     }
     _ = portReply(id, port, reply);
     const trailer = reply[40..];
-    const length = Trail.audit.write(trailer, 0, task);
+    const length = Trail.audit.write(trailer, 0, Sender.current(task));
     if (system_service) {
         // libbootstrap checks the reply's effective UID on privileged lookups.
         std.mem.writeInt(u32, trailer[12..16], 0, .little);

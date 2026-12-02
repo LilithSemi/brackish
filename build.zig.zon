@@ -4,6 +4,10 @@
     .fingerprint = 0x7d7b2b3d565bb67d,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
+        .dbus = .{
+            .url = "git+https://git.lilithsemi.com/LilithSemi/dbus.zig#93d41bf8ff07dc8895a85f7a0ddec31996092fce",
+            .hash = "dbus-0.1.0-8F4MwMFwBAAaaz9m1Wqw7wR7EG9CDLAmHonix5BQXJvF",
+        },
         .prism = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/prism#e1ac8f3cdab2329ace461a51e55ed5f6aa650212",
             .hash = "prism-0.1.0-PSE12EHvOwA1nCuYPs_447LTiTAfkMIf3NaN-OhCDUQ6",
