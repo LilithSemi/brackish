@@ -148,8 +148,11 @@ const Server = struct {
         if (try std.posix.poll(&ready, 10_000) == 0) return error.InstanceStartupTimedOut;
         if (ready[1].revents != 0) return error.DaemonStopping;
         var response: [1]u8 = undefined;
-        if (!std.mem.eql(u8, receive(channel[0], &response) catch return error.InstanceStartupFailed, "R"))
+        const started = receive(channel[0], &response) catch "";
+        if (!std.mem.eql(u8, started, "R")) {
+            reportConsole(workspace.lock);
             return error.InstanceStartupFailed;
+        }
         self.instances.putAssumeCapacity(owned_name, .{ .arena = arena, .workspace = workspace, .child = child, .root = owned_root, .jobs = channel[0], .audio = audio });
     }
 
@@ -807,4 +810,19 @@ fn receive(fd: linux.fd_t, packet: []u8) ![]const u8 {
         if (linux.errno(result) != .SUCCESS or result == 0 or result > packet.len) return error.DaemonReceiveFailed;
         return packet[0..result];
     }
+}
+
+/// Copy the end of a failed instance's console log to stderr before the workspace is removed.
+fn reportConsole(workspace: linux.fd_t) void {
+    const opened = linux.openat(workspace, "console.log", .{ .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    var stat: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &stat)) != .SUCCESS) return;
+    var buffer: [4096]u8 = undefined;
+    const offset = stat.size -| buffer.len;
+    const length = linux.pread(fd, &buffer, buffer.len, @intCast(offset));
+    if (linux.errno(length) != .SUCCESS or length == 0) return;
+    _ = linux.write(2, &buffer, length);
 }
