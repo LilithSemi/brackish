@@ -21,6 +21,7 @@ test {
     _ = @import("brackish/startup.zig");
     _ = @import("brackish/trace.zig");
     _ = @import("brackish/filesystem.zig");
+    _ = @import("brackish/GuestPages.zig");
     _ = @import("brackish/commpage.zig");
     _ = JobChannel;
     _ = @import("brackish/sandbox_profile.zig");
