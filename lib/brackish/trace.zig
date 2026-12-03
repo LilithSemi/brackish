@@ -1375,6 +1375,27 @@ fn renderDescriptor(pid: linux.pid_t, root: linux.fd_t, fd: linux.fd_t, devices:
     return null;
 }
 
+fn nvidiaDescriptor(pid: linux.pid_t, root: linux.fd_t, fd: linux.fd_t) bool {
+    var stat: filesystem.Stat64 = undefined;
+    if (linux.errno(readGuestDescriptorStat(pid, root, fd, &stat)) != .SUCCESS) return false;
+    var buffer: [24]u8 = undefined;
+    return filesystem.nvidiaNodePath(stat, &buffer) != null;
+}
+
+/// NVIDIA RM escapes are all _IOWR('F', nr, T), which Darwin and Linux encode the same way.
+fn nvidiaIoctl(command: usize) bool {
+    return command >> 30 == 3 and (command >> 8) & 0xff == 'F';
+}
+
+test "nvidia ioctls match only read-write 'F' commands" {
+    try std.testing.expect(nvidiaIoctl(0xc04846d2)); // NV_ESC_CHECK_VERSION_STR
+    try std.testing.expect(nvidiaIoctl(0xc020462b)); // NV_ESC_RM_ALLOC
+    try std.testing.expect(!nvidiaIoctl(0x4004667a)); // FIODTYPE
+    try std.testing.expect(!nvidiaIoctl(0x804846d2));
+    try std.testing.expect(!nvidiaIoctl(0xc0406400)); // DRM_IOCTL_VERSION
+    try std.testing.expect(!nvidiaIoctl(0x1c04846d2));
+}
+
 fn guestDescriptorInfo(pid: linux.pid_t, fd: linux.fd_t, buffer: []u8) ?[]const u8 {
     var path: [64]u8 = undefined;
     const name = std.fmt.bufPrintSentinel(&path, "/proc/{d}/fdinfo/{d}", .{ pid, fd }, 0) catch unreachable;
@@ -8538,7 +8559,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                 host_number = @backingInt(linux.SYS.ioctl);
                             }
                         },
-                        else => state.emulated_result = syscallError(.NOTTY),
+                        else => {
+                            const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
+                            if (nvidiaIoctl(args[1]) and nvidiaDescriptor(stopped_pid, root_fd, fd))
+                                host_number = @backingInt(linux.SYS.ioctl)
+                            else
+                                state.emulated_result = syscallError(.NOTTY);
+                        },
                     },
                     bsdNumber(46) => {
                         state.emulated_result = syscallError(.INVAL);

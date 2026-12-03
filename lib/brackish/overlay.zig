@@ -100,27 +100,55 @@ pub fn mountAvailableRenderNodes(root: linux.fd_t) void {
         if (device.minor != candidate) continue;
         if (linux.errno(linux.faccessat(source, "", linux.R_OK | linux.W_OK, linux.AT.EMPTY_PATH | 0x200)) != .SUCCESS) // AT_EACCESS
             continue;
-        mountRenderNode(root, source, name) catch continue;
+        const dev = openGuestDirectory(root, "/dev") catch return;
+        defer _ = linux.close(dev);
+        makeGuestDirectory(dev, "dri", 0o755) catch return;
+        const dri = openGuestDirectory(root, "/dev/dri") catch return;
+        defer _ = linux.close(dri);
+        mountDeviceNode(dri, source, name) catch continue;
     }
 }
 
-fn mountRenderNode(root: linux.fd_t, source: linux.fd_t, name: [:0]const u8) !void {
-    const dev = try openGuestDirectory(root, "/dev");
+/// Mount the NVIDIA RM control node and its GPU nodes. GPU nodes are useless without the control node.
+pub fn mountAvailableNvidiaNodes(root: linux.fd_t) void {
+    const dev = openGuestDirectory(root, "/dev") catch return;
     defer _ = linux.close(dev);
-    try makeGuestDirectory(dev, "dri", 0o755);
-    const dri = try openGuestDirectory(root, "/dev/dri");
-    defer _ = linux.close(dri);
-    const created = linux.openat(dri, name, .{ .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(created) != .SUCCESS) return error.RenderNodeMountFailed;
+    mountNvidiaNode(dev, "nvidiactl", filesystem.nvidia_control_minor) catch return;
+    for (0..filesystem.nvidia_max_gpus) |minor| {
+        var filename: [16]u8 = undefined;
+        const name = std.fmt.bufPrintSentinel(&filename, "nvidia{d}", .{minor}, 0) catch unreachable;
+        mountNvidiaNode(dev, name, @intCast(minor)) catch continue;
+    }
+}
+
+fn mountNvidiaNode(dev: linux.fd_t, name: [:0]const u8, minor: u32) !void {
+    var path: [24]u8 = undefined;
+    const host = std.fmt.bufPrintSentinel(&path, "/dev/{s}", .{name}, 0) catch unreachable;
+    const node = linux.openat(linux.AT.FDCWD, host, .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(node) != .SUCCESS) return error.NvidiaNodeUnavailable;
+    const source: linux.fd_t = @intCast(node);
+    defer _ = linux.close(source);
+    var stat: filesystem.Stat64 = undefined;
+    if (linux.errno(stat.read(source, "", linux.AT.EMPTY_PATH)) != .SUCCESS or
+        stat.mode & linux.S.IFMT != linux.S.IFCHR or stat.rdev != filesystem.nvidia_major << 24 | minor)
+        return error.NvidiaNodeUnavailable;
+    if (linux.errno(linux.faccessat(source, "", linux.R_OK | linux.W_OK, linux.AT.EMPTY_PATH | 0x200)) != .SUCCESS) // AT_EACCESS
+        return error.NvidiaNodeUnavailable;
+    try mountDeviceNode(dev, source, name);
+}
+
+fn mountDeviceNode(directory: linux.fd_t, source: linux.fd_t, name: [:0]const u8) !void {
+    const created = linux.openat(directory, name, .{ .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(created) != .SUCCESS) return error.DeviceNodeMountFailed;
     const destination: linux.fd_t = @intCast(created);
     defer _ = linux.close(destination);
-    errdefer _ = linux.unlinkat(dri, name, 0);
+    errdefer _ = linux.unlinkat(directory, name, 0);
     var source_buffer: [64]u8 = undefined;
     var target_buffer: [64]u8 = undefined;
     const from = try std.fmt.bufPrintSentinel(&source_buffer, "/proc/self/fd/{d}", .{source}, 0);
     const to = try std.fmt.bufPrintSentinel(&target_buffer, "/proc/self/fd/{d}", .{destination}, 0);
     if (linux.errno(linux.mount(from, to, null, linux.MS.BIND, 0)) != .SUCCESS)
-        return error.RenderNodeMountFailed;
+        return error.DeviceNodeMountFailed;
 }
 
 fn fileType(fd: linux.fd_t) ?u16 {

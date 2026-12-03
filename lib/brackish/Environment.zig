@@ -30,6 +30,7 @@ pub fn openOverlay(io: std.Io, allocator: std.mem.Allocator, root_path: [:0]cons
     environment.has_runtime_dir = true;
     environment.private_ipc = true;
     overlay.mountAvailableRenderNodes(environment.root.handle);
+    overlay.mountAvailableNvidiaNodes(environment.root.handle);
     return environment;
 }
 

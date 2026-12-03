@@ -166,6 +166,20 @@ pub fn asahiRenderMinor(stat: Stat64) ?u32 {
     return minor;
 }
 
+pub const nvidia_major = 195;
+pub const nvidia_control_minor = 255;
+/// NVIDIA's RM module numbers GPU nodes below its modeset (254) and control (255) nodes.
+pub const nvidia_max_gpus = 32;
+
+/// Return the guest path of an NVIDIA RM control or GPU node. The modeset node is excluded.
+pub fn nvidiaNodePath(stat: Stat64, buffer: *[24]u8) ?[:0]const u8 {
+    if (stat.mode & linux.S.IFMT != linux.S.IFCHR or stat.rdev >> 24 != nvidia_major) return null;
+    const minor = stat.rdev & 0xffffff;
+    if (minor == nvidia_control_minor) return std.fmt.bufPrintSentinel(buffer, "/dev/nvidiactl", .{}, 0) catch unreachable;
+    if (minor >= nvidia_max_gpus) return null;
+    return std.fmt.bufPrintSentinel(buffer, "/dev/nvidia{d}", .{minor}, 0) catch unreachable;
+}
+
 pub fn descriptorPath(pid: linux.pid_t, fd: linux.fd_t, root: linux.fd_t, output: *[linux.PATH_MAX]u8) ![:0]const u8 {
     var label: [64]u8 = undefined;
     const fd_link = try std.fmt.bufPrintSentinel(&label, "/proc/{d}/fd/{d}", .{ pid, fd }, 0);
@@ -239,7 +253,7 @@ pub const PinnedPath = struct {
         const read_directory = kind == linux.S.IFDIR and requested.ACCMODE == .RDONLY and !requested.TRUNC;
         // The tracer must never wait for the other endpoint to open a FIFO.
         const nonblocking_fifo = kind == linux.S.IFIFO and requested.NONBLOCK and !requested.TRUNC;
-        if (kind != linux.S.IFREG and !read_directory and !nonblocking_fifo and !self.isRenderNode(root, info, requested))
+        if (kind != linux.S.IFREG and !read_directory and !nonblocking_fifo and !self.isGpuNode(root, info, requested))
             return errnoResult(.OPNOTSUPP);
 
         if (!self.permits(root, accessOperations(requested), policy))
@@ -253,13 +267,15 @@ pub const PinnedPath = struct {
         return linux.openat(linux.AT.FDCWD, pinned, flags, 0);
     }
 
-    fn isRenderNode(self: PinnedPath, root: linux.fd_t, info: Stat64, flags: linux.O) bool {
+    fn isGpuNode(self: PinnedPath, root: linux.fd_t, info: Stat64, flags: linux.O) bool {
         if (flags.TRUNC) return false;
-        const device = RenderDevice.fromStat(info) orelse return false;
+        var node_buffer: [32]u8 = undefined;
+        const node = if (RenderDevice.fromStat(info)) |device|
+            std.fmt.bufPrint(&node_buffer, "/dev/dri/renderD{d}", .{device.minor}) catch unreachable
+        else
+            nvidiaNodePath(info, node_buffer[0..24]) orelse return false;
         var path_buffer: [linux.PATH_MAX]u8 = undefined;
         const path = self.guestPath(root, &path_buffer) catch return false;
-        var node_buffer: [32]u8 = undefined;
-        const node = std.fmt.bufPrint(&node_buffer, "/dev/dri/renderD{d}", .{device.minor}) catch unreachable;
         return std.mem.eql(u8, path, node);
     }
 
@@ -557,3 +573,24 @@ pub const Statfs64 = extern struct {
         return 0;
     }
 };
+
+test "nvidia node paths cover the control and GPU nodes but not modeset" {
+    var stat = std.mem.zeroes(Stat64);
+    stat.mode = linux.S.IFCHR;
+    var buffer: [24]u8 = undefined;
+    stat.rdev = nvidia_major << 24 | 255;
+    try std.testing.expectEqualStrings("/dev/nvidiactl", nvidiaNodePath(stat, &buffer).?);
+    stat.rdev = nvidia_major << 24 | 0;
+    try std.testing.expectEqualStrings("/dev/nvidia0", nvidiaNodePath(stat, &buffer).?);
+    stat.rdev = nvidia_major << 24 | 31;
+    try std.testing.expectEqualStrings("/dev/nvidia31", nvidiaNodePath(stat, &buffer).?);
+    stat.rdev = nvidia_major << 24 | 254;
+    try std.testing.expectEqual(null, nvidiaNodePath(stat, &buffer));
+    stat.rdev = nvidia_major << 24 | 32;
+    try std.testing.expectEqual(null, nvidiaNodePath(stat, &buffer));
+    stat.rdev = 226 << 24 | 128;
+    try std.testing.expectEqual(null, nvidiaNodePath(stat, &buffer));
+    stat.rdev = nvidia_major << 24 | 255;
+    stat.mode = linux.S.IFREG;
+    try std.testing.expectEqual(null, nvidiaNodePath(stat, &buffer));
+}
