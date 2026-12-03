@@ -379,6 +379,9 @@ pub fn bsdNumber(comptime ordinal: usize) usize {
     return if (arm) ordinal else 0x02000000 | ordinal;
 }
 
+/// The arm64 platform call, 0x80000000 read as a 32-bit int.
+const platform_syscall: usize = 0xffffffff80000000;
+
 fn isMachTrap(number: usize) bool {
     return if (arm) number > std.math.maxInt(isize) else number >> 24 == 1;
 }
@@ -2259,7 +2262,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 // NO_SYSCALL. The ptrace entry record retains the original x0.
                 const restore_entry_x0 = arm and regs.x[0] != info.data[1];
                 if (restore_entry_x0) regs.x[0] = info.data[1];
-                const number = if (arm) regs.x[16] else regs.orig_rax;
+                // XNU reads the arm64 trap number as a 32-bit int. libSystem uses w16 and
+                // raw callers may use x16, so both forms must give the same number.
+                const number: usize = if (arm) @bitCast(@as(isize, @as(i32, @bitCast(@as(u32, @truncate(regs.x[16])))))) else regs.orig_rax;
                 if (arm and (number == machNumber(47) or number == bsdNumber(305) or number == bsdNumber(374) or number == bsdNumber(375)) and !argument_stop) {
                     // The normal entry stop hides x7. A seccomp event after
                     // entry exposes the original register before dispatch.
@@ -2314,7 +2319,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 state.return_event_queue = false;
                 state.duplicate_descriptor = null;
                 state.translate_mapping = false;
-                if (arm and number == 0x80000000 and regs.x[3] == 2) {
+                if (arm and number == platform_syscall and regs.x[3] == 2) {
                     var base = regs.x[0];
                     var iov: std.posix.iovec = .{ .base = @ptrCast(&base), .len = @sizeOf(usize) };
                     request(ptrace.SETREGSET, stopped_pid, 0x401, @intFromPtr(&iov)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err; // NT_ARM_TLS
@@ -5522,10 +5527,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     state.mach_deadline_wait = true;
                     host_number = @backingInt(linux.SYS.clock_nanosleep);
                 }
-                if (arm and (number == 0xfffffffd or number == 0xfffffffc)) {
+                if (arm and (number == machNumber(3) or number == machNumber(4))) {
                     // The ARM commpage leaves direct timebase access disabled.
                     var now: linux.timespec = undefined;
-                    const clock: linux.clockid_t = if (number == 0xfffffffd) .MONOTONIC else .BOOTTIME;
+                    const clock: linux.clockid_t = if (number == machNumber(3)) .MONOTONIC else .BOOTTIME;
                     state.emulated_result = if (linux.errno(linux.clock_gettime(clock, &now)) == .SUCCESS)
                         now.sec * std.time.ns_per_s + now.nsec
                     else
