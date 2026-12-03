@@ -6729,8 +6729,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     bsdNumber(78) => @backingInt(linux.SYS.mincore),
                     bsdNumber(120), bsdNumber(411) => @backingInt(linux.SYS.readv),
                     bsdNumber(147) => @backingInt(linux.SYS.setsid),
+                    bsdNumber(60) => @backingInt(linux.SYS.umask),
                     else => -1,
                 };
+                // issetugid. Guests never run set-user-ID or set-group-ID.
+                if (number == bsdNumber(327)) state.emulated_result = 0;
                 const args = syscallArguments(regs);
                 if (number == bsdNumber(74) and
                     MachMapping.denies(task_state.mach_mappings.items, args[0], MachMapping.endOf(args[0], args[1]), args[2]))
