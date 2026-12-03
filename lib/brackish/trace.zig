@@ -1924,6 +1924,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         }
         const argument_stop = arm and status >> 16 == ptrace.EVENT.SECCOMP;
         if (!argument_stop and stop_signal != (@backingInt(linux.SIG.TRAP) | 0x80)) {
+            if (arm and stop_signal == @backingInt(linux.SIG.ILL) and status >> 16 == 0 and !loader.hostHasPointerAuthentication()) {
+                const emulated = emulatePointerAuthentication(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                if (emulated) {
+                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    continue;
+                }
+            }
             if (!arm and stop_signal == @backingInt(linux.SIG.SEGV) and status >> 16 == 0) {
                 const emulated = emulateTimestampCounter(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 if (emulated) {
@@ -6891,6 +6898,43 @@ fn patchGuestTsd(pid: linux.pid_t, address: usize, length: usize) !void {
 
 /// The x86_64 guest runs with rdtsc disabled. Complete a faulting rdtsc or
 /// rdtscp with a counter that the commpage converts to CLOCK_MONOTONIC.
+fn emulatePointerAuthentication(pid: linux.pid_t) !bool {
+    var info: linux.siginfo_t = undefined;
+    try request(ptrace.GETSIGINFO, pid, 0, @intFromPtr(&info));
+    if (info.code <= 0) return false; // Sent by a process, not raised by an instruction.
+    var regs: Registers = undefined;
+    try readRegisters(pid, &regs);
+    var instruction: u32 = undefined;
+    if (!readGuest(pid, regs.pc, std.mem.asBytes(&instruction))) return false;
+    const emulation = loader.emulatedPointerAuthentication(instruction) orelse return false;
+    const next = regs.pc + 4;
+    switch (emulation) {
+        .next => regs.pc = next,
+        .zero => |target| {
+            if (target != 31) regs.x[target] = 0;
+            regs.pc = next;
+        },
+        .branch => |branch| {
+            const target = if (branch.target == 31) 0 else regs.x[branch.target];
+            if (branch.link) regs.x[30] = next;
+            regs.pc = target;
+        },
+        .load => |load| {
+            const base = if (load.base == 31) regs.sp else regs.x[load.base];
+            const address = base +% @as(u64, @bitCast(load.offset));
+            var value: u64 = undefined;
+            if (!readGuest(pid, address, std.mem.asBytes(&value))) return false;
+            if (load.writeback) {
+                if (load.base == 31) regs.sp = address else regs.x[load.base] = address;
+            }
+            if (load.target != 31) regs.x[load.target] = value;
+            regs.pc = next;
+        },
+    }
+    try writeRegisters(pid, &regs);
+    return true;
+}
+
 fn emulateTimestampCounter(pid: linux.pid_t) !bool {
     var regs: Registers = undefined;
     try readRegisters(pid, &regs);

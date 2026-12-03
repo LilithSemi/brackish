@@ -254,7 +254,7 @@ pub fn translatedArmInstruction(instruction: u32) ?u32 {
     return loweredPointerAuthentication(instruction);
 }
 
-fn hostHasPointerAuthentication() bool {
+pub fn hostHasPointerAuthentication() bool {
     const paca = 1 << 30; // HWCAP_PACA
     return linux.getauxval(std.elf.AT.HWCAP) & paca != 0;
 }
@@ -293,6 +293,42 @@ pub fn loweredPointerAuthentication(instruction: u32) ?u32 {
         => nop,
         else => null,
     };
+}
+
+pub const ArmEmulation = union(enum) {
+    next,
+    zero: u5,
+    /// BR, BLR or RET. Register 31 reads as zero.
+    branch: struct { target: u5, link: bool },
+    /// LDRAA or LDRAB. Base register 31 is SP and target register 31 is XZR.
+    load: struct { target: u5, base: u5, offset: i64, writeback: bool },
+};
+
+/// Describe how the tracer runs a pointer authentication instruction that trapped on a CPU without it.
+pub fn emulatedPointerAuthentication(instruction: u32) ?ArmEmulation {
+    if (instruction & 0xff200400 == 0xf8200400) {
+        const scaled: u10 = @truncate((instruction >> 13 & 0x200) | (instruction >> 12 & 0x1ff));
+        return .{ .load = .{
+            .target = @truncate(instruction),
+            .base = @truncate(instruction >> 5),
+            .offset = @as(i64, @as(i10, @bitCast(scaled))) * 8,
+            .writeback = instruction & 0x800 != 0,
+        } };
+    }
+    const plain = loweredPointerAuthentication(instruction) orelse return null;
+    if (plain == 0xd503201f) return .next;
+    if (plain & 0xffffffe0 == 0xaa1f03e0) return .{ .zero = @truncate(plain) };
+    return .{ .branch = .{ .target = @truncate(plain >> 5), .link = plain >> 21 & 3 == 1 } };
+}
+
+test "trapped pointer authentication becomes an emulation" {
+    try std.testing.expectEqual(ArmEmulation.next, emulatedPointerAuthentication(0xdac1016a).?); // pacia x10, x11
+    try std.testing.expectEqual(ArmEmulation{ .zero = 3 }, emulatedPointerAuthentication(0x9ac23023).?); // pacga x3, x1, x2
+    try std.testing.expectEqual(ArmEmulation{ .branch = .{ .target = 30, .link = false } }, emulatedPointerAuthentication(0xd65f0bff).?); // retaa
+    try std.testing.expectEqual(ArmEmulation{ .branch = .{ .target = 8, .link = true } }, emulatedPointerAuthentication(0xd73f0909).?); // blraa x8, x9
+    try std.testing.expectEqual(ArmEmulation{ .load = .{ .target = 0, .base = 1, .offset = 16, .writeback = false } }, emulatedPointerAuthentication(0xf8202420).?); // ldraa x0, [x1, #16]
+    try std.testing.expectEqual(ArmEmulation{ .load = .{ .target = 2, .base = 3, .offset = -8, .writeback = true } }, emulatedPointerAuthentication(0xf8fffc62).?); // ldrab x2, [x3, #-8]!
+    try std.testing.expectEqual(@as(?ArmEmulation, null), emulatedPointerAuthentication(0xd65f03c0)); // ret
 }
 
 test "pointer authentication lowers to plain instructions" {
