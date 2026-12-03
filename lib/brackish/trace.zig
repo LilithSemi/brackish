@@ -2200,7 +2200,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
-                if (state.terminating_thread) {
+                if (state.terminating_thread and state.page_run == null) {
                     if (info.data[0] != @backingInt(linux.SYS.exit)) return error.UnexpectedSyscallStop;
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
@@ -5076,12 +5076,25 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             // The loader owns the initial stack. Only release
                             // stacks allocated for secondary pthreads here.
                             const unmap_stack = state.thread_group != null and args[1] != 0;
-                            setArguments(&regs, if (unmap_stack)
-                                .{ args[0], args[1], 0, 0, 0, 0 }
-                            else
-                                .{ 0, 0, 0, 0, 0, 0 });
+                            var call: trace_pages.Call = .{ .number = .exit, .args = .{ 0, 0, 0, 0, 0, 0 } };
+                            if (unmap_stack) call = .{ .number = .munmap, .args = .{ args[0], args[1], 0, 0, 0, 0 } };
+                            // A stack that is not whole host pages is unmapped one guest page plan at a time.
+                            if (unmap_stack) if (trace_pages.planRange(stopped_pid, &task_state.guest_pages, args[0], args[1], null)) |planned| switch (planned) {
+                                .failed => call = .{ .number = .exit, .args = .{ 0, 0, 0, 0, 0, 0 } },
+                                .run => |planned_run| {
+                                    var page_run = planned_run;
+                                    if (page_run.next(stopped_pid) catch null) |next| {
+                                        call = next;
+                                        state.page_run = page_run;
+                                    } else {
+                                        try task_state.guest_pages.?.commit(allocator, &page_run.plan);
+                                        call = .{ .number = .exit, .args = .{ 0, 0, 0, 0, 0, 0 } };
+                                    }
+                                },
+                            };
+                            setArguments(&regs, call.args);
                             state.restore_args = args;
-                            host_number = if (unmap_stack) @backingInt(linux.SYS.munmap) else @backingInt(linux.SYS.exit);
+                            host_number = @intCast(@backingInt(call.number));
                         } else state.emulated_result = syscallError(.NOSYS);
                     },
                     bsdNumber(188), bsdNumber(189), bsdNumber(190), bsdNumber(338), bsdNumber(339), bsdNumber(340) => state.emulated_result = guestStat(stopped_pid, root_fd, task_state.working_directory.path(), number, args[0], args[1], metadata_policy, &kernel_log),
@@ -5779,9 +5792,18 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 }
                 readRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 if (state.terminating_thread) {
-                    // The syscall wrapper is still mapped after discarding the
-                    // thread stack, so the next instruction can enter exit.
-                    rewindForHostCall(&regs, .exit, .{ 0, 0, 0, 0, 0, 0 });
+                    // Finish unmapping the thread stack on guest pages, then exit. The syscall
+                    // wrapper is still mapped after discarding the stack.
+                    var call: trace_pages.Call = .{ .number = .exit, .args = .{ 0, 0, 0, 0, 0, 0 } };
+                    if (state.page_run) |*page_run| {
+                        if (page_run.next(stopped_pid) catch null) |next| {
+                            call = next;
+                        } else {
+                            try task_state.guest_pages.?.commit(allocator, &page_run.plan);
+                            state.page_run = null;
+                        }
+                    }
+                    rewindForHostCall(&regs, call.number, call.args);
                     writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
