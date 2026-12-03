@@ -18,6 +18,8 @@ const trace_events = @import("events.zig");
 const trace_guest_memory = @import("guest_memory.zig");
 const trace_iokit = @import("iokit.zig");
 const trace_paths = @import("paths.zig");
+const trace_pages = @import("pages.zig");
+const GuestPages = @import("../GuestPages.zig");
 
 const EventSource = trace_events.EventSource;
 const triggerEventSource = trace_events.triggerEventSource;
@@ -60,6 +62,10 @@ pub const MachBackingMap = struct {
     descriptor: linux.fd_t = -1,
     offset: usize,
     overwrite_address: ?usize = null,
+    /// Bytes mapped before the requested file offset when that offset is not on a host page.
+    shift: usize = 0,
+    /// A guest page plan made the mapping and set its protection.
+    planned: bool = false,
     return_descriptor: bool = false,
     descriptor_cloexec: bool = true,
     mapping: isize = -1,
@@ -72,12 +78,37 @@ pub const MachBackingMap = struct {
         byte: u8,
     };
 
+    pub const PageState = struct {
+        table: *?GuestPages,
+        run: *?trace_pages.Run,
+        allocator: std.mem.Allocator,
+    };
+
+    /// Start a guest page plan that copies the backing to the target. The map stage gets the target when the plan is done.
+    fn startPlan(self: *MachBackingMap, pid: linux.pid_t, planned: trace_pages.Planned, pages: PageState, regs: *Registers) bool {
+        var page_run = switch (planned) {
+            .failed => return false,
+            .run => |value| value,
+        };
+        self.planned = true;
+        const call = (page_run.next(pid) catch return false) orelse {
+            pages.table.*.?.commit(pages.allocator, &page_run.plan) catch return false;
+            self.mapping = @intCast(page_run.value);
+            self.stage = .close_descriptor;
+            rewindForHostCall(regs, .close, .{ @intCast(self.descriptor), 0, 0, 0, 0, 0 });
+            return true;
+        };
+        pages.run.* = page_run;
+        rewindForHostCall(regs, call.number, call.args);
+        return true;
+    }
+
     pub fn deinit(self: MachBackingMap) void {
         self.rendezvous.deinit();
         if (self.backing >= 0) _ = linux.close(self.backing);
     }
 
-    pub fn advance(self: *MachBackingMap, pid: linux.pid_t, group: linux.pid_t, scratch: usize, size: usize, protection: u32, result: isize, regs: *Registers) bool {
+    pub fn advance(self: *MachBackingMap, pid: linux.pid_t, group: linux.pid_t, scratch: usize, size: usize, protection: u32, result: isize, regs: *Registers, pages: PageState) bool {
         switch (self.stage) {
             .socket => {
                 if (result < 0) return false;
@@ -117,16 +148,23 @@ pub const MachBackingMap = struct {
                         return true;
                     }
                     self.stage = .map;
+                    if (self.overwrite_address) |target| if (trace_pages.planCopy(pid, pages.table, target, size, protection, self.descriptor, self.offset)) |planned| {
+                        if (self.startPlan(pid, planned, pages, regs)) return true;
+                        self.mapping = trace.syscallError(.NOMEM);
+                        self.stage = .close_descriptor;
+                        rewindForHostCall(regs, .close, .{ @intCast(self.descriptor), 0, 0, 0, 0, 0 });
+                        return true;
+                    };
                     const flags: linux.MAP = .{
                         .TYPE = if (self.overwrite_address != null) .PRIVATE else .SHARED,
                         .FIXED = self.overwrite_address != null,
                     };
-                    rewindForHostCall(regs, .mmap, .{ self.overwrite_address orelse 0, size, protection, @as(u32, @bitCast(flags)), @intCast(self.descriptor), self.offset });
+                    rewindForHostCall(regs, .mmap, .{ self.overwrite_address orelse 0, size + self.shift, protection, @as(u32, @bitCast(flags)), @intCast(self.descriptor), self.offset - self.shift });
                     return true;
                 }
             },
             .map => {
-                self.mapping = result;
+                self.mapping = if (result >= 0) result + @as(isize, @intCast(self.shift)) else result;
                 self.stage = .close_descriptor;
                 rewindForHostCall(regs, .close, .{ @intCast(self.descriptor), 0, 0, 0, 0, 0 });
                 return true;
@@ -262,7 +300,7 @@ pub const MachMapping = struct {
     }
 
     pub fn endOf(start: usize, size: usize) usize {
-        const page_mask = std.heap.pageSize() - 1;
+        const page_mask = GuestPages.darwin_page - 1;
         return ((start +| size) +| page_mask) & ~page_mask;
     }
 
@@ -1421,7 +1459,7 @@ fn copyMachOutOfLine(pid: linux.pid_t, allocator: std.mem.Allocator, payload: []
         if (descriptor[8] == 1 and size != 0) {
             const unmap = sender_unmap orelse return error.InvalidDescriptor;
             if (unmap.* != null) return error.InvalidDescriptor;
-            const page = std.heap.pageSize();
+            const page = GuestPages.darwin_page;
             const start = std.mem.alignBackward(usize, source, page);
             const end = std.math.add(usize, source, size) catch return error.InvalidDescriptor;
             const rounded_end = std.mem.alignBackward(usize, std.math.add(usize, end, page - 1) catch return error.InvalidDescriptor, page);
@@ -1900,10 +1938,22 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         }
         if (endpoint) |owner|
             wakeMachReceivers(processes.getPtr(owner.task).?, owner.task, owner.name, processes, wake_words);
-        if (sender_unmap) |range| {
+        if (sender_unmap) |range| unmap: {
             state.removed_mapping = range;
-            setArguments(regs, .{ range.start, range.end - range.start, 0, 0, 0, 0 });
-            host_number.* = @backingInt(linux.SYS.munmap);
+            var call: trace_pages.Call = .{ .number = .munmap, .args = .{ range.start, range.end - range.start, 0, 0, 0, 0 } };
+            if (trace_pages.planRange(pid, &task_state.guest_pages, range.start, range.end - range.start, null)) |planned| switch (planned) {
+                .failed => break :unmap,
+                .run => |planned_run| {
+                    var page_run = planned_run;
+                    call = (page_run.next(pid) catch break :unmap) orelse {
+                        task_state.guest_pages.?.commit(allocator, &page_run.plan) catch {};
+                        break :unmap;
+                    };
+                    state.page_run = page_run;
+                },
+            };
+            setArguments(regs, call.args);
+            host_number.* = @intCast(@backingInt(call.number));
         }
         if (options & 3 == 1) return 0;
         return beginMachReceive(pid, regs, state, task_state, scratch_address, host_number, processes, wake_words, args, receive_size);
@@ -2318,12 +2368,12 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const source = std.mem.readInt(u64, body[76..84], .little);
         const copy = std.mem.readInt(u32, body[84..88], .little);
         const inheritance = std.mem.readInt(u32, body[88..92], .little);
-        const page = std.heap.pageSize();
+        const page = GuestPages.darwin_page;
         if (std.mem.readInt(u32, body[24..28], .little) != 1 or
             std.mem.readInt(u32, body[28..32], .little) != mach.task_port or body[39] != 0 or
             target == 0 or target % page != 0 or source % page != 0 or size == 0 or size % page != 0 or
             size > 0x10000000000 or target > std.math.maxInt(usize) - size or
-            mask >= page or !std.math.isPowerOfTwo(mask + 1) or
+            mask >= std.heap.pageSize() or !std.math.isPowerOfTwo(mask + 1) or
             flags & 0x00ffffff != 0x4000 or copy != 1 or inheritance > 2)
             break :blk mach.vmRemapReply(0, 0, 0, 4, &reply);
         const region = guest_process.nextMapping(pid, source) orelse
@@ -2370,7 +2420,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const offset = std.mem.readInt(u64, memory_request[56..64], .little);
         const permission = std.mem.readInt(u32, memory_request[64..68], .little);
         const parent = std.mem.readInt(u32, memory_request[28..32], .little);
-        const page = std.heap.pageSize();
+        const page = GuestPages.darwin_page;
         if (parent != 0 or size == 0 or size > 0x10000000000 or offset % page != 0 or
             (permission != 1 and (permission != 0x020003 or offset != 0)))
             break :blk mach.vmReply(mach.memory_entry_create_id, null, null, 4, &reply);
@@ -2418,9 +2468,9 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const protection = std.mem.readInt(u32, memory_request[88..92], .little);
         const maximum = std.mem.readInt(u32, memory_request[92..96], .little);
         const inheritance = std.mem.readInt(u32, memory_request[96..100], .little);
-        const page = std.heap.pageSize();
+        const page = GuestPages.darwin_page;
         if (size == 0 or size > 0x10000000000 or offset % page != 0 or
-            mask >= page or !std.math.isPowerOfTwo(mask + 1) or flags & 0x00ffffff != 1 or copy != 0 or
+            mask >= std.heap.pageSize() or !std.math.isPowerOfTwo(mask + 1) or flags & 0x00ffffff != 1 or copy != 0 or
             protection & ~maximum != 0 or maximum & ~@as(u32, 7) != 0 or inheritance > 2)
             break :blk mach.vmReply(mach.memory_entry_map_id, null, null, 4, &reply);
         if (receive_size < 52) return mach.receive_too_large;
@@ -2451,7 +2501,8 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                 logMachMapShortage(kernel_log, pid, "descriptor transfer setup failed");
                 break :blk mach.vmReply(mach.memory_entry_map_id, null, null, 6, &reply);
             };
-            state.backing_map = .{ .rendezvous = rendezvous, .backing = @intCast(duplicate), .offset = object.offset + offset };
+            const file_offset = object.offset + offset;
+            state.backing_map = .{ .rendezvous = rendezvous, .backing = @intCast(duplicate), .offset = file_offset, .shift = file_offset % std.heap.pageSize() };
             setArguments(regs, .{ linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, 0, 0, 0 });
             host_number.* = @backingInt(linux.SYS.socket);
         }

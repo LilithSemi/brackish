@@ -180,6 +180,23 @@ pub fn planUnmap(self: *const GuestPages, start: usize, length: usize, lookup: a
     return plan;
 }
 
+/// Return true when no guest page in the range is mapped. `lookup.hostVacant(range)` reports
+/// whether the host has nothing mapped in a range of whole host pages.
+pub fn vacant(self: *const GuestPages, start: usize, length: usize, lookup: anytype) Error!bool {
+    const range = try self.guestRange(start, length);
+    const interior = self.interiorOf(range);
+    if (interior.len() != 0 and !lookup.hostVacant(interior)) return false;
+    for (self.edgesOf(range)) |maybe| {
+        const part = maybe orelse continue;
+        const page = std.mem.alignBackward(usize, part.start, self.host_page);
+        const slots = self.current(page, lookup);
+        for (self.slotIndices(page, part)) |slot| {
+            if (slots[slot] != unmapped) return false;
+        }
+    }
+    return true;
+}
+
 /// Drop the entries for host pages in [start, end) after a whole-page host operation replaced them.
 pub fn forget(self: *GuestPages, start: usize, end: usize) void {
     var page = std.mem.alignBackward(usize, start, self.host_page);
@@ -284,6 +301,13 @@ const Host = struct {
             if (entry[0] == page) return entry[1];
         }
         return null;
+    }
+
+    pub fn hostVacant(self: Host, range: Range) bool {
+        for (self.pages) |entry| {
+            if (entry[0] >= range.start and entry[0] < range.end) return false;
+        }
+        return true;
     }
 };
 
@@ -421,4 +445,17 @@ test "a whole-page host operation forgets the mixed pages it covers" {
     pages.forget(0xc0000000, 0xc0010000);
     try testing.expect(!pages.mixed.contains(0xc0000000));
     try testing.expect(pages.mixed.contains(0xc0020000));
+}
+
+test "a range is vacant only when every guest page in it is unmapped" {
+    var pages = init(guest_size, host_size);
+    defer pages.deinit(testing.allocator);
+    const plan = try pages.planMap(0xd0004000, guest_size, read_write, .anonymous, Host{});
+    try pages.commit(testing.allocator, &plan);
+    try testing.expect(try pages.vacant(0xd0008000, 2 * guest_size, Host{}));
+    try testing.expect(!try pages.vacant(0xd0000000, 2 * guest_size, Host{}));
+    const lookup: Host = .{ .pages = &.{.{ 0xd0020000, 1 }} };
+    try testing.expect(try pages.vacant(0xd0010000, host_size, lookup));
+    try testing.expect(!try pages.vacant(0xd000c000, 2 * host_size, lookup));
+    try testing.expect(!try pages.vacant(0xd002c000, guest_size, lookup));
 }

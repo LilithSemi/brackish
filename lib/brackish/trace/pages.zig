@@ -17,6 +17,11 @@ pub const HostMaps = struct {
         if (mapping.start > page) return null;
         return @intCast(mapping.protection & 7);
     }
+
+    pub fn hostVacant(self: HostMaps, range: GuestPages.Range) bool {
+        const mapping = guest_process.nextMapping(self.pid, range.start) orelse return true;
+        return mapping.start >= range.end;
+    }
 };
 
 pub const Run = struct {
@@ -121,6 +126,41 @@ pub fn planMapping(pid: linux.pid_t, table: *?GuestPages, vm_cursor: *usize, arg
     const plan = ensure(table).planMap(start, length, @intCast(args[2] & 7), backing, HostMaps{ .pid = pid }) catch |err|
         return .{ .failed = failure(err) };
     const descriptor: linux.fd_t = if (flags.ANONYMOUS) -1 else @bitCast(@as(u32, @truncate(args[4])));
+    return .{ .run = .{ .plan = plan, .value = start, .descriptor = descriptor } };
+}
+
+/// Plan an anonymous Mach allocation at a fixed guest address that is not on a host page,
+/// or return null to map directly. Without `overwrite` the guest range must be vacant.
+pub fn planAllocation(pid: linux.pid_t, table: *?GuestPages, start: usize, length: usize, protection: usize, overwrite: bool) ?Planned {
+    if (!GuestPages.emulated()) return null;
+    const host_page = std.heap.pageSize();
+    if (start % host_page == 0 and length % host_page == 0) {
+        if (overwrite) if (table.*) |*pages| pages.forget(start, start +| length);
+        return null;
+    }
+    const pages = ensure(table);
+    const lookup: HostMaps = .{ .pid = pid };
+    if (!overwrite) {
+        const free = pages.vacant(start, length, lookup) catch |err| return .{ .failed = failure(err) };
+        if (!free) return .{ .failed = .EXIST };
+    }
+    const plan = pages.planMap(start, length, @intCast(protection & 7), .anonymous, lookup) catch |err|
+        return .{ .failed = failure(err) };
+    return .{ .run = .{ .plan = plan, .value = start } };
+}
+
+/// Plan a private copy of the guest's descriptor at a fixed guest address that is not on a host page,
+/// or return null to map directly.
+pub fn planCopy(pid: linux.pid_t, table: *?GuestPages, start: usize, length: usize, protection: u32, descriptor: linux.fd_t, offset: usize) ?Planned {
+    if (!GuestPages.emulated()) return null;
+    const host_page = std.heap.pageSize();
+    if (start % host_page == 0 and length % host_page == 0 and offset % host_page == 0) {
+        if (table.*) |*pages| pages.forget(start, start +| length);
+        return null;
+    }
+    const backing: GuestPages.Backing = .{ .file = .{ .offset = offset, .shared = false } };
+    const plan = ensure(table).planMap(start, length, @intCast(protection & 7), backing, HostMaps{ .pid = pid }) catch |err|
+        return .{ .failed = failure(err) };
     return .{ .run = .{ .plan = plan, .value = start, .descriptor = descriptor } };
 }
 

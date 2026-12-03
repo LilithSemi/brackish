@@ -800,12 +800,14 @@ pub const TraceState = struct {
     mach_mappings: std.ArrayList(MachMapping) = .empty,
     removed_mapping: ?struct { start: usize, end: usize, mmap: bool = false } = null,
     next_memory_port: u32 = mach.memory_port_base,
-    memory_call: ?struct { message: usize, size: usize, protection: u32, maximum: u32, inherit_on_fork: bool, framebuffer_connection: ?u32 = null, backing: ?*MappedMemory = null, offset: usize = 0, remap: bool = false } = null,
+    memory_call: ?struct { message: usize, size: usize, protection: u32, maximum: u32, inherit_on_fork: bool, framebuffer_connection: ?u32 = null, backing: ?*MappedMemory = null, offset: usize = 0, remap: bool = false, planned: bool = false } = null,
     framebuffer_unmap_message: ?usize = null,
     backing_map: ?MachBackingMap = null,
     memory_advice: ?struct {
         address: usize,
         size: usize,
+        /// The host pages that hold the mapping. Advice and protection changes need whole host pages.
+        host: GuestPages.Range,
         syscall_register: usize,
         stage: enum { inheritance, protection, cleanup } = .inheritance,
     } = null,
@@ -5682,6 +5684,24 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             state.emulated_result = 1; // KERN_INVALID_ADDRESS
                         } else if (!anywhere and args[2] > std.math.maxInt(usize) - original) {
                             state.emulated_result = 4; // KERN_INVALID_ARGUMENT
+                        } else if (pageAllocation(stopped_pid, &task_state.guest_pages, anywhere, original, args[2], mask, protection, overwrite)) |planned| switch (planned) {
+                            .failed => state.emulated_result = 3, // KERN_NO_SPACE
+                            .run => |planned_run| {
+                                var page_run = planned_run;
+                                if (page_run.next(stopped_pid)) |maybe_call| {
+                                    if (maybe_call) |call| {
+                                        setArguments(&regs, call.args);
+                                        host_number = @intCast(@backingInt(call.number));
+                                        state.vm_allocate = args;
+                                        state.page_run = page_run;
+                                        if (overwrite)
+                                            state.removed_mapping = .{ .start = page_run.value, .end = MachMapping.endOf(page_run.value, args[2]), .mmap = true };
+                                    } else {
+                                        try task_state.guest_pages.?.commit(allocator, &page_run.plan);
+                                        state.emulated_result = if (writeGuest(stopped_pid, args[1], std.mem.asBytes(&page_run.value))) 0 else 1;
+                                    }
+                                } else |_| state.emulated_result = 3;
+                            },
                         } else {
                             state.vm_allocate = args;
                             const page_size = std.heap.pageSize();
@@ -6040,12 +6060,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 }
                 if (state.backing_map) |*mapping| {
                     const call = state.memory_call;
-                    if (mapping.advance(stopped_pid, state.thread_group orelse stopped_pid, scratch_address, if (call) |value| value.size else 0, if (call) |value| value.protection else 0, result, &regs)) {
+                    if (mapping.advance(stopped_pid, state.thread_group orelse stopped_pid, scratch_address, if (call) |value| value.size else 0, if (call) |value| value.protection else 0, result, &regs, .{ .table = &task_state.guest_pages, .run = &state.page_run, .allocator = allocator })) {
                         writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         continue;
                     }
                     result = mapping.mapping;
+                    if (state.memory_call) |*value| value.planned = mapping.planned;
                     if (call) |value| {
                         if (result >= 0 and value.remap) {
                             const start: usize = @intCast(result);
@@ -6065,14 +6086,15 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     if (state.memory_advice) |*advice| {
                         if (result != 0 and advice.stage != .cleanup) {
                             advice.stage = .cleanup;
-                            rewindForHostCall(&regs, .munmap, .{ advice.address, advice.size, 0, 0, 0, 0 });
+                            const unmap: GuestPages.Range = if (call.planned) .{ .start = advice.address, .end = advice.address + advice.size } else advice.host;
+                            rewindForHostCall(&regs, .munmap, .{ unmap.start, unmap.len(), 0, 0, 0, 0 });
                             writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                             request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                             continue;
                         }
-                        if (result == 0 and advice.stage == .inheritance and call.protection != 3) {
+                        if (result == 0 and advice.stage == .inheritance and call.protection != 3 and !call.planned) {
                             advice.stage = .protection;
-                            rewindForHostCall(&regs, .mprotect, .{ advice.address, advice.size, call.protection, 0, 0, 0 });
+                            rewindForHostCall(&regs, .mprotect, .{ advice.host.start, advice.host.len(), call.protection, 0, 0, 0 });
                             writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                             request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                             continue;
@@ -6084,9 +6106,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         const size = call.size;
                         if (size != 0) {
                             const address: usize = @intCast(result);
-                            state.memory_advice = .{ .address = address, .size = size, .syscall_register = if (arm) regs.x[8] else 0 };
+                            const host_page = std.heap.pageSize();
+                            const host: GuestPages.Range = .{ .start = std.mem.alignBackward(usize, address, host_page), .end = std.mem.alignForward(usize, address + size, host_page) };
+                            state.memory_advice = .{ .address = address, .size = size, .host = host, .syscall_register = if (arm) regs.x[8] else 0 };
                             const advice: usize = if (call.inherit_on_fork) linux.MADV.DOFORK else linux.MADV.DONTFORK;
-                            rewindForHostCall(&regs, .madvise, .{ address, size, advice, 0, 0, 0 });
+                            rewindForHostCall(&regs, .madvise, .{ host.start, host.len(), advice, 0, 0, 0 });
                             writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                             request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                             continue;
@@ -6794,6 +6818,15 @@ fn startPthread(pid: linux.pid_t, port: u32, launch: PthreadStart) !void {
     setPthreadEntry(&regs, port, launch);
     try writeRegisters(pid, &regs);
     try request(ptrace.SYSCALL, pid, 0, 0);
+}
+
+fn pageAllocation(pid: linux.pid_t, table: *?GuestPages, anywhere: bool, original: usize, size: usize, mask: usize, protection: usize, overwrite: bool) ?trace_pages.Planned {
+    if (anywhere or !GuestPages.emulated()) return null;
+    const start = std.mem.alignBackward(usize, original, GuestPages.darwin_page);
+    const limit = std.math.maxInt(usize) - GuestPages.darwin_page + 1;
+    if (start == 0 or start & mask != 0 or original + size > limit) return .{ .failed = .INVAL };
+    const end = std.mem.alignForward(usize, original + size, GuestPages.darwin_page);
+    return trace_pages.planAllocation(pid, table, start, end - start, protection, overwrite);
 }
 
 fn translateLibraryMapping(pid: linux.pid_t, address: usize, length: usize) !void {
