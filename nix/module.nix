@@ -18,7 +18,7 @@ in
         lib.types.submodule (
           { name, ... }: {
             options = {
-              enable = lib.mkEnableOption "this Determinate Nix external builder";
+              enable = lib.mkEnableOption "this Nix external builder";
               system = lib.mkOption {
                 type = lib.types.nonEmptyStr;
                 example = "aarch64-darwin";

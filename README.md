@@ -17,5 +17,5 @@ x86_64.
 - [Guest environment](docs/guest-environment.md)
 - [Wayland graphics](docs/wayland.md)
 - [Runtime behavior and compatibility](docs/runtime.md)
-- [Building Darwin derivations with Determinate Nix](docs/determinate-nix.md)
+- [Building Darwin derivations with Nix external builders](docs/external-builders.md)
 - [Graphics](docs/graphics.md)

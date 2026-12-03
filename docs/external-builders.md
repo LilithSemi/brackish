@@ -1,7 +1,12 @@
-# Building Darwin derivations with Determinate Nix
+# Building Darwin derivations with Nix external builders
 
-On NixOS with Determinate Nix, import `inputs.brackish.nixosModules.default`
-and configure a named builder:
+Brackish is a Nix external builder for Darwin derivations. External builders
+are available in Nix 2.32.0 and later
+([NixOS/nix#14145](https://github.com/NixOS/nix/pull/14145)) and in
+Determinate Nix. Both use the `external-builders` experimental feature.
+
+On NixOS, import `inputs.brackish.nixosModules.default` and configure a named
+builder:
 
 ```nix
 virtualisation.brackish.builders.puredarwin = {
@@ -17,7 +22,7 @@ container ID, or an absolute rootfs path. If omitted, `root` defaults to
 the entry name. With no `builders` configuration, the module registers
 an enabled builder named `root` for the host CPU's Darwin system.
 Explicit entries require a `system` when enabled. The current runtime supports builds for
-`aarch64-darwin` on ARM64 Linux.
+`aarch64-darwin` on ARM64 Linux and `x86_64-darwin` on x86_64 Linux.
 
 For a manual setup, add the following to the Nix configuration used by the
 process that performs builds. Use absolute paths to the installed
@@ -33,7 +38,9 @@ extra-experimental-features = external-builders
 external-builders = [{"systems":["aarch64-darwin"],"program":"/absolute/path/to/brackish","args":["nix-builder","/absolute/path/to/puredarwin-rootfs"]}]
 ```
 
-Determinate Nix appends the path to its version 1 build JSON. Brackish runs
+On an x86_64 Linux host, use `x86_64-darwin` in `systems`.
+
+Nix appends the path to its version 1 build JSON. Brackish runs
 the Darwin builder with the supplied arguments, environment, and build
 directory. It exposes declared store inputs read-only and stages build
 outputs in a private directory. After a successful build, Brackish
