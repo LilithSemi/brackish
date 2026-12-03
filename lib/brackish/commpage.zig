@@ -55,6 +55,7 @@ pub fn install(topology: @import("cpu.zig").Topology, live_stack_top: ?usize) !v
         std.mem.writeInt(u32, standard[0x58..][0..4], timestamp_scale, .little);
         std.mem.writeInt(u32, standard[0x68..][0..4], 1, .little);
     }
+    if (arm) publishTime(standard);
     if (@import("process.zig").bootTimeMicros()) |boot_time| {
         if (boot_time > 0) {
             // _COMM_PAGE_BOOTTIME_USEC. LibSystem reads this twice around
@@ -69,6 +70,94 @@ pub fn install(topology: @import("cpu.zig").Topology, live_stack_top: ?usize) !v
     // Make rdtsc fault, so that the tracer can supply the guest timebase.
     if (!arm and linux.errno(linux.prctl(pr_set_tsc, pr_tsc_sigsegv, 0, 0, 0)) != .SUCCESS)
         return error.TimestampTrapFailed;
+}
+
+/// Let arm64 guests read Mach time and the time of day without a trap. Mach time is
+/// the generic timer count, CNTVCT_EL0, which Linux lets user space read.
+fn publishTime(standard: *[0x1000]u8) void {
+    std.mem.writeInt(u64, standard[0x88..][0..8], 0, .little); // _COMM_PAGE_TIMEBASE_OFFSET
+    standard[0x90] = 1; // _COMM_PAGE_USER_TIMEBASE: USER_TIMEBASE_SPEC
+    std.mem.writeInt(u64, standard[0x98..][0..8], 0, .little); // _COMM_PAGE_CONT_TIMEBASE
+
+    // _COMM_PAGE_NEWTIMEOFDAY_DATA. LibSystem adds scale * delta as a 64.64 fraction of a
+    // second and falls back to a syscall when delta reaches Ticks_per_sec. A maximum
+    // Ticks_per_sec keeps one sample valid for the life of the process.
+    var wall: linux.timespec = undefined;
+    const tick = counter();
+    if (linux.errno(linux.clock_gettime(.REALTIME, &wall)) != .SUCCESS) return;
+    const fraction: u64 = @intCast((@as(u128, @intCast(wall.nsec)) << 64) / std.time.ns_per_s);
+    const scale: u64 = @intCast((@as(u128, 1) << 64) / counterFrequency());
+    const data = [5]u64{ tick, @intCast(wall.sec), fraction, scale, std.math.maxInt(u64) };
+    for (data, 0..) |value, index| std.mem.writeInt(u64, standard[0x120 + index * 8 ..][0..8], value, .little);
+}
+
+/// The arm64 generic timer count, which is guest Mach time.
+pub fn counter() u64 {
+    if (!arm) return 0;
+    return asm volatile ("isb\n mrs %[count], cntvct_el0"
+        : [count] "=r" (-> u64),
+    );
+}
+
+/// Generic timer counts per second.
+pub fn counterFrequency() u64 {
+    if (!arm) return std.time.ns_per_s;
+    return asm volatile ("mrs %[frequency], cntfrq_el0"
+        : [frequency] "=r" (-> u64),
+    );
+}
+
+/// The guest Mach timebase as numer / denom nanoseconds per tick.
+pub fn machTimebase() [2]u32 {
+    if (!arm) return .{ 1, 1 }; // x86_64 guests count nanoseconds.
+    const frequency = counterFrequency();
+    const divisor = std.math.gcd(std.time.ns_per_s, frequency);
+    return .{ @intCast(std.time.ns_per_s / divisor), @intCast(frequency / divisor) };
+}
+
+/// Guest Mach time now.
+pub fn machNow() u64 {
+    return if (arm) counter() else monotonicNanoseconds();
+}
+
+/// Convert a Mach time span to nanoseconds.
+pub fn machToNanoseconds(ticks: u64) u64 {
+    if (!arm) return ticks;
+    return @intCast(@min(std.math.maxInt(u64), @as(u128, ticks) * std.time.ns_per_s / counterFrequency()));
+}
+
+/// Convert a nanosecond span to Mach time.
+pub fn nanosecondsToMach(nanoseconds: u64) u64 {
+    if (!arm) return nanoseconds;
+    return @intCast(@min(std.math.maxInt(u64), @as(u128, nanoseconds) * counterFrequency() / std.time.ns_per_s));
+}
+
+/// Convert an absolute guest Mach time to CLOCK_MONOTONIC nanoseconds.
+pub fn machToMonotonic(deadline: u64) u64 {
+    if (!arm) return deadline;
+    const now_ticks = counter();
+    const now = monotonicNanoseconds();
+    return if (deadline >= now_ticks)
+        now +| machToNanoseconds(deadline - now_ticks)
+    else
+        now -| machToNanoseconds(now_ticks - deadline);
+}
+
+/// Convert CLOCK_MONOTONIC nanoseconds to an absolute guest Mach time.
+pub fn monotonicToMach(nanoseconds: u64) u64 {
+    if (!arm) return nanoseconds;
+    const now_ticks = counter();
+    const now = monotonicNanoseconds();
+    return if (nanoseconds >= now)
+        now_ticks +| nanosecondsToMach(nanoseconds - now)
+    else
+        now_ticks -| nanosecondsToMach(now - nanoseconds);
+}
+
+fn monotonicNanoseconds() u64 {
+    var now: linux.timespec = undefined;
+    if (linux.errno(linux.clock_gettime(.MONOTONIC, &now)) != .SUCCESS) return 0;
+    return @intCast(now.sec * std.time.ns_per_s + now.nsec);
 }
 
 /// The rdtsc trap stays set after execve. Host code that a guest executes,
@@ -109,6 +198,12 @@ test "commpage replaces a stale mapping only outside the live stack and publishe
         install(topology, start) catch linux.exit(6);
         const version: *const u16 = @ptrFromInt(base + 0x1e);
         if (version.* != (if (arm) 3 else 14)) linux.exit(7);
+        if (arm) {
+            const user_timebase: *const u8 = @ptrFromInt(base + 0x90);
+            const timestamp: *const u64 = @ptrFromInt(base + 0x120);
+            const per_second: *const u64 = @ptrFromInt(base + 0x140);
+            if (user_timebase.* != 1 or timestamp.* == 0 or timestamp.* > counter() or per_second.* != std.math.maxInt(u64)) linux.exit(10);
+        }
         if (!arm) {
             const scale: *const u32 = @ptrFromInt(base + 0x58);
             const generation: *const u32 = @ptrFromInt(base + 0x68);

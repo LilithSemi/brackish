@@ -5526,13 +5526,14 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     state.emulated_result = guestMachPortAttributes(stopped_pid, state.thread_group orelse stopped_pid, task_state, &processes, args);
                 }
                 if (number == machNumber(89)) {
-                    const timebase = [2]u32{ 1, 1 }; // The emulated clock counts nanoseconds.
+                    const timebase = commpage.machTimebase();
                     state.emulated_result = if (writeGuest(stopped_pid, args[0], std.mem.asBytes(&timebase))) 0 else 1;
                 }
                 if (number == machNumber(90)) {
+                    const wake = commpage.machToMonotonic(args[0]);
                     const deadline: linux.kernel_timespec = .{
-                        .sec = @intCast(args[0] / std.time.ns_per_s),
-                        .nsec = @intCast(args[0] % std.time.ns_per_s),
+                        .sec = @intCast(wake / std.time.ns_per_s),
+                        .nsec = @intCast(wake % std.time.ns_per_s),
                     };
                     if (!writeGuest(stopped_pid, scratch_address, std.mem.asBytes(&deadline))) return error.GuestScratchUnavailable;
                     setArguments(&regs, .{ @backingInt(linux.clockid_t.MONOTONIC), 1, scratch_address, 0, 0, 0 }); // TIMER_ABSTIME
@@ -5541,13 +5542,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     host_number = @backingInt(linux.SYS.clock_nanosleep);
                 }
                 if (arm and (number == machNumber(3) or number == machNumber(4))) {
-                    // The ARM commpage leaves direct timebase access disabled.
-                    var now: linux.timespec = undefined;
-                    const clock: linux.clockid_t = if (number == machNumber(3)) .MONOTONIC else .BOOTTIME;
-                    state.emulated_result = if (linux.errno(linux.clock_gettime(clock, &now)) == .SUCCESS)
-                        now.sec * std.time.ns_per_s + now.nsec
-                    else
-                        0;
+                    // The same count the commpage gives. Continuous time equals absolute time.
+                    state.emulated_result = @bitCast(commpage.machNow());
                 }
                 if (number == machNumber(47) or (!arm and number == machNumber(31))) {
                     const result = guestMachMessage(stopped_pid, &regs, session, root_fd, state, task_state, topology, scratch_address, &host_number, &processes, mach_wake_words, &bootstrap, if (desktop_job) |desktop| desktop.display else framebuffer_session, gpu_devices, config_pid, notify_pid, &kernel_log, keychain_host, &keychain_job);
@@ -6265,7 +6261,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (state.return_thread_usage) {
                     var usage: linux.kernel_timespec = undefined;
                     result = if (result == 0 and readGuest(stopped_pid, scratch_address, std.mem.asBytes(&usage)))
-                        usage.sec *| std.time.ns_per_s +| usage.nsec
+                        @bitCast(commpage.nanosecondsToMach(@intCast(usage.sec *| std.time.ns_per_s +| usage.nsec)))
                     else
                         0;
                 }
@@ -7009,12 +7005,13 @@ fn guestMachTimer(pid: linux.pid_t, number: usize, args: [6]usize, task: *TraceS
         removePortMemberships(task, name);
         removeLocalPort(task, name);
     } else if (number == machNumber(94)) {
-        const deadline = port.deadline orelse 0;
+        // Deadlines are kept as CLOCK_MONOTONIC nanoseconds and given back as Mach time.
+        const deadline = if (port.deadline) |wake| commpage.monotonicToMach(wake) else 0;
         if (args[1] != 0 and !writeGuest(pid, args[1], std.mem.asBytes(&deadline))) return 1;
         port.deadline = null;
     } else {
         if (number == machNumber(95) and args[1] & ~@as(usize, 1) != 0) return 4;
-        port.deadline = if (number == machNumber(95)) args[2] else args[1];
+        port.deadline = commpage.machToMonotonic(if (number == machNumber(95)) args[2] else args[1]);
     }
     return 0;
 }

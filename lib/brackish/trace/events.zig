@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const linux = std.os.linux;
+const commpage = @import("../commpage.zig");
 const ptrace = linux.PTRACE;
 const mach = @import("../mach.zig");
 const guest_process = @import("../process.zig");
@@ -956,12 +957,19 @@ fn openTimerEvent(change: DarwinEvent) isize {
         0 => std.time.ns_per_ms,
         1 => std.time.ns_per_s,
         2 => std.time.ns_per_us,
-        4, 0x100 => 1, // Mach ticks are nanoseconds in Brackish.
+        4, 0x100 => 1,
         else => return syscallError(.INVAL),
     };
     if (absolute and change.data < 0) return syscallError(.INVAL);
+    const amount: u64 = @intCast(@max(change.data, 0));
+    const scaled = if (!mach_time)
+        std.math.mul(u64, amount, unit) catch return syscallError(.RANGE)
+    else if (absolute)
+        commpage.machToMonotonic(amount)
+    else
+        commpage.machToNanoseconds(amount);
     // XNU delivers nonpositive interval timers immediately, without repeating.
-    const duration = @max(1, std.math.mul(u64, @intCast(@max(change.data, 0)), unit) catch return syscallError(.RANGE));
+    const duration = @max(1, scaled);
     const interval: linux.timespec = .{ .sec = @intCast(duration / std.time.ns_per_s), .nsec = @intCast(duration % std.time.ns_per_s) };
     const oneshot = absolute or change.data <= 0 or change.flags & 0x10 != 0;
     const spec: linux.itimerspec = .{ .it_value = interval, .it_interval = if (oneshot) .{ .sec = 0, .nsec = 0 } else interval };

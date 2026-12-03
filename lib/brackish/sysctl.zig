@@ -148,11 +148,11 @@ pub fn numeric(mib: [2]u32, topology: cpu.Topology, storage: *Storage) ?[]const 
         6 => switch (mib[1]) { // CTL_HW
             1, 12 => machine ++ "\x00",
             23 => blk: { // HW_TB_FREQ uses a 32-bit value.
-                std.mem.writeInt(u32, storage[0..4], std.time.ns_per_s, .little);
+                std.mem.writeInt(u32, storage[0..4], @intCast(@min(std.math.maxInt(u32), @import("commpage.zig").counterFrequency())), .little);
                 break :blk storage[0..4];
             },
-            106 => blk: { // The emulated Mach clock ticks in nanoseconds.
-                std.mem.writeInt(u64, storage[0..8], std.time.ns_per_s, .little);
+            106 => blk: { // Mach time ticks, the generic timer on arm64 and nanoseconds on x86_64.
+                std.mem.writeInt(u64, storage[0..8], @import("commpage.zig").counterFrequency(), .little);
                 break :blk storage[0..8];
             },
             3, 25, 100...103 => blk: {
