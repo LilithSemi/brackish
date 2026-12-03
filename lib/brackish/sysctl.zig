@@ -163,7 +163,7 @@ pub fn numeric(mib: [2]u32, topology: cpu.Topology, storage: *Storage) ?[]const 
             104 => &cpu_type_bytes,
             105 => &cpu_subtype_bytes,
             7 => blk: {
-                std.mem.writeInt(u32, storage[0..4], @intCast(std.heap.pageSize()), .little);
+                std.mem.writeInt(u32, storage[0..4], @intCast(@import("GuestPages.zig").darwin_page), .little);
                 break :blk storage[0..4];
             },
             24 => blk: {

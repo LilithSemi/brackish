@@ -46,6 +46,8 @@ const trace_gpu = @import("trace/gpu.zig");
 const trace_guest_memory = @import("trace/guest_memory.zig");
 const trace_iokit = @import("trace/iokit.zig");
 const trace_mach = @import("trace/mach.zig");
+const trace_pages = @import("trace/pages.zig");
+const GuestPages = @import("GuestPages.zig");
 const trace_paths = @import("trace/paths.zig");
 const trace_processes = @import("trace/processes.zig");
 const trace_sockets = @import("trace/sockets.zig");
@@ -751,6 +753,7 @@ pub const TraceState = struct {
     emulated_result: ?isize = null,
     darwin_errno_override: ?u16 = null,
     translate_mapping: bool = false,
+    page_run: ?trace_pages.Run = null,
     positioned_write: ?struct {
         stage: enum { opening, writing, closing } = .opening,
         args: [6]usize,
@@ -873,6 +876,7 @@ pub const TraceState = struct {
     duplicate_descriptor: ?linux.fd_t = null,
     return_dup_target: ?u32 = null,
     vm_cursor: usize = 0x400000000,
+    guest_pages: ?GuestPages = null,
     forking: bool = false,
     spawn: ?struct {
         plan: SpawnPlan,
@@ -1410,6 +1414,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             state.port_memberships.deinit(allocator);
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
+            if (state.guest_pages) |*pages| pages.deinit(allocator);
         }
         var children = processes.keyIterator();
         while (children.next()) |child_pid| {
@@ -1565,6 +1570,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             state.port_memberships.deinit(allocator);
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
+            if (state.guest_pages) |*pages| pages.deinit(allocator);
             if (signal_frames.fetchRemove(stopped_pid)) |removed| {
                 var stack = removed.value;
                 stack.deinit(allocator);
@@ -1703,6 +1709,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.workqueue = .{};
             child_state.thread_group = null;
             child_state.vm_cursor = task_state.vm_cursor;
+            child_state.guest_pages = if (task_state.guest_pages) |*pages| try pages.clone(allocator) else null;
+            child_state.page_run = null;
             child_state.working_directory = task_state.working_directory;
             child_state.signal_actions = task_state.signal_actions;
             if (child_state.spawned_exec) |plan| {
@@ -1883,6 +1891,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 deinitLocalPorts(state, allocator);
                 state.port_memberships.deinit(allocator);
                 MachMapping.deinit(&state.mach_mappings, allocator);
+                if (state.guest_pages) |*pages| pages.deinit(allocator);
                 if (signal_frames.fetchRemove(stopped_pid)) |removed| {
                     var stack = removed.value;
                     stack.deinit(allocator);
@@ -2197,6 +2206,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
+                if (state.page_run != null) {
+                    const call = info.data[0];
+                    if (call != @backingInt(linux.SYS.mmap) and call != @backingInt(linux.SYS.mprotect) and call != @backingInt(linux.SYS.munmap))
+                        return error.UnexpectedSyscallStop;
+                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    continue;
+                }
                 if (state.backing_map) |mapping| {
                     const expected: linux.SYS = switch (mapping.stage) {
                         .socket => .socket,
@@ -2333,6 +2349,28 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 }
                 if (number == bsdNumber(73))
                     state.removed_mapping = .{ .start = args[0], .end = MachMapping.endOf(args[0], args[1]) };
+                if ((number == bsdNumber(74) or number == bsdNumber(73)) and host_number >= 0) {
+                    const protection: ?usize = if (number == bsdNumber(74)) args[2] else null;
+                    if (trace_pages.planRange(stopped_pid, &task_state.guest_pages, args[0], args[1], protection)) |planned| switch (planned) {
+                        .failed => |code| {
+                            host_number = -1;
+                            state.emulated_result = syscallError(code);
+                        },
+                        .run => |planned_run| {
+                            var page_run = planned_run;
+                            if (page_run.next(stopped_pid) catch null) |call| {
+                                setArguments(&regs, call.args);
+                                host_number = @intCast(@backingInt(call.number));
+                                state.restore_args = args;
+                                state.page_run = page_run;
+                            } else {
+                                try task_state.guest_pages.?.commit(allocator, &page_run.plan);
+                                host_number = -1;
+                                state.emulated_result = 0;
+                            }
+                        },
+                    };
+                }
                 const file_profile = if (task_state.guest_sandbox) |*sandbox| sandbox.filesystem_policy else null;
                 const metadata_policy = if (file_profile) |rules|
                     if (rules.allowsUnconditionally(sandbox_profile.file_read_metadata)) null else rules
@@ -5247,7 +5285,26 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                 .ANONYMOUS = flags & 0x1000 != 0,
                             };
                             var mapped_args = args;
-                            if (arm and !host_flags.FIXED) {
+                            if (guestMappingPlan(stopped_pid, task_state, args, host_flags)) |planned| {
+                                switch (planned) {
+                                    .failed => |code| state.emulated_result = syscallError(code),
+                                    .run => |planned_run| {
+                                        var page_run = planned_run;
+                                        if (page_run.next(stopped_pid) catch null) |call| {
+                                            setArguments(&regs, call.args);
+                                            host_number = @intCast(@backingInt(call.number));
+                                            state.restore_args = args;
+                                            state.page_run = page_run;
+                                        } else {
+                                            try task_state.guest_pages.?.commit(allocator, &page_run.plan);
+                                            state.emulated_result = @intCast(page_run.value);
+                                        }
+                                        if (host_flags.FIXED)
+                                            state.removed_mapping = .{ .start = args[0], .end = MachMapping.endOf(args[0], args[1]), .mmap = true };
+                                        state.translate_mapping = arm and args[2] & 4 != 0 and !host_flags.ANONYMOUS and host_flags.TYPE == .PRIVATE;
+                                    },
+                                }
+                            } else if (arm and !host_flags.FIXED) {
                                 const length = args[1];
                                 const page_size = std.heap.pageSize();
                                 const hint = std.mem.alignBackward(usize, args[0], page_size);
@@ -5260,7 +5317,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                     task_state.vm_cursor += std.mem.alignForward(usize, length, page_size);
                                 } else mapped_args[0] = 0;
                             }
-                            if (state.emulated_result == null) {
+                            if (state.emulated_result == null and state.page_run == null) {
                                 var mapping_flags = host_flags;
                                 if (arm and !host_flags.FIXED and mapped_args[0] != 0) mapping_flags.FIXED_NOREPLACE = true;
                                 mapped_args[3] = @as(u32, @bitCast(mapping_flags));
@@ -5578,11 +5635,31 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     {
                         state.emulated_result = 2; // KERN_PROTECTION_FAILURE
                     } else {
-                        setArguments(&regs, .{ start, end - start, args[4], 0, 0, 0 });
-                        state.restore_args = args;
-                        state.vm_status = true;
-                        host_number = if (protect) @backingInt(linux.SYS.mprotect) else @backingInt(linux.SYS.munmap);
-                        if (!protect) state.removed_mapping = .{ .start = start, .end = MachMapping.endOf(start, end - start) };
+                        const guest_start = std.mem.alignBackward(usize, args[1], GuestPages.darwin_page);
+                        const guest_end = std.mem.alignForward(usize, end, GuestPages.darwin_page);
+                        const planned = trace_pages.planRange(stopped_pid, &task_state.guest_pages, guest_start, guest_end - guest_start, if (protect) args[4] else null);
+                        if (planned) |plan| switch (plan) {
+                            .failed => state.emulated_result = if (protect) 2 else 1, // KERN_PROTECTION_FAILURE, KERN_INVALID_ADDRESS
+                            .run => |planned_run| {
+                                var page_run = planned_run;
+                                if (page_run.next(stopped_pid) catch null) |call| {
+                                    setArguments(&regs, call.args);
+                                    host_number = @intCast(@backingInt(call.number));
+                                    state.restore_args = args;
+                                    state.vm_status = true;
+                                    state.page_run = page_run;
+                                } else {
+                                    try task_state.guest_pages.?.commit(allocator, &page_run.plan);
+                                    state.emulated_result = 0;
+                                }
+                            },
+                        } else {
+                            setArguments(&regs, .{ start, end - start, args[4], 0, 0, 0 });
+                            state.restore_args = args;
+                            state.vm_status = true;
+                            host_number = if (protect) @backingInt(linux.SYS.mprotect) else @backingInt(linux.SYS.munmap);
+                        }
+                        if (!protect) state.removed_mapping = .{ .start = guest_start, .end = MachMapping.endOf(guest_start, guest_end - guest_start) };
                     }
                 }
                 if (number == machNumber(10) or number == machNumber(15)) {
@@ -5937,6 +6014,26 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (state.new_thread) |launch| {
                     if (result >= 0) result = if (launch.worker_flags == null) @bitCast(launch.args[3]) else 0;
                     state.new_thread = null;
+                }
+                if (state.page_run) |*page_run| page: {
+                    if (linux.errno(@as(usize, @bitCast(result))) != .SUCCESS) {
+                        state.page_run = null;
+                        break :page;
+                    }
+                    const call = page_run.next(stopped_pid) catch {
+                        state.page_run = null;
+                        result = syscallError(.FAULT);
+                        break :page;
+                    };
+                    if (call) |host_call| {
+                        rewindForHostCall(&regs, host_call.number, host_call.args);
+                        writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                        request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                        continue;
+                    }
+                    try task_state.guest_pages.?.commit(allocator, &page_run.plan);
+                    result = @intCast(page_run.value);
+                    state.page_run = null;
                 }
                 if (state.removed_mapping) |range| {
                     if (result == 0 or (range.mmap and result >= 0))
@@ -6577,6 +6674,10 @@ fn wakeWorkloopWaiter(processes: *TraceProcesses, words: *[scratch_slots]u32, gr
 fn workloopWaitArguments(word: *u32) [6]usize {
     const operation: u32 = @bitCast(linux.FUTEX_OP{ .cmd = .WAIT, .private = false });
     return .{ @intFromPtr(word), operation, 0, 0, 0, 0 };
+}
+
+fn guestMappingPlan(pid: linux.pid_t, task: *TraceState, args: [6]usize, flags: linux.MAP) ?trace_pages.Planned {
+    return trace_pages.planMapping(pid, &task.guest_pages, &task.vm_cursor, args, flags);
 }
 
 pub fn rewindForHostCall(regs: *Registers, number: linux.SYS, args: [6]usize) void {

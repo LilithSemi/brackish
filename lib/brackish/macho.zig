@@ -7,6 +7,7 @@ const guest_cpu = switch (builtin.cpu.arch) {
     .x86_64 => macho.CPU_TYPE_X86_64,
     else => @compileError("Brackish requires AArch64 or x86_64"),
 };
+const guest_page = @import("GuestPages.zig").darwin_page;
 const guest_subtype: i32 = if (builtin.cpu.arch == .aarch64) 0 else macho.CPU_SUBTYPE_X86_64_ALL;
 
 pub const Image = struct {
@@ -79,7 +80,7 @@ pub fn load(allocator: std.mem.Allocator, file: []const u8, filetype: u32) !Imag
     const payload = bytes[@sizeOf(macho.mach_header_64)..];
     if (header.sizeofcmds > payload.len) return error.TruncatedMachO;
     var commands = payload[0..header.sizeofcmds];
-    const page_size = std.heap.pageSize();
+    const page_size = guest_page;
     var segments: std.ArrayList(Segment) = .empty;
     defer segments.deinit(allocator);
     var thread_pc: ?usize = null;
@@ -155,19 +156,28 @@ pub fn load(allocator: std.mem.Allocator, file: []const u8, filetype: u32) !Imag
             break pc - low;
     } else return error.InvalidEntryPoint else null;
 
-    const result = mapImage(high - low);
+    const host_page = std.heap.pageSize();
+    const length = std.mem.alignForward(usize, high - low, host_page);
+    const result = mapImage(length);
     if (linux.errno(result) != .SUCCESS) return error.MapFailed;
-    const memory = @as([*]u8, @ptrFromInt(result))[0 .. high - low];
+    const memory = @as([*]u8, @ptrFromInt(result))[0..length];
     errdefer _ = linux.munmap(memory.ptr, memory.len);
+    if (linux.errno(linux.mprotect(memory.ptr, memory.len, .{ .READ = true, .WRITE = true })) != .SUCCESS)
+        return error.ProtectFailed;
     for (segments.items) |seg| {
-        const start = seg.address - low;
-        const mapped = memory[start .. seg.end - low];
-        if (linux.errno(linux.mprotect(mapped.ptr, mapped.len, .{ .READ = true, .WRITE = true })) != .SUCCESS)
-            return error.ProtectFailed;
+        const mapped = memory[seg.address - low .. seg.end - low];
         @memcpy(mapped[0..seg.file_size], bytes[seg.file_offset..][0..seg.file_size]);
         if (builtin.cpu.arch == .aarch64 and seg.protection.EXEC)
             try translateArmTsdReads(seg, mapped[0..seg.file_size]);
-        if (linux.errno(linux.mprotect(mapped.ptr, mapped.len, seg.protection)) != .SUCCESS)
+    }
+    // A host page larger than a guest page can hold several segments, so it gets their union.
+    var page: usize = 0;
+    while (page < length) : (page += host_page) {
+        var protection: u32 = 0;
+        for (segments.items) |seg| {
+            if (seg.address - low < page + host_page and seg.end - low > page) protection |= @bitCast(seg.protection);
+        }
+        if (linux.errno(linux.mprotect(memory[page..].ptr, host_page, @bitCast(protection))) != .SUCCESS)
             return error.ProtectFailed;
     }
     return .{

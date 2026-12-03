@@ -35,7 +35,7 @@ pub fn install(topology: @import("cpu.zig").Topology, live_stack_top: ?usize) !v
     // Keep optional CPU features and tracing disabled until implemented.
     const standard = address[base - start ..][0..0x1000];
     const readonly = address[readonly_base - start ..][0..0x1000];
-    const shift: u8 = @intCast(@ctz(page_size));
+    const shift: u8 = @intCast(@ctz(@import("GuestPages.zig").darwin_page));
     std.mem.writeInt(u16, standard[0x1e..][0..2], if (arm) 3 else 14, .little);
     std.mem.writeInt(u16, standard[0x26..][0..2], 64, .little);
     const logical: u8 = @intCast(@min(topology.logical, std.math.maxInt(u8)));

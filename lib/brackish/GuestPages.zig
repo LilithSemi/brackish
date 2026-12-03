@@ -7,6 +7,14 @@ const std = @import("std");
 
 const GuestPages = @This();
 
+/// The Darwin page size. Guests always have the host architecture.
+pub const darwin_page: usize = if (@import("builtin").cpu.arch == .aarch64) 0x4000 else 0x1000;
+
+/// Return true when host pages are larger than guest pages and guest memory operations need plans.
+pub fn emulated() bool {
+    return std.heap.pageSize() > darwin_page;
+}
+
 /// PROT_READ, PROT_WRITE and PROT_EXEC have the same bits on Darwin and Linux.
 pub const Protection = u3;
 pub const read_write: Protection = 3;
@@ -71,6 +79,11 @@ pub fn init(guest_page: usize, host_page: usize) GuestPages {
 
 pub fn deinit(self: *GuestPages, gpa: std.mem.Allocator) void {
     self.mixed.deinit(gpa);
+}
+
+/// Copy the table for a forked child, which starts with the same address space.
+pub fn clone(self: *const GuestPages, gpa: std.mem.Allocator) error{OutOfMemory}!GuestPages {
+    return .{ .guest_page = self.guest_page, .host_page = self.host_page, .mixed = try self.mixed.clone(gpa) };
 }
 
 /// Plan a MAP_FIXED guest mapping. `lookup.hostProtection(page)` reports a host page that has no
@@ -165,6 +178,12 @@ pub fn planUnmap(self: *const GuestPages, start: usize, length: usize, lookup: a
         plan.updates[index] = .{ .page = page, .slots = slots };
     }
     return plan;
+}
+
+/// Drop the entries for host pages in [start, end) after a whole-page host operation replaced them.
+pub fn forget(self: *GuestPages, start: usize, end: usize) void {
+    var page = std.mem.alignBackward(usize, start, self.host_page);
+    while (page < end) : (page += self.host_page) _ = self.mixed.remove(page);
 }
 
 /// Record the result of a plan whose host steps all succeeded.
@@ -390,4 +409,16 @@ test "guest_size ranges must start on a guest_size page" {
     try testing.expectError(error.Misaligned, pages.planMap(0xb0001000, guest_size, 1, .anonymous, Host{}));
     try testing.expectError(error.Misaligned, pages.planUnmap(0xb0000000, 0, Host{}));
     try testing.expectError(error.Misaligned, pages.planProtect(std.math.maxInt(usize) - guest_size + 1, 2 * guest_size, 1, Host{}));
+}
+
+test "a whole-page host operation forgets the mixed pages it covers" {
+    var pages = init(guest_size, host_size);
+    defer pages.deinit(testing.allocator);
+    const first = try pages.planMap(0xc0004000, guest_size, 1, .anonymous, Host{});
+    try pages.commit(testing.allocator, &first);
+    const second = try pages.planMap(0xc0024000, guest_size, 1, .anonymous, Host{});
+    try pages.commit(testing.allocator, &second);
+    pages.forget(0xc0000000, 0xc0010000);
+    try testing.expect(!pages.mixed.contains(0xc0000000));
+    try testing.expect(pages.mixed.contains(0xc0020000));
 }
