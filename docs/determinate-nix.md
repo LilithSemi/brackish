@@ -1,7 +1,26 @@
 # Building Darwin derivations with Determinate Nix
 
-On an ARM64 Linux host, add the following to the Nix configuration used by
-the process that performs builds. Use absolute paths to the installed
+On NixOS with Determinate Nix, import `inputs.brackish.nixosModules.default`
+and configure a named builder:
+
+```nix
+virtualisation.brackish.builders.puredarwin = {
+  enable = true;
+  system = "aarch64-darwin";
+  root = "default";
+};
+```
+
+Each enabled entry registers a builder with its own root and enables the
+Brackish daemon. The root can be an imported image name, a running
+container ID, or an absolute rootfs path. If omitted, `root` defaults to
+the entry name. With no `builders` configuration, the module registers
+an enabled builder named `root` for the host CPU's Darwin system.
+Explicit entries require a `system` when enabled. The current runtime supports builds for
+`aarch64-darwin` on ARM64 Linux.
+
+For a manual setup, add the following to the Nix configuration used by the
+process that performs builds. Use absolute paths to the installed
 Brackish binary and the PureDarwin rootfs. With the Brackish daemon running,
 the Nix daemon can instead pass an imported image name or running container
 ID as the second argument. A container ID selects its base image. Each
