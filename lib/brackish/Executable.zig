@@ -165,7 +165,7 @@ pub fn runInSessionWithArgvStatus(self: *const Executable, argv: []const [:0]con
 pub fn enterExistingTrace(self: *Executable, argv: []const [:0]const u8, cwd: [:0]const u8, environment: []const [:0]const u8) !u8 {
     const stack = try self.prepareStack(if (argv.len != 0) argv[0] else null, argv[@min(argv.len, 1)..], environment, null);
     defer stack.deinit();
-    try @import("commpage.zig").install(@import("cpu.zig").Topology.detect());
+    try @import("commpage.zig").install(@import("cpu.zig").Topology.detect(), null);
     if (!trace.resetCaughtHostSignals() or !@import("ExecHandoff.zig").configureGuestPointerAuthentication())
         return error.GuestStartupFailed;
     _ = linux.close(self.root_fd);

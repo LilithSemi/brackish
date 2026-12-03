@@ -20,6 +20,8 @@ const KeychainCall = @import("keychain_message.zig").Call;
 const host_keychain_endpoint: mach.Endpoint = .{ .task = 0, .name = 1 };
 // Outside the Linux syscall table. Only the tracer selects this number.
 const arm_argument_stop = 8192;
+// x86_64 machine-dependent call 3, thread_fast_set_cthread_self64.
+const x86_set_tsd_base = 0x03000003;
 const pthread_clone_flags = linux.CLONE.VM | linux.CLONE.FS | linux.CLONE.FILES | linux.CLONE.SIGHAND | linux.CLONE.THREAD | linux.CLONE.SYSVSEM;
 const workqueue_stack_size = 512 * 1024;
 const workqueue_event_capacity = 16; // WQ_KEVENT_LIST_LEN
@@ -68,7 +70,7 @@ const GuestSandbox = struct {
             var buffer: [sandbox_profile.ExecProfile.max_bytes]u8 = undefined;
             const bytes = try sandbox_profile.ExecProfile.decode(profile_wire, &buffer);
             const profile = try sandbox_profile.Profile.parse(bytes);
-            if (!needsOnlyMetadataChecks(profile) and (!arm or mask & 24 != 24)) return error.InvalidProfile;
+            if (!needsOnlyMetadataChecks(profile) and mask & 24 != 24) return error.InvalidProfile;
             if (profile.hasFilteredRules(sandbox_profile.network_outbound) and mask & 8 == 0) return error.InvalidProfile;
             if (profile.hasFilteredRules(sandbox_profile.network_inbound) and mask & 16 == 0) return error.InvalidProfile;
             break :blk try sandbox_profile.Profile.parse(try storage.dupe(u8, bytes));
@@ -208,8 +210,8 @@ fn installGuestSandbox(pid: linux.pid_t, process_pid: linux.pid_t, args_address:
         return rejectGuestSandbox(log, .NOSYS, "signal rules cannot be preserved across guest exec");
     // A content profile uses the descriptor listener in the next launcher.
     // Require network denial while Unix socket paths lack filesystem checks.
-    if (!needsOnlyMetadataChecks(profile) and (!arm or !exec_allowed or network_denials != 24))
-        return rejectGuestSandbox(log, .NOSYS, "filesystem rules require arm64 exec support and full network denial");
+    if (!needsOnlyMetadataChecks(profile) and (!exec_allowed or network_denials != 24))
+        return rejectGuestSandbox(log, .NOSYS, "filesystem rules require exec support and full network denial");
     if (restricted_files or filtered_exec or filtered_outbound or filtered_inbound or profile.version >= sandbox_profile.iokit_open_version) {
         if (exec_allowed and bytes.len > sandbox_profile.ExecProfile.max_bytes)
             return rejectGuestSandbox(log, .NOSYS, "profile exceeds the guest exec handoff limit");
@@ -362,6 +364,8 @@ fn wait(pid: linux.pid_t) !u32 {
 
 fn killAndReap(pid: linux.pid_t) void {
     _ = linux.kill(pid, .KILL);
+    // SIGKILL does not wake a tracee from an exit stop that was already reported.
+    request(ptrace.CONT, pid, 0, 0) catch {};
     while (true) {
         var raw_status: i32 = undefined;
         switch (linux.errno(linux.waitpid(pid, &raw_status, 0x60000000))) {
@@ -4631,7 +4635,7 @@ fn guestSignalAction(pid: linux.pid_t, kind: GuestSignal, action: *GuestSignalAc
         const Incoming = extern struct { handler: usize, trampoline: usize, mask: u32, flags: u32 };
         var incoming: Incoming = undefined;
         if (!readGuest(pid, input, std.mem.asBytes(&incoming))) return syscallError(.FAULT);
-        if (incoming.handler > 1 and (!arm or (incoming.flags & GuestSignalAction.siginfo != 0 and !supportsSiginfo(kind))))
+        if (incoming.handler > 1 and incoming.flags & GuestSignalAction.siginfo != 0 and !supportsSiginfo(kind))
             return syscallError(.NOSYS);
         if (kind == .child and incoming.flags & 0x20 != 0) return syscallError(.NOSYS); // SA_NOCLDWAIT.
         next = .{ .handler = incoming.handler, .mask = incoming.mask, .flags = incoming.flags };
@@ -4642,9 +4646,16 @@ fn guestSignalAction(pid: linux.pid_t, kind: GuestSignal, action: *GuestSignalAc
     return 0;
 }
 
+// AArch64 saves NT_FPREGSET. x86_64 saves NT_X86_XSTATE, which starts with
+// the FXSAVE area and also holds the AVX state.
+const floating_point_regset = if (arm) 2 else 0x202;
+const floating_point_capacity = if (arm) 528 else 16 * 1024;
+const fxsave_size = 512;
+
 const GuestSignalFrame = struct {
     regs: Registers,
-    floating_point: [528]u8 align(16),
+    floating_point: [floating_point_capacity]u8 align(64),
+    floating_point_len: usize,
     mask: linux.sigset_t,
     event_batch: ?EventBatch = null,
 
@@ -4652,8 +4663,10 @@ const GuestSignalFrame = struct {
         var frame: GuestSignalFrame = undefined;
         try readRegisters(pid, &frame.regs);
         var iov: std.posix.iovec = .{ .base = &frame.floating_point, .len = frame.floating_point.len };
-        try request(ptrace.GETREGSET, pid, 2, @intFromPtr(&iov)); // NT_FPREGSET
-        if (iov.len != frame.floating_point.len) return error.UnexpectedRegisters;
+        try request(ptrace.GETREGSET, pid, floating_point_regset, @intFromPtr(&iov));
+        const complete = if (arm) iov.len == frame.floating_point.len else iov.len >= fxsave_size and iov.len < frame.floating_point.len;
+        if (!complete) return error.UnexpectedRegisters;
+        frame.floating_point_len = iov.len;
         try request(ptrace.GETSIGMASK, pid, @sizeOf(linux.sigset_t), @intFromPtr(&frame.mask));
         var mask = hostSignalMask(action.mask);
         if (action.flags & 0x10 == 0) linux.sigaddset(&mask, signal.toLinux()); // SA_NODEFER.
@@ -4663,8 +4676,8 @@ const GuestSignalFrame = struct {
     }
 
     fn restore(frame: *GuestSignalFrame, pid: linux.pid_t) !void {
-        var iov: std.posix.iovec = .{ .base = &frame.floating_point, .len = frame.floating_point.len };
-        try request(ptrace.SETREGSET, pid, 2, @intFromPtr(&iov));
+        var iov: std.posix.iovec = .{ .base = &frame.floating_point, .len = frame.floating_point_len };
+        try request(ptrace.SETREGSET, pid, floating_point_regset, @intFromPtr(&iov));
         try request(ptrace.SETSIGMASK, pid, @sizeOf(linux.sigset_t), @intFromPtr(&frame.mask));
         try writeRegisters(pid, &frame.regs);
     }
@@ -4757,7 +4770,7 @@ const DarwinFaultInfo = extern struct {
 // Darwin arm64 mcontext64 has a 16-byte exception state, a 272-byte thread
 // state, and a 16-byte-aligned NEON state. Linux NT_FPREGSET stores the same
 // vector registers, FPSR, and FPCR in the first 520 bytes.
-const DarwinFaultMachineContext = extern struct {
+const DarwinArmMachineContext = extern struct {
     fault_address: u64,
     syndrome: u32 = 0,
     exception: u32 = 0,
@@ -4767,7 +4780,87 @@ const DarwinFaultMachineContext = extern struct {
     cpsr: u32,
     thread_padding: u32 = 0,
     neon: [528]u8 align(16),
+
+    fn init(frame: *const GuestSignalFrame, fault_address: u64) DarwinArmMachineContext {
+        return .{
+            .fault_address = fault_address,
+            .x = frame.regs.x,
+            .sp = frame.regs.sp,
+            .pc = frame.regs.pc,
+            .cpsr = @truncate(frame.regs.pstate),
+            .neon = frame.floating_point,
+        };
+    }
 };
+
+// Darwin x86_64 mcontext64 has a 16-byte exception state, a 168-byte thread
+// state, and a 524-byte float state. Two reserved words come before the
+// float state, which otherwise has the FXSAVE layout of Linux NT_FPREGSET.
+const DarwinX86MachineContext = extern struct {
+    trap: u16 = 0,
+    cpu: u16 = 0,
+    error_code: u32 = 0,
+    fault_address: u64,
+    rax: u64,
+    rbx: u64,
+    rcx: u64,
+    rdx: u64,
+    rdi: u64,
+    rsi: u64,
+    rbp: u64,
+    rsp: u64,
+    r8: u64,
+    r9: u64,
+    r10: u64,
+    r11: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    rip: u64,
+    rflags: u64,
+    cs: u64,
+    fs: u64,
+    gs: u64,
+    float_reserved: [2]u32 = @splat(0),
+    fxsave: [512]u8,
+    float_padding: u32 = 0,
+
+    comptime {
+        if (@sizeOf(DarwinX86MachineContext) != 712) @compileError("incorrect Darwin x86_64 mcontext64 layout");
+    }
+
+    fn init(frame: *const GuestSignalFrame, fault_address: u64) DarwinX86MachineContext {
+        const regs = frame.regs;
+        return .{
+            .fault_address = fault_address,
+            .rax = regs.rax,
+            .rbx = regs.rbx,
+            .rcx = regs.rcx,
+            .rdx = regs.rdx,
+            .rdi = regs.rdi,
+            .rsi = regs.rsi,
+            .rbp = regs.rbp,
+            .rsp = regs.rsp,
+            .r8 = regs.r8,
+            .r9 = regs.r9,
+            .r10 = regs.r10,
+            .r11 = regs.r11,
+            .r12 = regs.r12,
+            .r13 = regs.r13,
+            .r14 = regs.r14,
+            .r15 = regs.r15,
+            .rip = regs.rip,
+            .rflags = regs.eflags,
+            .cs = regs.cs,
+            .fs = regs.fs,
+            .gs = regs.gs,
+            .fxsave = frame.floating_point[0..fxsave_size].*,
+        };
+    }
+};
+
+const DarwinFaultMachineContext = if (arm) DarwinArmMachineContext else DarwinX86MachineContext;
 
 const DarwinFaultContext = extern struct {
     on_stack: i32,
@@ -4777,19 +4870,13 @@ const DarwinFaultContext = extern struct {
     machine_size: usize = @sizeOf(DarwinFaultMachineContext),
     machine_address: usize,
 
-    fn place(pid: linux.pid_t, kind: GuestSignal, stack: GuestSignalStack, frame: *const GuestSignalFrame, handler: *ArmRegisters) !void {
+    /// Write the siginfo and ucontext arguments of a SA_SIGINFO handler.
+    fn place(pid: linux.pid_t, kind: GuestSignal, stack: GuestSignalStack, frame: *const GuestSignalFrame, handler: *Registers) !void {
         const info = try DarwinFaultInfo.read(pid, kind);
-        const machine: DarwinFaultMachineContext = .{
-            .fault_address = info.address,
-            .x = frame.regs.x,
-            .sp = frame.regs.sp,
-            .pc = frame.regs.pc,
-            .cpsr = @truncate(frame.regs.pstate),
-            .neon = frame.floating_point,
-        };
+        const machine = DarwinFaultMachineContext.init(frame, info.address);
         const machine_address = try push(pid, handler, std.mem.asBytes(&machine));
         var saved_stack = stack;
-        const on_stack = stack.contains(frame.regs.sp);
+        const on_stack = stack.contains(stackPointer(frame.regs));
         if (on_stack) saved_stack.flags = GuestSignalStack.on_stack;
         const context: DarwinFaultContext = .{
             .on_stack = @intFromBool(on_stack),
@@ -4797,17 +4884,51 @@ const DarwinFaultContext = extern struct {
             .stack = saved_stack,
             .machine_address = machine_address,
         };
-        handler.x[2] = try push(pid, handler, std.mem.asBytes(&context));
-        handler.x[1] = try push(pid, handler, std.mem.asBytes(&info));
+        const context_address = try push(pid, handler, std.mem.asBytes(&context));
+        const info_address = try push(pid, handler, std.mem.asBytes(&info));
+        if (arm) {
+            handler.x[1], handler.x[2] = .{ info_address, context_address };
+        } else {
+            handler.rsi, handler.rdx = .{ info_address, context_address };
+        }
     }
 
-    fn push(pid: linux.pid_t, handler: *ArmRegisters, bytes: []const u8) !usize {
-        handler.sp = std.mem.alignBackward(usize, std.math.sub(usize, handler.sp, bytes.len) catch
-            return error.GuestSignalStackUnavailable, 16);
-        if (!writeGuest(pid, handler.sp, bytes)) return error.GuestSignalStackUnavailable;
-        return handler.sp;
+    fn push(pid: linux.pid_t, handler: *Registers, bytes: []const u8) !usize {
+        const top = std.math.sub(usize, stackPointer(handler.*), bytes.len) catch return error.GuestSignalStackUnavailable;
+        const address = std.mem.alignBackward(usize, top, 16);
+        if (!writeGuest(pid, address, bytes)) return error.GuestSignalStackUnavailable;
+        setStackPointer(handler, address);
+        return address;
     }
 };
+
+/// Write the handler arguments and its return to the restorer. AArch64
+/// returns through x30. x86_64 returns through a stack word, and the
+/// handler starts with the stack 8 bytes below a 16-byte boundary.
+fn prepareSignalHandler(pid: linux.pid_t, kind: GuestSignal, stack: GuestSignalStack, frame: *const GuestSignalFrame, handler: *Registers, siginfo: bool, restorer: usize) !void {
+    if (siginfo) try DarwinFaultContext.place(pid, kind, stack, frame, handler);
+    if (arm) return;
+    const return_address = std.math.sub(usize, handler.rsp, @sizeOf(usize)) catch return error.GuestSignalStackUnavailable;
+    if (!writeGuest(pid, return_address, std.mem.asBytes(&restorer))) return error.GuestSignalStackUnavailable;
+    handler.rsp = return_address;
+}
+
+/// The restorer traps after the x86_64 int3, but at the AArch64 brk.
+fn returnsFromSignalHandler(regs: Registers, restorer: usize) bool {
+    return if (arm) regs.pc == restorer else regs.rip == restorer + 1;
+}
+
+fn instructionPointer(regs: Registers) usize {
+    return if (arm) regs.pc else regs.rip;
+}
+
+fn stackPointer(regs: Registers) usize {
+    return if (arm) regs.sp else regs.rsp;
+}
+
+fn setStackPointer(regs: *Registers, value: usize) void {
+    if (arm) regs.sp = value else regs.rsp = value;
+}
 
 fn resumeWorkqueueWorker(pid: linux.pid_t, state: *TraceState, event: ?DarwinEventQos, workloop_id: ?u64) !void {
     var regs: Registers = undefined;
@@ -5483,13 +5604,67 @@ fn configdIdentity(root: linux.fd_t) ?[32]u8 {
     return identity;
 }
 
+// The guest child starts on this stack. Then the x86_64 commpage can replace
+// the host main stack, which can contain the commpage address.
+var guest_bootstrap_stack: [256 * 1024]u8 align(16) = undefined;
+
+const GuestBootstrap = struct {
+    wake_fd: linux.fd_t,
+    framebuffer_session: ?Framebuffer.Session,
+    descriptor_channel: [2]linux.fd_t,
+    startup_pid_pipe: ?linux.fd_t,
+    job_channel: ?linux.fd_t,
+    gate: [2]linux.fd_t,
+    executable: []const u8,
+    root_fd: linux.fd_t,
+    wayland_socket: ?linux.fd_t,
+    topology: cpu.Topology,
+
+    fn enter(arg: usize) callconv(.c) u8 {
+        // The parent stack can be replaced, so copy the arguments first.
+        const self = @as(*const GuestBootstrap, @ptrFromInt(arg)).*;
+        _ = linux.close(self.wake_fd);
+        if (self.framebuffer_session) |display| {
+            _ = linux.close(display.fd);
+            if (display.present_fd) |fd| _ = linux.close(fd);
+            if (display.flip_queue) |queue| _ = linux.close(queue.event_fd);
+            if (display.flip_buffers) |pair| pair.deinit();
+        }
+        _ = linux.close(self.descriptor_channel[0]);
+        if (self.startup_pid_pipe) |fd| _ = linux.close(fd);
+        if (self.job_channel) |fd| _ = linux.close(fd);
+        _ = linux.close(self.gate[1]);
+        var byte: u8 = undefined;
+        while (true) {
+            const result = linux.read(self.gate[0], @ptrCast(&byte), 1);
+            if (linux.errno(result) == .INTR) continue;
+            if (result != 0) linux.exit(125);
+            break;
+        }
+        _ = linux.close(self.gate[0]);
+        if (!resetCaughtHostSignals()) linux.exit(125);
+        guest_process.markGuest(self.executable);
+        if (linux.errno(linux.fcntl(self.root_fd, linux.F.SETFD, 0)) != .SUCCESS) linux.exit(125);
+        if (self.wayland_socket) |fd| {
+            if (linux.errno(linux.fcntl(fd, linux.F.SETFD, 0)) != .SUCCESS) linux.exit(125);
+        }
+        const stack_top = @intFromPtr(&guest_bootstrap_stack) + guest_bootstrap_stack.len;
+        commpage.install(self.topology, stack_top) catch linux.exit(125);
+        if (arm and !installArmArgumentFilter()) linux.exit(125);
+        // A guest can install Seatbelt after loading. Its first restricted open
+        // still needs a listener, which fork and exec preserve from this bootstrap.
+        if (!descriptor_notification.announceListener(self.descriptor_channel[1])) linux.exit(125);
+        _ = linux.close(self.descriptor_channel[1]);
+        if (!exec_handoff.configureGuestPointerAuthentication()) linux.exit(125);
+        if (linux.errno(linux.kill(linux.getpid(), .STOP)) != .SUCCESS) linux.exit(125);
+        linux.exit(125);
+    }
+};
+
 pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, session: linux.pid_t, executable: []const u8, initial_identity: [32]u8, cwd: []const u8, wayland_socket: ?linux.fd_t, close_after_fork: *?linux.fd_t, startup_pid_pipe: ?linux.fd_t, exec_policy_mask: u8, exec_mach_wire: []const u8, exec_profile_wire: []const u8, has_audio: bool, start_services: bool, dedicated_tracer: bool, framebuffer_session: ?Framebuffer.Session, private_ipc: bool, keychain_host: ?SecretService.Host, job_channel: ?linux.fd_t) !Exit {
     var profiles = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer profiles.deinit();
     const initial_policy = try GuestSandbox.restore(exec_policy_mask, exec_mach_wire, exec_profile_wire, profiles.allocator());
-    // A guest can install Seatbelt after loading. Its first restricted open
-    // still needs a listener, which fork and exec preserve from this bootstrap.
-    const use_descriptor_listener = arm;
     const topology = cpu.Topology.detect();
     var gpu_storage: [128]filesystem.RenderDevice = undefined;
     const gpu_devices = guestRenderDevices(root_fd, &gpu_storage);
@@ -5504,7 +5679,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     const cond_wake_words: *[scratch_slots]u32 = @ptrFromInt(wake_mapping + 2 * @sizeOf([scratch_slots]u32));
     const workloop_wake_words: *[scratch_slots]u32 = @ptrFromInt(wake_mapping + 3 * @sizeOf([scratch_slots]u32));
     var descriptor_channel: [2]linux.fd_t = .{ -1, -1 };
-    if (use_descriptor_listener and linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &descriptor_channel)) != .SUCCESS)
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &descriptor_channel)) != .SUCCESS)
         return error.DescriptorBootstrapFailed;
     defer for (descriptor_channel) |fd| {
         if (fd >= 0) _ = linux.close(fd);
@@ -5513,64 +5688,39 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     if (linux.errno(linux.pipe2(&gate, .{ .CLOEXEC = true })) != .SUCCESS) return error.GuestStartupFailed;
     const starts_launchd = std.mem.eql(u8, executable, "/sbin/launchd");
     const configd_identity = if (starts_launchd) configdIdentity(root_fd) else null;
+    const bootstrap_child: GuestBootstrap = .{
+        .wake_fd = memory.wake_fd,
+        .framebuffer_session = framebuffer_session,
+        .descriptor_channel = descriptor_channel,
+        .startup_pid_pipe = startup_pid_pipe,
+        .job_channel = job_channel,
+        .gate = gate,
+        .executable = executable,
+        .root_fd = root_fd,
+        .wayland_socket = wayland_socket,
+        .topology = topology,
+    };
     // Keep the tracer in the host namespace and let launchd own guest PID 1.
-    const fork_result = if (starts_launchd)
-        linux.clone2(linux.CLONE.NEWPID | @backingInt(linux.SIG.CHLD), 0)
-    else
-        linux.fork();
+    const fork_result = linux.clone(
+        GuestBootstrap.enter,
+        @intFromPtr(&guest_bootstrap_stack) + guest_bootstrap_stack.len,
+        (if (starts_launchd) @as(u32, linux.CLONE.NEWPID) else 0) | @backingInt(linux.SIG.CHLD),
+        @intFromPtr(&bootstrap_child),
+        null,
+        0,
+        null,
+    );
     if (linux.errno(fork_result) != .SUCCESS) {
         _ = linux.close(gate[0]);
         _ = linux.close(gate[1]);
         return if (starts_launchd) error.PidNamespaceCreationFailed else error.ForkFailed;
     }
-    if (fork_result != 0) {
-        if (close_after_fork.*) |fd| _ = linux.close(fd);
-        close_after_fork.* = null;
-    }
-    if (fork_result == 0) {
-        _ = linux.close(memory.wake_fd);
-        if (framebuffer_session) |display| {
-            _ = linux.close(display.fd);
-            if (display.present_fd) |fd| _ = linux.close(fd);
-            if (display.flip_queue) |queue| _ = linux.close(queue.event_fd);
-            if (display.flip_buffers) |pair| pair.deinit();
-        }
-        if (use_descriptor_listener) _ = linux.close(descriptor_channel[0]);
-        if (startup_pid_pipe) |fd| _ = linux.close(fd);
-        if (job_channel) |fd| _ = linux.close(fd);
-        _ = linux.close(gate[1]);
-        var byte: u8 = undefined;
-        while (true) {
-            const result = linux.read(gate[0], @ptrCast(&byte), 1);
-            if (linux.errno(result) == .INTR) continue;
-            if (result != 0) linux.exit(125);
-            break;
-        }
-        _ = linux.close(gate[0]);
-        if (!resetCaughtHostSignals()) linux.exit(125);
-        guest_process.markGuest(executable);
-        if (linux.errno(linux.fcntl(root_fd, linux.F.SETFD, 0)) != .SUCCESS) linux.exit(125);
-        if (wayland_socket) |fd| {
-            if (linux.errno(linux.fcntl(fd, linux.F.SETFD, 0)) != .SUCCESS) linux.exit(125);
-        }
-        commpage.install(topology) catch linux.exit(125);
-        if (arm) {
-            if (!installArmArgumentFilter()) linux.exit(125);
-            if (use_descriptor_listener) {
-                if (!descriptor_notification.announceListener(descriptor_channel[1])) linux.exit(125);
-                _ = linux.close(descriptor_channel[1]);
-            }
-            if (!exec_handoff.configureGuestPointerAuthentication()) linux.exit(125);
-        }
-        if (linux.errno(linux.kill(linux.getpid(), .STOP)) != .SUCCESS) linux.exit(125);
-        linux.exit(125);
-    }
+    if (close_after_fork.*) |fd| _ = linux.close(fd);
+    close_after_fork.* = null;
 
     const pid: linux.pid_t = @intCast(fork_result);
-    if (use_descriptor_listener) {
-        _ = linux.close(descriptor_channel[1]);
-        descriptor_channel[1] = -1;
-    }
+    _ = linux.close(descriptor_channel[1]);
+    descriptor_channel[1] = -1;
     _ = linux.close(gate[0]);
     var child_alive = true;
     errdefer if (child_alive) killAndReap(pid);
@@ -5579,7 +5729,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     const attached = request(ptrace.SEIZE, pid, 0, trace_options);
     _ = linux.close(gate[1]);
     try attached;
-    const descriptor_listener: ?linux.fd_t = if (use_descriptor_listener) try descriptor_notification.takeListener(descriptor_channel[0]) else null;
+    const descriptor_listener: ?linux.fd_t = try descriptor_notification.takeListener(descriptor_channel[0]);
     defer if (descriptor_listener) |fd| {
         _ = linux.close(fd);
     };
@@ -5590,10 +5740,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             }
         }
     }
-    if (use_descriptor_listener) {
-        _ = linux.close(descriptor_channel[0]);
-        descriptor_channel[0] = -1;
-    }
+    _ = linux.close(descriptor_channel[0]);
+    descriptor_channel[0] = -1;
     const initial_status = try wait(pid);
     child_alive = initial_status & 0xff == 0x7f;
     if (initial_status != ((@as(u32, @backingInt(linux.SIG.STOP)) << 8) | 0x7f))
@@ -6178,11 +6326,18 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         }
         const argument_stop = arm and status >> 16 == ptrace.EVENT.SECCOMP;
         if (!argument_stop and stop_signal != (@backingInt(linux.SIG.TRAP) | 0x80)) {
-            if (arm and stop_signal == @backingInt(linux.SIG.TRAP)) {
+            if (!arm and stop_signal == @backingInt(linux.SIG.SEGV) and status >> 16 == 0) {
+                const emulated = emulateTimestampCounter(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                if (emulated) {
+                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    continue;
+                }
+            }
+            if (stop_signal == @backingInt(linux.SIG.TRAP)) {
                 if (signal_frames.getPtr(stopped_pid)) |stack| {
                     var current: Registers = undefined;
                     readRegisters(stopped_pid, &current) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                    if (current.pc == restorer) {
+                    if (returnsFromSignalHandler(current, restorer)) {
                         var frame = stack.pop().?;
                         if (stack.items.len == 0) {
                             var removed = signal_frames.fetchRemove(stopped_pid).?;
@@ -6214,32 +6369,36 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         continue;
                     }
                 }
-                if (arm and action.handler > 1) {
+                if (action.handler > 1) {
                     var frame = try GuestSignalFrame.capture(stopped_pid, signal_kind, action.*, state.suspend_mask);
                     frame.event_batch = state.event_batch;
                     var handler = frame.regs;
-                    handler.x[0] = @backingInt(signal_kind);
-                    handler.x[30] = restorer;
-                    handler.pc = action.handler;
-                    if (action.flags & 1 != 0 and state.signal_stack.flags != GuestSignalStack.disabled and !state.signal_stack.contains(handler.sp))
-                        handler.sp = state.signal_stack.base + state.signal_stack.size;
-                    // Preserve the interrupted frame's Darwin arm64 red zone.
-                    handler.sp = std.mem.alignBackward(usize, handler.sp -| 128, 16);
-                    if (action.flags & GuestSignalAction.siginfo != 0) {
-                        DarwinFaultContext.place(stopped_pid, signal_kind, state.signal_stack, &frame, &handler) catch |err| switch (err) {
-                            error.TraceeUnavailable => continue :trace_events,
-                            error.GuestSignalStackUnavailable => {
-                                // Capture applied the handler's mask. Roll it back when delivery fails.
-                                request(ptrace.SETSIGMASK, stopped_pid, @sizeOf(linux.sigset_t), @intFromPtr(&frame.mask)) catch |restore_err| {
-                                    if (restore_err == error.TraceeUnavailable) continue :trace_events;
-                                    return restore_err;
-                                };
-                                kernel_log.print("brackish: could not write signal {d} frame for guest thread {d}, interrupted PC 0x{x}, SP 0x{x}, frame SP 0x{x}\n", .{ darwin_signal, stopped_pid, frame.regs.pc, frame.regs.sp, handler.sp });
-                                break :signal_delivery;
-                            },
-                            else => return err,
-                        };
+                    if (arm) {
+                        handler.x[0] = @backingInt(signal_kind);
+                        handler.x[30] = restorer;
+                        handler.pc = action.handler;
+                    } else {
+                        handler.rdi = @backingInt(signal_kind);
+                        handler.rip = action.handler;
+                        handler.eflags &= ~@as(usize, 0x400); // The SysV ABI clears DF at calls.
                     }
+                    if (action.flags & 1 != 0 and state.signal_stack.flags != GuestSignalStack.disabled and !state.signal_stack.contains(stackPointer(handler)))
+                        setStackPointer(&handler, state.signal_stack.base + state.signal_stack.size);
+                    // Preserve the interrupted frame's 128-byte Darwin red zone.
+                    setStackPointer(&handler, std.mem.alignBackward(usize, stackPointer(handler) -| 128, 16));
+                    prepareSignalHandler(stopped_pid, signal_kind, state.signal_stack, &frame, &handler, action.flags & GuestSignalAction.siginfo != 0, restorer) catch |err| switch (err) {
+                        error.TraceeUnavailable => continue :trace_events,
+                        error.GuestSignalStackUnavailable => {
+                            // Capture applied the handler's mask. Roll it back when delivery fails.
+                            request(ptrace.SETSIGMASK, stopped_pid, @sizeOf(linux.sigset_t), @intFromPtr(&frame.mask)) catch |restore_err| {
+                                if (restore_err == error.TraceeUnavailable) continue :trace_events;
+                                return restore_err;
+                            };
+                            kernel_log.print("brackish: could not write signal {d} frame for guest thread {d}, interrupted PC 0x{x}, SP 0x{x}, frame SP 0x{x}\n", .{ darwin_signal, stopped_pid, instructionPointer(frame.regs), stackPointer(frame.regs), stackPointer(handler) });
+                            break :signal_delivery;
+                        },
+                        else => return err,
+                    };
                     const saved = try signal_frames.getOrPut(allocator, stopped_pid);
                     if (!saved.found_existing) saved.value_ptr.* = .empty;
                     try saved.value_ptr.append(allocator, frame);
@@ -6547,6 +6706,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     var base = regs.x[0];
                     var iov: std.posix.iovec = .{ .base = @ptrCast(&base), .len = @sizeOf(usize) };
                     request(ptrace.SETREGSET, stopped_pid, 0x401, @intFromPtr(&iov)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err; // NT_ARM_TLS
+                    state.emulated_result = 0;
+                }
+                if (!arm and number == x86_set_tsd_base) {
+                    // The syscall entry stop writes these registers back.
+                    regs.gs_base = regs.rdi;
                     state.emulated_result = 0;
                 }
                 if (number == (if (arm) @as(usize, 500) else 0x020001f4))
@@ -8952,6 +9116,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                 }
                             },
                             51, 85 => host_number = @backingInt(linux.SYS.fsync), // F_FULLFSYNC and F_BARRIERFSYNC.
+                            // F_CHECK_LV. Brackish does not enforce library validation.
+                            98 => state.emulated_result = if (guestDescriptorFlags(stopped_pid, fd) != null) 0 else syscallError(.BADF),
                             97 => signature: { // F_ADDFILESIGS_RETURN
                                 var signature_args: [3]u64 = undefined;
                                 if (!readGuest(stopped_pid, args[2], std.mem.asBytes(&signature_args))) {
@@ -9701,7 +9867,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     else
                         0;
                 }
-                if ((arm and number == machNumber(47)) or (!arm and number == machNumber(31))) {
+                if (number == machNumber(47) or (!arm and number == machNumber(31))) {
                     const result = guestMachMessage(stopped_pid, &regs, session, root_fd, state, task_state, topology, scratch_address, &host_number, &processes, mach_wake_words, &bootstrap, if (desktop_job) |desktop| desktop.display else framebuffer_session, gpu_devices, config_pid, notify_pid, &kernel_log, keychain_host, &keychain_job);
                     if (result == defer_mach_mapping) {
                         // Keep the tracee at this stop until fork has finished
@@ -10132,7 +10298,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             regs.x[8] = std.math.maxInt(usize);
                             regs.pc -= 4;
                         } else {
-                            regs.rax = machNumber(31);
+                            regs.rax = regs.orig_rax;
                             regs.rip -= 2;
                         }
                         state.pending = false;
@@ -11054,6 +11220,31 @@ test "local Mach port names use distinct Darwin indexes" {
     const first = allocateLocalPort(0, null, .{}, &task).?;
     const second = allocateLocalPort(0, null, .{}, &task).?;
     try std.testing.expectEqual((first >> 8) + 1, second >> 8);
+}
+
+/// The x86_64 guest runs with rdtsc disabled. Complete a faulting rdtsc or
+/// rdtscp with a counter that the commpage converts to CLOCK_MONOTONIC.
+fn emulateTimestampCounter(pid: linux.pid_t) !bool {
+    var regs: Registers = undefined;
+    try readRegisters(pid, &regs);
+    var info: linux.siginfo_t = undefined;
+    try request(ptrace.GETSIGINFO, pid, 0, @intFromPtr(&info));
+    if (info.code != 0x80) return false; // SI_KERNEL, a general protection fault.
+    var instruction: [3]u8 = undefined;
+    if (!readGuest(pid, regs.rip, &instruction)) return false;
+    const length: usize = if (std.mem.eql(u8, instruction[0..2], &.{ 0x0f, 0x31 }))
+        2
+    else if (std.mem.eql(u8, &instruction, &.{ 0x0f, 0x01, 0xf9 }))
+        3
+    else
+        return false;
+    const counter = monotonicTicks() *% commpage.timestamp_counts_per_ns;
+    regs.rax = @as(u32, @truncate(counter));
+    regs.rdx = counter >> 32;
+    if (length == 3) regs.rcx = 0; // IA32_TSC_AUX
+    regs.rip += length;
+    try writeRegisters(pid, &regs);
+    return true;
 }
 
 fn monotonicTicks() u64 {
@@ -12273,10 +12464,27 @@ fn machReceiveMappingArguments(length: usize) [6]usize {
     return .{ 0, length, 3, @as(u32, @bitCast(flags)), std.math.maxInt(usize), 0 };
 }
 
-fn beginMachReceive(pid: linux.pid_t, regs: *Registers, state: *TraceState, task_state: *TraceState, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, words: *[scratch_slots]u32, args: [6]usize, receive_size: u32) isize {
-    const name: u32 = @truncate(if (arm) args[5] >> 32 else args[4]);
+/// Tell mach_msg2_trap from the x86_64 mach_msg_trap. Both have Darwin
+/// numbers on x86_64, AArch64 has only mach_msg2_trap.
+fn isMachMessage2(regs: Registers) bool {
+    return arm or regs.orig_rax == machNumber(47);
+}
+
+/// mach_msg2_trap has eight arguments. Darwin x86_64 passes the last two on
+/// the user stack, after the return address.
+fn machMessageArguments(pid: linux.pid_t, regs: Registers) ?[8]usize {
+    if (arm) return regs.x[0..8].*;
+    var args: [8]usize = @splat(0);
+    args[0..6].* = syscallArguments(regs);
+    if (isMachMessage2(regs) and !readGuest(pid, regs.rsp +% @sizeOf(usize), std.mem.sliceAsBytes(args[6..8]))) return null;
+    return args;
+}
+
+fn beginMachReceive(pid: linux.pid_t, regs: *Registers, state: *TraceState, task_state: *TraceState, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, words: *[scratch_slots]u32, args: [8]usize, receive_size: u32) isize {
+    const msg2 = isMachMessage2(regs.*);
+    const name: u32 = @truncate(if (msg2) args[5] >> 32 else args[4]);
     const now = monotonicTicks();
-    const timeout: u64 = if (arm) @as(u32, @truncate(regs.x[7])) else @as(u32, @truncate(args[5]));
+    const timeout: u64 = if (msg2) @as(u32, @truncate(args[7])) else @as(u32, @truncate(args[5]));
     const deadline = if (args[1] & 0x100 != 0) now +| (timeout * std.time.ns_per_ms) else std.math.maxInt(u64);
     const trailer = mach.Trail.requested(args[1]) orelse return mach.invalid_data;
     var receive: MachReceive = .{
@@ -12802,19 +13010,20 @@ fn guestTaskInfo(pid: linux.pid_t, task: *const TraceState, message: *const [40]
 fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task_state: *TraceState, topology: cpu.Topology, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages, keychain_host: ?SecretService.Host, keychain_job: *KeychainJob) isize {
     const retry_deadline = state.mach_send_deadline;
     state.mach_send_deadline = null;
-    const args = syscallArguments(regs.*);
+    const msg2 = isMachMessage2(regs.*);
+    const args = machMessageArguments(pid, regs.*) orelse return mach.invalid_data;
     const address = args[0];
     const options = args[1];
-    const receive_size: u32 = if (arm) @truncate(regs.x[6]) else @truncate(args[3]);
+    const receive_size: u32 = if (msg2) @truncate(args[6]) else @truncate(args[3]);
     if (options & 3 == 2)
         return beginMachReceive(pid, regs, state, task_state, scratch_address, host_number, processes, wake_words, args, receive_size);
     if (options & 3 == 0) return mach.invalid_destination;
     var request_bytes: [40]u8 = undefined;
-    if (!arm and (args[2] < 24 or !readGuest(pid, address, request_bytes[0..24]))) return mach.invalid_data;
-    const sent_size = if (arm) args[2] >> 32 else args[2];
-    const destination: u32 = if (arm) @truncate(args[3]) else std.mem.readInt(u32, request_bytes[8..12], .little);
+    if (!msg2 and (args[2] < 24 or !readGuest(pid, address, request_bytes[0..24]))) return mach.invalid_data;
+    const sent_size = if (msg2) args[2] >> 32 else args[2];
+    const destination: u32 = if (msg2) @truncate(args[3]) else std.mem.readInt(u32, request_bytes[8..12], .little);
     if (destination == mach.host_port and task_state.host_port_refs == 0) return mach.invalid_destination;
-    const message_id = if (arm) args[4] >> 32 else std.mem.readInt(u32, request_bytes[20..24], .little);
+    const message_id = if (msg2) args[4] >> 32 else std.mem.readInt(u32, request_bytes[20..24], .little);
     const task_pid = state.thread_group orelse pid;
     if (destination == mach.bootstrap_port and options & 3 == 3)
         return bootstrapMessage(pid, task_pid, task_state, bootstrap, processes, @truncate(message_id), address, sent_size, receive_size, config_pid, notify_pid, keychain_host != null);
@@ -12858,7 +13067,7 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, ro
     }
     if (options & 3 == 1 or task_state.local_ports.contains(destination)) {
         if (sent_size < 24 or sent_size > 24 + mach.LocalMessage.payload_capacity) return mach.invalid_data;
-        const bits: u32 = if (arm) @truncate(args[2]) else std.mem.readInt(u32, request_bytes[0..4], .little);
+        const bits: u32 = if (msg2) @truncate(args[2]) else std.mem.readInt(u32, request_bytes[0..4], .little);
         const destination_right = task_state.local_ports.getPtr(destination) orelse return mach.invalid_destination;
         const disposition = bits & 0xff;
         const move_send = disposition == 17; // MOVE_SEND
@@ -12874,7 +13083,7 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, ro
             21 => 18, // MAKE_SEND_ONCE becomes PORT_SEND_ONCE
             else => return mach.invalid_data,
         };
-        const reply_target: u32 = if (local == 0) 0 else if (arm) @truncate(args[3] >> 32) else std.mem.readInt(u32, request_bytes[12..16], .little);
+        const reply_target: u32 = if (local == 0) 0 else if (msg2) @truncate(args[3] >> 32) else std.mem.readInt(u32, request_bytes[12..16], .little);
         const reply_identity = if (local != 0) blk: {
             const response_port = task_state.local_ports.getPtr(reply_target) orelse return mach.invalid_data;
             if (response_port.kind != .receive or response_port.semaphore_count != null) return mach.invalid_data;
@@ -12910,7 +13119,7 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, ro
         const bypass_limit = once or make_once;
         const limit = if (bypass_limit) mach.port_queue_limit_kernel else port.queue_limit;
         if (port.message_count >= limit) {
-            const timeout: u32 = @truncate(if (arm) regs.x[7] else args[5]);
+            const timeout: u32 = @truncate(if (msg2) args[7] else args[5]);
             const now = monotonicTicks();
             const deadline = retry_deadline orelse if (options & 0x10 != 0)
                 now +| (@as(u64, timeout) * std.time.ns_per_ms)

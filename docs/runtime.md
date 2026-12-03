@@ -2,9 +2,10 @@
 
 Brackish maps the Mach-O images using the host's runtime page size, creates a
 Darwin startup stack and commpage, and starts dyld at its `LC_UNIXTHREAD`
-entry. On AArch64 Linux with 16 KiB pages, the PureDarwin preview's zsh 5.9.1
-runs builtins and external utilities such as `ls`, both interactively and
-with `-c`. With a running container named `basic`:
+entry. On AArch64 Linux with 16 KiB pages and on x86_64 Linux, the
+PureDarwin preview's zsh 5.9.1 runs builtins and external utilities such as
+`ls`, both interactively and with `-c`. With a running container named
+`basic`:
 
 ```sh
 zig-out/bin/brackish exec basic /bin/zsh -fc 'print -r -- "$ZSH_VERSION"'
@@ -23,5 +24,9 @@ library mappings, including slices of universal Mach-O files. It also disables
 address authentication in the ARM64 guest child for compatibility with the
 current PureDarwin dyld build. Use trusted guest images since the child runs with the host user's
 privileges.
+
+On x86_64, the guest `rdtsc` and `rdtscp` instructions trap to Brackish. Brackish
+returns a counter from the host `CLOCK_MONOTONIC`, thus `mach_absolute_time`
+gives the same nanoseconds as the AArch64 Mach time trap.
 
 [PureDarwin target status](https://puredarwin.org/handbook/targets.html)

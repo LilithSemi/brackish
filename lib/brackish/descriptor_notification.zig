@@ -221,8 +221,7 @@ test "seccomp returns only the descriptor selected for the matching notification
     try std.testing.expect(worker.error_ok);
 }
 
-test "ARM64 ptrace syscall rewrite reaches the descriptor listener" {
-    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+test "ptrace syscall rewrite reaches the descriptor listener" {
     const descriptor_call = syscall_number;
     const cookie = 0x1729aabb;
     var handoff: [2]linux.fd_t = undefined;
@@ -267,9 +266,7 @@ test "ARM64 ptrace syscall rewrite reaches the descriptor listener" {
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ptrace(linux.PTRACE.SYSCALL, child, 0, 0, 0)));
     try std.testing.expectEqual(child_result, linux.waitpid(child, &status, 0));
     try std.testing.expectEqual(@as(i32, 0x857f), status);
-    var number: i32 = descriptor_call;
-    var registers: std.posix.iovec = .{ .base = @ptrCast(&number), .len = @sizeOf(i32) };
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ptrace(linux.PTRACE.SETREGSET, child, 0x404, @intFromPtr(&registers), 0)));
+    try rewriteSyscall(child, descriptor_call);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ptrace(linux.PTRACE.SYSCALL, child, 0, 0, 0)));
     var fixture = std.testing.tmpDir(.{});
     defer fixture.cleanup();
@@ -285,4 +282,21 @@ test "ARM64 ptrace syscall rewrite reaches the descriptor listener" {
     try std.testing.expectEqual(child_result, linux.waitpid(child, &status, 0));
     reaped = status & 0xff != 0x7f;
     try std.testing.expectEqual(@as(i32, 0), status);
+}
+
+/// Change the syscall number of a tracee at its syscall entry stop.
+fn rewriteSyscall(child: linux.pid_t, number: u32) !void {
+    if (@import("builtin").cpu.arch == .aarch64) {
+        var value: i32 = @intCast(number);
+        var iov: std.posix.iovec = .{ .base = @ptrCast(&value), .len = @sizeOf(i32) };
+        if (linux.errno(linux.ptrace(linux.PTRACE.SETREGSET, child, 0x404, @intFromPtr(&iov), 0)) != .SUCCESS) // NT_ARM_SYSTEM_CALL
+            return error.TraceFailed;
+        return;
+    }
+    // orig_rax is word 15 of the x86_64 NT_PRSTATUS register set.
+    var regs: [27]usize = undefined;
+    var iov: std.posix.iovec = .{ .base = @ptrCast(&regs), .len = @sizeOf(@TypeOf(regs)) };
+    if (linux.errno(linux.ptrace(linux.PTRACE.GETREGSET, child, 1, @intFromPtr(&iov), 0)) != .SUCCESS) return error.TraceFailed;
+    regs[15] = number;
+    if (linux.errno(linux.ptrace(linux.PTRACE.SETREGSET, child, 1, @intFromPtr(&iov), 0)) != .SUCCESS) return error.TraceFailed;
 }

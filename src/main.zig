@@ -4,6 +4,8 @@ const linux = std.os.linux;
 const guest_launch = @import("guest_launch.zig");
 
 pub fn main(init: std.process.Init) !u8 {
+    // A guest exec into this binary keeps the guest rdtsc trap.
+    brackish.enableTimestampCounter();
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     if (args.len != 0 and std.mem.eql(u8, args[0], brackish.exec_argv0))

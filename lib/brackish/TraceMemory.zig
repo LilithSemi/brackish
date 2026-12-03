@@ -33,7 +33,7 @@ pub fn deinit(self: TraceMemory) void {
 fn unmap(self: TraceMemory) void {
     _ = linux.munmap(@ptrFromInt(self.layout.scratch), scratchSize() * self.slots);
     _ = linux.munmap(@ptrFromInt(self.layout.wake), wakeSize(self.slots));
-    if (arm) _ = linux.munmap(@ptrFromInt(self.layout.restorer), scratchSize());
+    _ = linux.munmap(@ptrFromInt(self.layout.restorer), scratchSize());
 }
 
 pub fn scratchSize() usize {
@@ -54,15 +54,15 @@ pub fn map(slots: usize, layout: Layout, wake_fd: linux.fd_t) !Layout {
     errdefer _ = linux.munmap(@ptrFromInt(scratch), scratch_size);
     const wake = try mapRegion(layout.wake, wake_size, wake_fd);
     errdefer _ = linux.munmap(@ptrFromInt(wake), wake_size);
-    const restorer = if (arm) try mapRegion(layout.restorer, scratchSize(), -1) else 0;
-    errdefer if (arm) {
-        _ = linux.munmap(@ptrFromInt(restorer), scratchSize());
-    };
+    const restorer = try mapRegion(layout.restorer, scratchSize(), -1);
+    errdefer _ = linux.munmap(@ptrFromInt(restorer), scratchSize());
     if (arm) {
         @as(*u32, @ptrFromInt(restorer)).* = 0xd4200000; // brk #0
-        if (linux.errno(linux.mprotect(@ptrFromInt(restorer), scratchSize(), .{ .READ = true, .EXEC = true })) != .SUCCESS)
-            return error.GuestScratchUnavailable;
+    } else {
+        @as(*u8, @ptrFromInt(restorer)).* = 0xcc; // int3
     }
+    if (linux.errno(linux.mprotect(@ptrFromInt(restorer), scratchSize(), .{ .READ = true, .EXEC = true })) != .SUCCESS)
+        return error.GuestScratchUnavailable;
     return .{ .scratch = scratch, .wake = wake, .restorer = restorer };
 }
 

@@ -78,7 +78,7 @@ fn compress(abcd: *Lanes, e: *u32, block: *const [64]u8) void {
 }
 
 test "hardware SHA-1 matches the standard library at block and page boundaries" {
-    if (!available()) return error.SkipZigTest;
+    if (!supported_arch or !available()) return error.SkipZigTest;
     var input: [16 * 1024 + 1]u8 = undefined;
     var random = std.Random.DefaultPrng.init(42);
     random.random().bytes(&input);

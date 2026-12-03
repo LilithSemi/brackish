@@ -5,16 +5,28 @@ const arm = @import("builtin").cpu.arch == .aarch64;
 const base = if (arm) 0x0000000fffffc000 else 0x00007fffffe00000;
 const readonly_base = if (arm) 0x0000000fffff4000 else base;
 
-pub fn install(topology: @import("cpu.zig").Topology) !void {
+/// Stack bytes below the installer frame that the caller can still use.
+const live_stack_below = 64 * 1024;
+
+/// Map the Darwin commpage. The x86_64 commpage is near the top of the
+/// address space, where the host main stack can be. If `live_stack_top` is
+/// set, the caller does not return above it. Then the installer can replace
+/// stack pages that are above it or below the caller's live frames.
+pub fn install(topology: @import("cpu.zig").Topology, live_stack_top: ?usize) !void {
     const page_size = std.heap.pageSize();
     const start = std.mem.alignBackward(usize, readonly_base, page_size);
     const end = std.mem.alignForward(usize, base + 0x1000, page_size);
     const address: [*]u8 = @ptrFromInt(start);
-    const result = linux.mmap(address, end - start, .{ .READ = true, .WRITE = true }, .{
-        .TYPE = .PRIVATE,
-        .ANONYMOUS = true,
-        .FIXED_NOREPLACE = true,
-    }, -1, 0);
+    var flags: linux.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED_NOREPLACE = true };
+    var result = linux.mmap(address, end - start, .{ .READ = true, .WRITE = true }, flags, -1, 0);
+    if (linux.errno(result) == .EXIST) {
+        const top = live_stack_top orelse return error.CommpageAddressUnavailable;
+        const live_bottom = @frameAddress() -| live_stack_below;
+        if (start < top and end > live_bottom) return error.CommpageAddressUnavailable;
+        flags.FIXED_NOREPLACE = false;
+        flags.FIXED = true;
+        result = linux.mmap(address, end - start, .{ .READ = true, .WRITE = true }, flags, -1, 0);
+    }
     if (linux.errno(result) != .SUCCESS) return error.CommpageMapFailed;
     errdefer _ = linux.munmap(@ptrFromInt(result), end - start);
     if (result != start) return error.CommpageAddressUnavailable;
@@ -38,6 +50,10 @@ pub fn install(topology: @import("cpu.zig").Topology) !void {
     } else {
         standard[0x4d] = shift;
         standard[0x4e] = shift;
+        // Nanotime data: ns = (tsc * scale) >> 32. The tracer gives a TSC
+        // of two counts per CLOCK_MONOTONIC nanosecond.
+        std.mem.writeInt(u32, standard[0x58..][0..4], timestamp_scale, .little);
+        std.mem.writeInt(u32, standard[0x68..][0..4], 1, .little);
     }
     if (@import("process.zig").bootTimeMicros()) |boot_time| {
         if (boot_time > 0) {
@@ -50,4 +66,61 @@ pub fn install(topology: @import("cpu.zig").Topology) !void {
     }
     if (linux.errno(linux.mprotect(address, end - start, .{ .READ = true })) != .SUCCESS)
         return error.CommpageProtectFailed;
+    // Make rdtsc fault, so that the tracer can supply the guest timebase.
+    if (!arm and linux.errno(linux.prctl(pr_set_tsc, pr_tsc_sigsegv, 0, 0, 0)) != .SUCCESS)
+        return error.TimestampTrapFailed;
+}
+
+/// The rdtsc trap stays set after execve. Host code that a guest executes,
+/// such as the guest exec handoff, must enable rdtsc before it reads a clock.
+pub fn enableTimestampCounter() void {
+    if (!arm) _ = linux.prctl(pr_set_tsc, pr_tsc_enable, 0, 0, 0);
+}
+
+/// The emulated x86_64 TSC counts at this rate per nanosecond.
+pub const timestamp_counts_per_ns = 2;
+const timestamp_scale: u32 = (1 << 32) / timestamp_counts_per_ns;
+const pr_set_tsc = 26;
+const pr_tsc_enable = 1;
+const pr_tsc_sigsegv = 2;
+
+test "commpage replaces a stale mapping only outside the live stack and publishes the timebase" {
+    const page_size = std.heap.pageSize();
+    const start = std.mem.alignBackward(usize, readonly_base, page_size);
+    const end = std.mem.alignForward(usize, base + 0x1000, page_size);
+    // The stale mapping must not cover this test's own frames.
+    const frame = @frameAddress();
+    if (frame + 1024 * 1024 > start and frame < end + 1024 * 1024) return error.SkipZigTest;
+    const pid = linux.fork();
+    if (linux.errno(pid) != .SUCCESS) return error.ForkFailed;
+    if (pid == 0) {
+        const stale = linux.mmap(@ptrFromInt(start), end - start, .{ .READ = true, .WRITE = true }, .{
+            .TYPE = .PRIVATE,
+            .ANONYMOUS = true,
+            .FIXED = true,
+        }, -1, 0);
+        if (stale != start) linux.exit(1);
+        const topology: @import("cpu.zig").Topology = .{};
+        if (install(topology, null)) |_| linux.exit(2) else |err| if (err != error.CommpageAddressUnavailable) linux.exit(3);
+        // Live frames below the commpage extend up to a caller above it.
+        if (frame < start) {
+            if (install(topology, end)) |_| linux.exit(4) else |err| if (err != error.CommpageAddressUnavailable) linux.exit(5);
+        }
+        install(topology, start) catch linux.exit(6);
+        const version: *const u16 = @ptrFromInt(base + 0x1e);
+        if (version.* != (if (arm) 3 else 14)) linux.exit(7);
+        if (!arm) {
+            const scale: *const u32 = @ptrFromInt(base + 0x58);
+            const generation: *const u32 = @ptrFromInt(base + 0x68);
+            if (scale.* != 1 << 31 or generation.* != 1) linux.exit(8);
+            var mode: u32 = 0;
+            _ = linux.prctl(25, @intFromPtr(&mode), 0, 0, 0); // PR_GET_TSC
+            if (mode != pr_tsc_sigsegv) linux.exit(9);
+            enableTimestampCounter();
+        }
+        linux.exit(0);
+    }
+    var status: i32 = undefined;
+    while (linux.errno(linux.waitpid(@intCast(pid), &status, 0)) == .INTR) {}
+    try std.testing.expectEqual(@as(i32, 0), status);
 }

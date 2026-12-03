@@ -11,6 +11,7 @@ pub const Framebuffer = @import("brackish/Framebuffer.zig");
 pub const DesktopInput = @import("brackish/DesktopInput.zig");
 pub const exec_argv0 = @import("brackish/startup.zig").exec_argv0;
 pub const restoreExecTrace = @import("brackish/ExecHandoff.zig").restore;
+pub const enableTimestampCounter = @import("brackish/commpage.zig").enableTimestampCounter;
 
 test {
     std.testing.refAllDecls(AudioOutput);
@@ -19,6 +20,7 @@ test {
     _ = @import("brackish/tests.zig");
     _ = @import("brackish/startup.zig");
     _ = @import("brackish/trace.zig");
+    _ = @import("brackish/commpage.zig");
     _ = JobChannel;
     _ = @import("brackish/sandbox_profile.zig");
     _ = @import("brackish/descriptor_notification.zig");

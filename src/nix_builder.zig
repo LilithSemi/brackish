@@ -4,6 +4,11 @@ const brackish = @import("brackish");
 const guest_launch = @import("guest_launch.zig");
 const linux = std.os.linux;
 const Dir = std.Io.Dir;
+const darwin_system = switch (builtin.cpu.arch) {
+    .aarch64 => "aarch64-darwin",
+    .x86_64 => "x86_64-darwin",
+    else => @compileError("Brackish requires AArch64 or x86_64"),
+};
 
 const Request = struct {
     version: u32,
@@ -26,7 +31,7 @@ pub fn run(init: std.process.Init, root: [:0]const u8, json_path: [:0]const u8) 
     const json = try Dir.cwd().readFileAlloc(io, json_path, allocator, .limited(64 * 1024 * 1024));
     const request = try std.json.parseFromSliceLeaky(Request, allocator, json, .{ .ignore_unknown_fields = true });
     if (request.version != 1) return error.UnsupportedNixBuilderProtocol;
-    if (builtin.cpu.arch != .aarch64 or !std.mem.eql(u8, request.system, "aarch64-darwin"))
+    if (!std.mem.eql(u8, request.system, darwin_system))
         return error.UnsupportedNixBuilderSystem;
 
     for ([_][]const u8{ request.storeDir, request.realStoreDir, request.tmpDir, request.topTmpDir, request.tmpDirInSandbox, request.builder }) |path| {
