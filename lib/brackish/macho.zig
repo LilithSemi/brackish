@@ -221,7 +221,7 @@ fn translateArmTsdReads(seg: Segment, contents: []u8) !void {
         var i: usize = 0;
         while (i < code.len) : (i += 4) {
             const instruction = std.mem.readInt(u32, code[i..][0..4], .little);
-            if (translatedArmTsdRead(instruction)) |translated|
+            if (translatedArmInstruction(instruction)) |translated|
                 std.mem.writeInt(u32, code[i..][0..4], translated, .little);
         }
     }
@@ -245,4 +245,65 @@ fn threadEntry(command: []const u8) !usize {
 pub fn translatedArmTsdRead(instruction: u32) ?u32 {
     if (instruction & 0xffffffe0 != 0xd53bd060) return null;
     return 0xd53bd040 | (instruction & 31);
+}
+
+/// Return the replacement for a guest instruction the host cannot run as is, or null to keep it.
+pub fn translatedArmInstruction(instruction: u32) ?u32 {
+    if (translatedArmTsdRead(instruction)) |translated| return translated;
+    if (hostHasPointerAuthentication()) return null;
+    return loweredPointerAuthentication(instruction);
+}
+
+fn hostHasPointerAuthentication() bool {
+    const paca = 1 << 30; // HWCAP_PACA
+    return linux.getauxval(std.elf.AT.HWCAP) & paca != 0;
+}
+
+/// Lower pointer authentication on a CPU without it. Nothing signs, so every
+/// authentication succeeds and every authenticated branch is a plain branch.
+pub fn loweredPointerAuthentication(instruction: u32) ?u32 {
+    const nop = 0xd503201f;
+    // PACxx, AUTxx and XPACx with a register operand.
+    if (instruction & 0xffff0000 == 0xdac10000 and (instruction >> 10) & 0x3f <= 0x11) return nop;
+    // RETAA and RETAB.
+    if (instruction == 0xd65f0bff or instruction == 0xd65f0fff) return 0xd65f03c0;
+    // BRAA, BRAB, BRAAZ and BRABZ become BR with the same target register.
+    if (instruction & 0xfffff800 == 0xd71f0800 or instruction & 0xfffff81f == 0xd61f081f)
+        return 0xd61f0000 | (instruction & 0x3e0);
+    // BLRAA, BLRAB, BLRAAZ and BLRABZ become BLR.
+    if (instruction & 0xfffff800 == 0xd73f0800 or instruction & 0xfffff81f == 0xd63f081f)
+        return 0xd63f0000 | (instruction & 0x3e0);
+    // PACGA Xd becomes mov Xd, xzr.
+    if (instruction & 0xffe0fc00 == 0x9ac03000) return 0xaa1f03e0 | (instruction & 31);
+    return switch (instruction) {
+        // PACIA1716, PACIB1716, AUTIA1716, AUTIB1716, XPACLRI, and the SP and Z forms.
+        0xd503211f,
+        0xd503215f,
+        0xd503219f,
+        0xd50321df,
+        0xd50320ff,
+        0xd503231f,
+        0xd503233f,
+        0xd503235f,
+        0xd503237f,
+        0xd503239f,
+        0xd50323bf,
+        0xd50323df,
+        0xd50323ff,
+        => nop,
+        else => null,
+    };
+}
+
+test "pointer authentication lowers to plain instructions" {
+    try std.testing.expectEqual(@as(?u32, 0xd503201f), loweredPointerAuthentication(0xdac1016a)); // pacia x10, x11
+    try std.testing.expectEqual(@as(?u32, 0xd503201f), loweredPointerAuthentication(0xdac143e1)); // xpaci x1
+    try std.testing.expectEqual(@as(?u32, 0xd65f03c0), loweredPointerAuthentication(0xd65f0bff)); // retaa
+    try std.testing.expectEqual(@as(?u32, 0xd61f0100), loweredPointerAuthentication(0xd71f0909)); // braa x8, x9
+    try std.testing.expectEqual(@as(?u32, 0xd63f0100), loweredPointerAuthentication(0xd63f091f)); // blraaz x8
+    try std.testing.expectEqual(@as(?u32, 0xaa1f03e3), loweredPointerAuthentication(0x9ac23023)); // pacga x3, x1, x2
+    try std.testing.expectEqual(@as(?u32, 0xd503201f), loweredPointerAuthentication(0xd503233f)); // paciasp
+    try std.testing.expectEqual(@as(?u32, null), loweredPointerAuthentication(0xd65f03c0)); // ret
+    try std.testing.expectEqual(@as(?u32, null), loweredPointerAuthentication(0xd61f0100)); // br x8
+    try std.testing.expectEqual(@as(?u32, null), loweredPointerAuthentication(0xaa0103e0)); // mov x0, x1
 }

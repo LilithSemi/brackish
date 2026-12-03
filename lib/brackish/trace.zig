@@ -6845,7 +6845,7 @@ fn patchGuestTsd(pid: linux.pid_t, address: usize, length: usize) !void {
         if (!readGuest(pid, address + offset, code)) return error.GuestMappingUnreadable;
         var i: usize = 0;
         while (i < code.len) : (i += 4) {
-            const replacement = loader.translatedArmTsdRead(std.mem.readInt(u32, code[i..][0..4], .little)) orelse continue;
+            const replacement = loader.translatedArmInstruction(std.mem.readInt(u32, code[i..][0..4], .little)) orelse continue;
             const target = address + offset + i;
             const aligned = target & ~@as(usize, 7);
             var word: [8]u8 = undefined;

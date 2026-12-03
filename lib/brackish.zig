@@ -30,6 +30,7 @@ test {
     _ = @import("brackish/trace/sockets.zig");
     _ = @import("brackish/filesystem.zig");
     _ = @import("brackish/GuestPages.zig");
+    _ = @import("brackish/macho.zig");
     _ = @import("brackish/trace/pages.zig");
     _ = @import("brackish/commpage.zig");
     _ = JobChannel;
