@@ -546,6 +546,22 @@ pub const Statfs64 = extern struct {
         out.flags |= 0x4000; // MNT_ROOTFS
     }
 
+    /// Report the guest /dev directory as the devfs mount that XNU makes at boot.
+    pub fn setGuestDevices(out: *Statfs64, root: linux.fd_t, fd: linux.fd_t) void {
+        var devices: Stat64 = undefined;
+        var target: Stat64 = undefined;
+        if (linux.errno(devices.read(root, "dev", 0)) != .SUCCESS) return;
+        if (linux.errno(target.read(fd, "", linux.AT.EMPTY_PATH)) != .SUCCESS) return;
+        if (devices.dev != target.dev or devices.ino != target.ino) return;
+        out.fs_name = @splat(0);
+        out.mounted_on = @splat(0);
+        out.mounted_from = @splat(0);
+        @memcpy(out.fs_name[0.."devfs".len], "devfs");
+        @memcpy(out.mounted_on[0.."/dev".len], "/dev");
+        @memcpy(out.mounted_from[0.."devfs".len], "devfs");
+        out.flags &= ~@as(u32, 0x4000 | 0x1000); // MNT_ROOTFS, MNT_LOCAL
+    }
+
     pub fn read(out: *Statfs64, fd: linux.fd_t) usize {
         var host: LinuxStatfs = undefined;
         const result = host.read(fd);

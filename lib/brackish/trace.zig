@@ -379,11 +379,8 @@ pub fn bsdNumber(comptime ordinal: usize) usize {
     return if (arm) ordinal else 0x02000000 | ordinal;
 }
 
-fn outOfRangeBsdCall(number: usize) bool {
-    // The PureDarwin XNU syscall table ends at ordinal 557.
-    const last_bsd_syscall = bsdNumber(557);
-    const last_bsd_number = if (arm) std.math.maxInt(i32) else 0x02ffffff;
-    return number > last_bsd_syscall and number <= last_bsd_number;
+fn isMachTrap(number: usize) bool {
+    return if (arm) number > std.math.maxInt(isize) else number >> 24 == 1;
 }
 
 pub fn syscallError(err: linux.E) isize {
@@ -3125,6 +3122,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         host_number = @backingInt(linux.SYS.fcntl);
                     },
                     bsdNumber(443) => state.emulated_result = syscallError(.NOSYS),
+                    bsdNumber(286) => state.emulated_result = syscallError(.SRCH), // gettid: no thread has an assumed identity.
+                    bsdNumber(331) => state.emulated_result = 0, // __disable_threadsignal
                     bsdNumber(363), bsdNumber(369), bsdNumber(374) => kevent_call: {
                         const format: EventFormat = .fromSyscall(number);
                         const flags: u32 = if (state.event_batch) |batch| batch.flags else switch (format) {
@@ -4482,7 +4481,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         state.return_dirents = true;
                         host_number = @backingInt(linux.SYS.getdents64);
                     },
-                    bsdNumber(2) => {
+                    bsdNumber(2), bsdNumber(66) => {
                         if (taskHasMachMapping(&processes, state.thread_group orelse stopped_pid)) {
                             state.parked_memory_stop = .{ .status = raw_status, .kind = .fork };
                             parked_memory_stops += 1;
@@ -5722,12 +5721,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         }
                     }
                 }
-                // Linux may leave the first argument in x0 for a skipped syscall.
-                // Indirect Darwin syscall dispatch is unsupported. It must
-                // not return the requested syscall ordinal as a result.
-                if (host_number == -1 and state.emulated_result == null and
-                    (number == bsdNumber(0) or outOfRangeBsdCall(number)))
-                    state.emulated_result = syscallError(.NOSYS);
+                // Linux may leave the first argument in x0 for a skipped syscall,
+                // so a call without a handler must get the XNU result for an empty slot.
+                if (host_number == -1 and state.emulated_result == null and state.page_run == null) {
+                    kernel_log.print("brackish: unsupported guest syscall 0x{x} in pid {d}\n", .{ number, stopped_pid });
+                    state.emulated_result = if (isMachTrap(number)) 4 else syscallError(.NOSYS); // KERN_INVALID_ARGUMENT
+                }
                 if (arm) {
                     if (restore_entry_x0 or state.restore_args != null or state.vm_allocate != null) writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     // AArch64 snapshots the syscall number separately from x8.

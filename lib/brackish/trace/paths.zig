@@ -993,6 +993,7 @@ pub fn guestFstatfs(pid: linux.pid_t, root: linux.fd_t, input: usize, out: usize
     if (filesystem.descriptorPath(pid, fd, root, &guest_path)) |_| {
         stat.setGuestRoot();
     } else |_| {}
+    stat.setGuestDevices(root, @intCast(opened));
     return if (writeGuest(pid, out, std.mem.asBytes(&stat))) 0 else syscallError(.FAULT);
 }
 
@@ -1005,6 +1006,7 @@ pub fn guestStatfs(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, input: u
     const result = stat.read(fd);
     if (linux.errno(result) != .SUCCESS) return @bitCast(result);
     stat.setGuestRoot();
+    stat.setGuestDevices(root, fd);
     return if (writeGuest(pid, out, std.mem.asBytes(&stat))) 0 else syscallError(.FAULT);
 }
 
