@@ -138,11 +138,17 @@ fn mountNvidiaNode(dev: linux.fd_t, name: [:0]const u8, minor: u32) !void {
 }
 
 fn mountDeviceNode(directory: linux.fd_t, source: linux.fd_t, name: [:0]const u8) !void {
-    const created = linux.openat(directory, name, .{ .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    // A restarted instance keeps the placeholder from its last start in the upper directory.
+    var created = linux.openat(directory, name, .{ .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    const placeholder = linux.errno(created) == .EXIST;
+    if (placeholder) created = linux.openat(directory, name, .{ .NOFOLLOW = true, .CLOEXEC = true }, 0);
     if (linux.errno(created) != .SUCCESS) return error.DeviceNodeMountFailed;
     const destination: linux.fd_t = @intCast(created);
     defer _ = linux.close(destination);
-    errdefer _ = linux.unlinkat(directory, name, 0);
+    if (placeholder and fileType(destination) != linux.S.IFREG) return error.DeviceNodeMountFailed;
+    errdefer if (!placeholder) {
+        _ = linux.unlinkat(directory, name, 0);
+    };
     var source_buffer: [64]u8 = undefined;
     var target_buffer: [64]u8 = undefined;
     const from = try std.fmt.bufPrintSentinel(&source_buffer, "/proc/self/fd/{d}", .{source}, 0);
