@@ -113,5 +113,6 @@ pub fn mountHome(self: Account, root_fd: linux.fd_t) !void {
     var resolved: [linux.PATH_MAX]u8 = undefined;
     const length = linux.readlinkat(linux.AT.FDCWD, from, &resolved, resolved.len);
     if (linux.errno(length) != .SUCCESS or (length == 1 and resolved[0] == '/')) return error.HostHomeUnavailable;
-    if (linux.errno(linux.mount(from, to, null, linux.MS.BIND, 0)) != .SUCCESS) return error.GuestHomeMountFailed;
+    // Recursive, because a user namespace refuses a plain bind over locked submounts such as gvfs.
+    if (linux.errno(linux.mount(from, to, null, linux.MS.BIND | linux.MS.REC, 0)) != .SUCCESS) return error.GuestHomeMountFailed;
 }
