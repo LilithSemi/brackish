@@ -4,6 +4,8 @@
   rootfs,
 }:
 let
+  darwinArch = if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "x86_64";
+  darwinSystem = "${pkgs.stdenv.hostPlatform.parsed.cpu.name}-darwin";
   fixture =
     pkgs.runCommand "brackish-container-test-root"
       {
@@ -26,8 +28,8 @@ let
           for (;;) sleep(60);
         }
         SOURCE
-        clang --target=arm64-apple-macos26.5 -c init.c -o init.o
-        ld64.lld -arch arm64 -platform_version macos 26.5 26.5 -adhoc_codesign \
+        clang --target=${darwinArch}-apple-macos26.5 -c init.c -o init.o
+        ld64.lld -arch ${darwinArch} -platform_version macos 26.5 26.5 -adhoc_codesign \
           -syslibroot "$out" -L"$out/usr/lib" -lSystem -e _main -o "$out/sbin/launchd" init.o
       '';
 in
@@ -57,7 +59,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("mkdir -p /tmp/brackish-build/work /tmp/brackish-build/store")
     request = {
         "version": 1,
-        "system": "aarch64-darwin",
+        "system": "${darwinSystem}",
         "builder": "/bin/sh",
         "args": ["-c", 'test ! -f /brackish-test && echo built > "$out"'],
         "env": {"out": "/nix/store/brackish-vm-output"},

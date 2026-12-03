@@ -31,8 +31,10 @@ For Cocoa apps, build `puredarwin-cocoa-rootfs`. On ARM64 this adds
 PureDarwin's Argon desktop bundle, including AppKit, CoreGraphics, and its
 Wayland-backed `libWindowServer.dylib`. It also includes application
 frameworks such as AVFoundation and the versioned Foundation and AppKit
-paths used by Xcode-built apps. On x86_64 the Cocoa target uses the
-Wayland minimal tree.
+paths used by Xcode-built apps. On x86_64 the Wayland minimal tree
+already has AppKit, WindowServer, and the Argon session. The Cocoa target
+adds the audio services, the Swift runtime, the optional application
+frameworks, and a guest `ld`.
 
 ```sh
 nix build .#puredarwin-cocoa-rootfs --out-link result-cocoa
@@ -60,7 +62,7 @@ Service restarts preserve those files. Rebooting clears them with the rest of
 `/run`.
 
 The flake's Linux checks include a NixOS VM test for service startup and image
-management. The AArch64 Linux checks also exercise container lifecycle and overlay
-isolation with a small Darwin test root.
+management. They also exercise container lifecycle and overlay isolation with
+a small Darwin test root.
 The container check uses KVM. Builders that sandbox access to devices need
 `/dev/kvm` in `nix.settings.extra-sandbox-paths`.

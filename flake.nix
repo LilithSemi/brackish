@@ -193,6 +193,60 @@
                   install -Dm755 build-nix/tools/cctools/ld64-selfhost/ld "$out/usr/bin/ld"
                 '';
               });
+          pdX86 = puredarwin.legacyPackages.${system}.pd.x86_64;
+          x86GuestLinker =
+            (pdX86.cctools.override {
+              pname = "brackish-x86_64-guest-linker";
+              buildTargets = [ "ld64_selfhost" ];
+              installUserland = false;
+            }).overrideAttrs
+              (old: {
+                postInstall = (old.postInstall or "") + ''
+                  install -Dm755 build-nix/tools/cctools/ld64-selfhost/ld "$out/usr/bin/ld"
+                '';
+              });
+          # The x86_64 Wayland tree already has AppKit, WindowServer, the
+          # application frameworks and the Argon session.
+          x86CocoaPackages = [
+            x86GuestLinker
+            pdX86.vulkanLoader
+            pdX86.gluBuild
+            pdX86.applicationservices
+            pdX86.audiotoolbox
+            pdX86.coreaudiod
+            pdX86.swiftRuntime
+            pdX86.framework-compat
+            pdX86.clang
+          ]
+          ++ map (name: pdX86.${name}) (
+            builtins.filter (name: pdX86 ? ${name}) [
+              "swiftSupplemental"
+              "swiftFoundation"
+              "swiftFoundationOverlay"
+              "quartz"
+              "quicklookui"
+              "securityinterface"
+              "storekit"
+              "opendirectory"
+              "cryptotokenkit"
+              "network"
+              "libpmenergy"
+              "libsandbox"
+              "bzip2"
+              "libbz2Dylib"
+              "accelerate"
+              "coremediaio"
+              "corebluetooth"
+              "mediaaccessibility"
+              "corewlan"
+              "coreml"
+              "mslc-pd"
+              "pd-metal-surface"
+              "openal"
+              "certificates-bundle"
+              "quicklookthumbnailing"
+            ]
+          );
           cocoa =
             if arm then
               graphical.override (old: {
@@ -288,7 +342,9 @@
                   ];
               })
             else
-              graphical;
+              graphical.override (old: {
+                extraPackages = lib.unique (old.extraPackages ++ x86CocoaPackages);
+              });
           cocoaTree =
             if arm then
               cocoa.systemTree.overrideAttrs (old: {
@@ -381,8 +437,6 @@
             inherit pkgs;
             module = self.nixosModules.brackish;
           };
-        }
-        // lib.optionalAttrs (system == "aarch64-linux") {
           nixos-container = import ./nix/tests/container.nix {
             inherit pkgs;
             module = self.nixosModules.brackish;
