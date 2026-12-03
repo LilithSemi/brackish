@@ -10916,12 +10916,14 @@ fn completeSpawn(processes: *TraceProcesses, child: linux.pid_t, outcome: isize)
     child_state.spawn_parent = null;
     const parent_state = processes.getPtr(parent) orelse return;
     const spawn = if (parent_state.spawn) |*pending| pending else return;
-    if (spawn.child == null) {
+    // The parent's clone result is the child PID in the guest PID namespace.
+    // The tracer's PID for the child can be different.
+    const guest_child = spawn.child orelse {
         // The child can exec before the parent's clone syscall exit stop.
         spawn.outcome = outcome;
         return;
-    }
-    const result = spawnResult(parent, child, spawn.pid_address, outcome);
+    };
+    const result = spawnResult(parent, guest_child, spawn.pid_address, outcome);
     parent_state.spawn = null;
     var regs: Registers = undefined;
     readRegisters(parent, &regs) catch |err| return if (err == error.TraceeUnavailable) {} else err;
