@@ -415,6 +415,14 @@
           puredarwin-graphical-rootfs = withDarwinPaths graphical.systemTree;
           puredarwin-cocoa-rootfs = withDarwinPaths cocoaTree;
         }
+        # NVK for NVIDIA GPUs on the open kernel module, when the PureDarwin input has it.
+        // lib.optionalAttrs (arm && pdArm ? nvk-vulkan) {
+          puredarwin-nvk-rootfs = withDarwinPaths (
+            minimal.override (old: {
+              extraPackages = old.extraPackages ++ [ pdArm.nvk-vulkan ];
+            })
+          ).systemTree;
+        }
       );
 
       devShells = forAllSystems (
