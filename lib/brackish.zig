@@ -20,6 +20,14 @@ test {
     _ = @import("brackish/tests.zig");
     _ = @import("brackish/startup.zig");
     _ = @import("brackish/trace.zig");
+    _ = @import("brackish/trace/events.zig");
+    _ = @import("brackish/trace/gpu.zig");
+    _ = @import("brackish/trace/guest_memory.zig");
+    _ = @import("brackish/trace/iokit.zig");
+    _ = @import("brackish/trace/mach.zig");
+    _ = @import("brackish/trace/paths.zig");
+    _ = @import("brackish/trace/processes.zig");
+    _ = @import("brackish/trace/sockets.zig");
     _ = @import("brackish/filesystem.zig");
     _ = @import("brackish/GuestPages.zig");
     _ = @import("brackish/commpage.zig");
