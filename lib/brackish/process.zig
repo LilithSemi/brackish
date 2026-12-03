@@ -162,11 +162,19 @@ pub fn snapshot(session: linux.pid_t, selector: u32, flag: u32, output: []Entry)
 }
 
 pub fn snapshotView(session: linux.pid_t, isolated: bool, selector: u32, flag: u32, output: []Entry) usize {
+    return snapshotViewWithRoots(session, &.{}, isolated, selector, flag, output);
+}
+
+pub fn snapshotViewWithRoots(session: linux.pid_t, roots: []const linux.pid_t, isolated: bool, selector: u32, flag: u32, output: []Entry) usize {
     const boot_us = bootTimeMicros();
     const ticks_per_second = linux.getauxval(std.elf.AT.CLKTCK);
     var tasks: [256]SnapshotTask = undefined;
     tasks[0] = .{ .pid = session, .guest_parent = 0 };
     var pending: usize = 1;
+    for (roots[0..@min(roots.len, tasks.len - 1)]) |root| {
+        tasks[pending] = .{ .pid = root, .guest_parent = 0 };
+        pending += 1;
+    }
     var visited: usize = 0;
     var count: usize = 0;
     while (visited < pending and count < output.len) : (visited += 1) {
@@ -224,30 +232,36 @@ pub fn reenteredChild(session: linux.pid_t, launcher: linux.pid_t) ?linux.pid_t 
     return null;
 }
 
-pub fn arguments(session: linux.pid_t, pid: u32, output: *[argument_limit]u8) ?[]const u8 {
+pub fn arguments(session: linux.pid_t, tracer_session: linux.pid_t, roots: []const linux.pid_t, pid: u32, output: *[argument_limit]u8) ?[]const u8 {
     var entry: [1]Entry = undefined;
     var source = pid;
+    var path: [64]u8 = undefined;
+    var data: [argument_limit]u8 = undefined;
+    const exec_argv0 = @import("startup.zig").exec_argv0;
+    var bytes: []const u8 = undefined;
     while (true) {
-        if (snapshot(session, 1, source, &entry) != 1) return null;
+        if (snapshotViewWithRoots(session, roots, false, 1, source, &entry) != 1) return null;
+        const own_command = std.fmt.bufPrintSentinel(&path, "/proc/{d}/cmdline", .{source}, 0) catch unreachable;
+        if (readProc(own_command, &data)) |own_bytes| {
+            if (std.mem.startsWith(u8, own_bytes, exec_argv0 ++ "\x00")) {
+                bytes = own_bytes;
+                break;
+            }
+        }
         // Fork-only children inherit their executable and argument vector.
-        // An exec reentry has a separate launcher as its host parent.
-        if (entry[0].parent == 0 or entry[0].host_parent != entry[0].parent) break;
+        // A dedicated exec tracer can also hold the reentry arguments.
+        if (entry[0].parent == 0 or entry[0].host_parent != entry[0].parent) {
+            const launcher_command = std.fmt.bufPrintSentinel(&path, "/proc/{d}/cmdline", .{entry[0].host_parent}, 0) catch unreachable;
+            bytes = readProc(launcher_command, &data) orelse return null;
+            break;
+        }
         source = entry[0].parent;
     }
-    var path: [64]u8 = undefined;
-    const command = std.fmt.bufPrintSentinel(&path, "/proc/{d}/cmdline", .{entry[0].host_parent}, 0) catch unreachable;
-    var data: [argument_limit]u8 = undefined;
-    const bytes = readProc(command, &data) orelse return null;
     if (bytes.len == 0 or bytes[bytes.len - 1] != 0) return null;
     var fields = std.mem.splitScalar(u8, bytes, 0);
     const launcher = fields.next() orelse return null;
-    const reentry = std.mem.eql(u8, launcher, @import("startup.zig").exec_argv0);
-    if (!reentry) {
-        const operation = fields.next() orelse return null;
-        if (entry[0].host_parent != session) return null;
-        if (!std.mem.eql(u8, operation, "run") and !std.mem.eql(u8, operation, "window") and
-            !std.mem.eql(u8, operation, "desktop")) return null;
-    }
+    const reentry = std.mem.eql(u8, launcher, exec_argv0);
+    if (!reentry) return null;
     _ = fields.next() orelse return null; // Root descriptor or root path.
     const requested = fields.next() orelse "";
     const executable = if (!reentry and requested.len == 0) "/bin/sh" else requested;
@@ -259,7 +273,7 @@ pub fn arguments(session: linux.pid_t, pid: u32, output: *[argument_limit]u8) ?[
     // the encoded count to stop before the environment.
     const limit = if (reentry) blk: {
         const encoded_session = fields.next() orelse return null;
-        if ((std.fmt.parseInt(linux.pid_t, encoded_session, 10) catch return null) != session) return null;
+        if ((std.fmt.parseInt(linux.pid_t, encoded_session, 10) catch return null) != tracer_session) return null;
         _ = fields.next() orelse return null; // Working directory.
         const argc = std.fmt.parseInt(u32, fields.next() orelse return null, 10) catch return null;
         _ = fields.next() orelse return null; // Exec policy mask.

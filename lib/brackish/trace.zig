@@ -1,3 +1,4 @@
+const JobChannel = @import("JobChannel.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -1575,6 +1576,11 @@ fn socketSigpipeOption(pid: linux.pid_t, root: linux.fd_t, fd: linux.fd_t, get: 
     return 0;
 }
 
+const SocketLinger = extern struct {
+    enabled: i32,
+    duration: i32,
+};
+
 const DarwinTimeval = extern struct {
     sec: i64,
     usec: i32,
@@ -1801,7 +1807,61 @@ fn guestRenderDevices(root: linux.fd_t, devices: *[128]filesystem.RenderDevice) 
     return devices[0..count];
 }
 
-fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, processes: *const TraceProcesses, task: *const TraceState, number: usize, args: [6]usize, topology: cpu.Topology, gpu_devices: []const filesystem.RenderDevice) isize {
+const GuestKernelIdentity = struct {
+    hostname: [256]u8 = defaultString(256, sysctl.hostname),
+    product_version: [48]u8 = defaultString(48, sysctl.product_version),
+    release_type: [48]u8 = @splat(0),
+    product_version_written: bool = false,
+    release_type_written: bool = false,
+
+    fn defaultString(comptime size: usize, comptime initial: []const u8) [size]u8 {
+        var bytes: [size]u8 = @splat(0);
+        @memcpy(bytes[0..initial.len], initial);
+        return bytes;
+    }
+
+    fn access(self: *GuestKernelIdentity, pid: linux.pid_t, guest_init: bool, mib: [2]u32, args: [6]usize) ?isize {
+        const field = if (std.mem.eql(u32, &mib, &sysctl.hostname_oid))
+            self.hostname[0..]
+        else if (std.mem.eql(u32, &mib, &sysctl.product_version_oid))
+            self.product_version[0..]
+        else if (std.mem.eql(u32, &mib, &sysctl.release_type_oid))
+            self.release_type[0..]
+        else
+            return null;
+        const once = if (field.ptr == &self.product_version)
+            &self.product_version_written
+        else if (field.ptr == &self.release_type)
+            &self.release_type_written
+        else
+            null;
+        const old = std.mem.sliceTo(field, 0);
+        if (args[4] == 0 and args[5] == 0)
+            return copySysctlValue(pid, args[2], args[3], field[0 .. old.len + 1]);
+        if (once) |written| {
+            if (!guest_init or written.*) return syscallError(.PERM);
+        } else if (!guest_init and linux.geteuid() != 0) return syscallError(.PERM);
+
+        if (args[4] == 0) return syscallError(.FAULT);
+        if (args[5] > field.len) return syscallError(.INVAL);
+        var new: [256]u8 = undefined;
+        const input = new[0..args[5]];
+        if (input.len > 0 and !readGuest(pid, args[4], input)) return syscallError(.FAULT);
+        const value = if (input.len != 0 and input[input.len - 1] == 0) input[0 .. input.len - 1] else input;
+        if (value.len >= field.len or (once != null and value.len == 0) or std.mem.indexOfScalar(u8, value, 0) != null)
+            return syscallError(.INVAL);
+        if (args[2] != 0 or args[3] != 0) {
+            const result = copySysctlValue(pid, args[2], args[3], field[0 .. old.len + 1]);
+            if (result != 0) return result;
+        }
+        @memcpy(field[0..value.len], value);
+        field[value.len] = 0;
+        if (once) |written| written.* = true;
+        return 0;
+    }
+};
+
+fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, tracer_session: linux.pid_t, processes: *const TraceProcesses, task: *const TraceState, number: usize, args: [6]usize, topology: cpu.Topology, gpu_devices: []const filesystem.RenderDevice, identity: *GuestKernelIdentity) isize {
     if (number == bsdNumber(202) and args[1] == 2 and args[5] != 0) {
         var mib: [2]u32 = undefined;
         if (!readGuest(pid, args[0], std.mem.asBytes(&mib))) return syscallError(.FAULT);
@@ -1814,7 +1874,8 @@ fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, processes: *const TracePr
             return copySysctlValue(pid, args[2], args[3], std.mem.asBytes(&resolved));
         }
     }
-    if (args[4] != 0 or args[5] != 0) return syscallError(.PERM);
+    const writing = args[4] != 0 or args[5] != 0;
+    if (writing and number == bsdNumber(202) and args[1] != 2) return syscallError(.PERM);
     if (number == bsdNumber(202) and args[1] == 6) {
         var mib: [6]u32 = undefined;
         if (!readGuest(pid, args[0], std.mem.asBytes(&mib))) return syscallError(.FAULT);
@@ -1839,12 +1900,13 @@ fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, processes: *const TracePr
             const value = sysctl.numeric(sysctl.proc_cputype_oid, topology, &storage).?;
             return copySysctlValue(pid, args[2], args[3], value);
         }
+        var job_pids: [255]linux.pid_t = undefined;
         if (components.len == 4 and mib[0] == 1 and mib[1] == 14)
-            return guestProcessList(pid, session, task.namespace_pid != null, mib[2], mib[3], args[2], args[3]);
+            return guestProcessList(pid, session, jobSnapshotRoots(processes, task, &job_pids), task.namespace_pid != null, mib[2], mib[3], args[2], args[3]);
         if (components.len == 3 and mib[0] == 1 and mib[1] == 49) { // KERN_PROCARGS2
             var buffer: [guest_process.argument_limit]u8 = undefined;
             const target = resolveGuestPid(processes, task, mib[2]) orelse return syscallError(.SRCH);
-            const value = guest_process.arguments(session, @intCast(target), &buffer) orelse return syscallError(.SRCH);
+            const value = guest_process.arguments(session, tracer_session, jobSnapshotRoots(processes, task, &job_pids), @intCast(target), &buffer) orelse return syscallError(.SRCH);
             return copySysctlValue(pid, args[2], args[3], value);
         }
         if (mib[0] == 0) {
@@ -1864,6 +1926,8 @@ fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, processes: *const TracePr
         if (!readGuest(pid, args[0], bytes)) return syscallError(.FAULT);
         break :blk sysctl.nameToMib(std.mem.trimEnd(u8, bytes, "\x00"), gpu_devices.len != 0) orelse return syscallError(.NOENT);
     };
+    if (identity.access(pid, task.guest_init, mib, args)) |result| return result;
+    if (writing) return syscallError(.PERM);
     var dri_storage: sysctl.DriStorage = undefined;
     const value = sysctl.dri(mib, gpu_devices, &dri_storage) orelse sysctl.numeric(mib, topology, &storage) orelse return syscallError(.NOENT);
     return copySysctlValue(pid, args[2], args[3], value);
@@ -2904,6 +2968,7 @@ const TraceState = struct {
     return_peer_credentials: bool = false,
     return_socket_error: bool = false,
     return_socket_timeout: ?u32 = null,
+    return_socket_linger_ticks: ?u32 = null,
     socket_interface: ?union(enum) { set, get: u32 } = null,
     return_pending_signals: bool = false,
     return_waited_signal: bool = false,
@@ -2939,7 +3004,13 @@ const TraceState = struct {
     return_dup_target: ?u32 = null,
     vm_cursor: usize = 0x400000000,
     forking: bool = false,
-    spawn: ?struct { plan: SpawnPlan, pid_address: usize } = null,
+    spawn: ?struct {
+        plan: SpawnPlan,
+        pid_address: usize,
+        child: ?linux.pid_t = null,
+        outcome: ?isize = null,
+    } = null,
+    spawn_parent: ?linux.pid_t = null,
     spawned_exec: ?SpawnPlan = null,
     spawned_exec_step: usize = 0,
     spawned_open: ?struct { fd: usize, target: usize, closing: bool = false } = null,
@@ -2947,6 +3018,7 @@ const TraceState = struct {
     newborn: bool = false,
     host_exec: bool = false,
     writing_kernel_log: bool = false,
+    job_client: ?linux.fd_t = null,
     loader_exec: ?union(enum) {
         starting,
         waiting: memory_backing.Rendezvous,
@@ -2966,7 +3038,7 @@ const PthreadStart = struct {
     worker_idle: bool = false,
 };
 
-const SlotMask = u256;
+const SlotMask = @Int(.unsigned, TraceMemory.max_slots);
 const scratch_slots = @bitSizeOf(SlotMask);
 
 fn slotBit(slot: usize) SlotMask {
@@ -3521,6 +3593,20 @@ fn updateUserEvent(source: *EventSource, change: DarwinEvent) isize {
     return 0;
 }
 
+// Daemon exec processes are siblings of launchd in the host process tree.
+fn jobSnapshotRoots(processes: *const TraceProcesses, caller: *const TraceState, storage: []linux.pid_t) []const linux.pid_t {
+    if (caller.namespace_pid == null) return storage[0..0];
+    var count: usize = 0;
+    var tasks = processes.iterator();
+    while (count < storage.len) {
+        const entry = tasks.next() orelse break;
+        if (entry.value_ptr.job_client == null or entry.value_ptr.namespace_pid == null) continue;
+        storage[count] = entry.key_ptr.*;
+        count += 1;
+    }
+    return storage[0..count];
+}
+
 fn resolveGuestPid(processes: *const TraceProcesses, caller: *const TraceState, ident: usize) ?linux.pid_t {
     const requested = std.math.cast(linux.pid_t, ident) orelse return null;
     if (requested <= 0) return null;
@@ -3542,7 +3628,7 @@ fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, s
             break;
         }
     }
-    if (change.flags == 2) {
+    if (change.flags & ~@as(u16, 0x20) == 2) { // EV_DELETE may also carry EV_CLEAR.
         EventSource.remove(sources, existing orelse return syscallError(.NOENT));
         return 0;
     }
@@ -3552,7 +3638,8 @@ fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, s
     const signal_event = change.filter == EventSource.signal_filter;
     const vnode = change.filter == EventSource.vnode_filter;
     const mach_event = change.filter == EventSource.mach_filter;
-    const allowed_flags: u16 = if (process_exit or user or signal_event or vnode or mach_event) 0x35 else 0x15;
+    // Timer readiness is cleared by reading the timerfd.
+    const allowed_flags: u16 = 0x35;
     if (change.flags & ~allowed_flags != 0) return syscallError(.NOSYS);
     if (user and existing != null) return updateUserEvent(&sources.items[existing.?], change);
     if (change.flags & 1 == 0) return syscallError(if (user) .NOENT else .NOSYS);
@@ -3621,7 +3708,7 @@ fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, s
         const updated = updateUserEvent(&source, change);
         if (updated != 0) return updated;
     }
-    if (mach_event and pendingMachMember(task, @intCast(change.ident)) != null)
+    if (mach_event and pendingMachMember(task, @intCast(change.ident), false) != null)
         _ = triggerEventSource(descriptor);
     if (lifecycle and source.exit_status != null)
         _ = triggerEventSource(descriptor);
@@ -3818,7 +3905,7 @@ fn finishEvents(pid: linux.pid_t, process: linux.pid_t, scratch: usize, ready: u
                     var count_pending: u64 = undefined;
                     _ = linux.read(descriptor, std.mem.asBytes(&count_pending), @sizeOf(u64));
                     const name: u32 = @intCast(source.ident);
-                    const member = pendingMachMember(task, name) orelse break;
+                    const member = pendingMachMember(task, name, false) orelse break;
                     event.data = member;
                     if (source.mach_options & 2 != 0) {
                         const options = source.mach_options;
@@ -3842,7 +3929,7 @@ fn finishEvents(pid: linux.pid_t, process: linux.pid_t, scratch: usize, ready: u
                     }
                     if (source.clear) {
                         event.flags |= 0x20; // EV_CLEAR.
-                    } else if (pendingMachMember(task, name) != null) {
+                    } else if (pendingMachMember(task, name, false) != null) {
                         _ = triggerEventSource(descriptor);
                     }
                 } else if (source.process_generation != null) {
@@ -4014,6 +4101,7 @@ fn prepareSocketAddress(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, arg
         state.connecting_session_socket = std.mem.eql(u8, socket_name, overlay.guest_wayland_name) or
             (if (wayland_number) |index| index < 32 else false) or
             std.mem.eql(u8, relative_path, "var/run/mDNSResponder") or
+            std.mem.eql(u8, relative_path, "private/var/run/mDNSResponder") or
             std.mem.eql(u8, relative_path, "var/tmp/launchd/sock");
     }
     if (binding) {
@@ -4842,7 +4930,7 @@ fn drainWorkloop(pid: linux.pid_t, process: linux.pid_t, servicing_port: u32, ta
             if (event.flags & 0x80 != 0) source.enabled = false;
         } else {
             const name: u32 = @intCast(event.ident);
-            event.data = pendingMachMember(task, name) orelse continue;
+            event.data = pendingMachMember(task, name, false) orelse continue;
             if (event.flags & 0x80 != 0) source.enabled = false;
         }
         if (!writeGuest(pid, args[3] +% count * @sizeOf(DarwinEventQos), std.mem.asBytes(&event))) return syscallError(.FAULT);
@@ -4951,20 +5039,14 @@ fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch_slo
                     ready = event;
                     break;
                 }
-                var ports = group.local_ports.iterator();
-                while (ports.next()) |port| {
-                    if (!portMatches(group, name, port.key_ptr.*)) continue;
-                    updateMachTimer(port.value_ptr, monotonicTicks());
-                    if (port.value_ptr.message_count == 0 and !port.value_ptr.timer_pending) continue;
-                    var event = source.event;
-                    event.flags &= 0x1a0;
-                    event.data = port.key_ptr.*;
-                    if (event.flags & 0x80 != 0) source.enabled = false;
-                    workloop_id = source.id;
-                    ready = event;
-                    break;
-                }
-                if (ready != null) break;
+                const member = pendingMachMember(group, name, true) orelse continue;
+                var event = source.event;
+                event.flags &= 0x1a0;
+                event.data = member;
+                if (event.flags & 0x80 != 0) source.enabled = false;
+                workloop_id = source.id;
+                ready = event;
+                break;
             }
         };
         if (ready != null or !group.workqueue.hasSources()) {
@@ -5000,16 +5082,21 @@ const TraceStopNotification = struct {
         _ = linux.sigprocmask(linux.SIG.SETMASK, &self.previous, null);
     }
 
-    fn waitForStop(self: TraceStopNotification, interval: *linux.timespec) void {
-        var fds = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
-        if (linux.ppoll(&fds, fds.len, interval, null) == 1) {
+    fn waitForStop(self: TraceStopNotification, interval: *linux.timespec, jobs: ?linux.fd_t) bool {
+        var fds = [_]linux.pollfd{
+            .{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = jobs orelse -1, .events = linux.POLL.IN, .revents = 0 },
+        };
+        if (linux.errno(linux.ppoll(&fds, fds.len, interval, null)) != .SUCCESS) return false;
+        if (fds[0].revents & linux.POLL.IN != 0) {
             var event: linux.signalfd_siginfo = undefined;
             _ = linux.read(self.fd, @ptrCast(&event), @sizeOf(linux.signalfd_siginfo));
         }
+        return fds[1].revents != 0;
     }
 };
 
-fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, stops_since_scan: *u8) !?linux.pid_t {
+fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, jobs: ?linux.fd_t, stops_since_scan: *u8) !?linux.pid_t {
     // __WALL includes ptrace stops. __WNOTHREAD keeps the wait local to
     // this host thread when the library is used concurrently.
     // While an event worker is parked at syscall exit, check its event sources
@@ -5031,13 +5118,24 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
         }
         stops_since_scan.* = 0;
         const parked = try serviceWorkqueueSources(processes, mach_words);
-        const result = linux.waitpid(-1, status, trace_wait_flags | @as(u32, if (parked or deadline != null) 1 else 0));
+        const result = linux.waitpid(-1, status, trace_wait_flags | @as(u32, if (parked or deadline != null or jobs != null) 1 else 0));
         switch (linux.errno(result)) {
             .SUCCESS => {
                 if (result != 0) return @intCast(result);
-                if (deadline) |until| if (monotonicTicks() >= until) return null;
-                var interval: linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
-                if (notification) |stop| stop.waitForStop(&interval) else _ = linux.nanosleep(&interval, null);
+                // Keep a fallback for SIGCHLD delivered to an I/O thread.
+                var delay: u64 = if (parked or notification == null) std.time.ns_per_ms else 50 * std.time.ns_per_ms;
+                if (deadline) |until| {
+                    const now = monotonicTicks();
+                    if (now >= until) return null;
+                    delay = @min(delay, until - now);
+                }
+                var interval: linux.timespec = .{ .sec = 0, .nsec = @intCast(delay) };
+                if (notification) |stop| {
+                    if (stop.waitForStop(&interval, jobs)) return null;
+                } else if (jobs) |fd| {
+                    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+                    if (linux.ppoll(&fds, fds.len, &interval, null) == 1) return null;
+                } else _ = linux.nanosleep(&interval, null);
             },
             .INTR => continue,
             else => return error.WaitFailed,
@@ -5109,47 +5207,84 @@ fn serviceForTask(services: []const ?GuestService, task: linux.pid_t) ?GuestServ
 }
 
 fn startGuestService(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t, path: [:0]const u8, name: []const u8, arguments: []const [*:0]const u8) ?GuestService {
-    if (linux.errno(linux.faccessat(root, path[1..], linux.X_OK, 0)) != .SUCCESS) return null;
+    if (linux.errno(linux.faccessat(root, path[1..], linux.X_OK, 0)) != .SUCCESS or arguments.len > 2) return null;
+    var argv: [3][*:0]const u8 = undefined;
+    argv[0] = path.ptr;
+    @memcpy(argv[1..][0..arguments.len], arguments);
+    var log: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&log, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return null;
+    defer _ = linux.close(log[1]);
+    const pid = startTracedLoader(root, session, wake_fd, argv[0 .. 1 + arguments.len], .{ null, log[1], log[1] }, null, null, null, false) catch {
+        _ = linux.close(log[0]);
+        return null;
+    };
+    return .{ .pid = pid, .log = log[0], .name = name };
+}
+
+/// Start a native loader stopped under this tracer. The caller registers the
+/// task before continuing the trace loop, so it shares the Mach registry.
+fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t, arguments: []const [*:0]const u8, stdio: [3]?linux.fd_t, close_in_child: ?linux.fd_t, term_env: ?[*:0]const u8, wayland: ?linux.fd_t, desktop: bool) !linux.pid_t {
     var root_buffer: [16]u8 = undefined;
     var session_buffer: [16]u8 = undefined;
-    const root_arg = std.fmt.bufPrintSentinel(&root_buffer, "{d}", .{root}, 0) catch return null;
-    const session_arg = std.fmt.bufPrintSentinel(&session_buffer, "{d}", .{session}, 0) catch return null;
-    var argc_buffer: [8]u8 = undefined;
-    const argc = std.fmt.bufPrintSentinel(&argc_buffer, "{d}", .{arguments.len + 1}, 0) catch return null;
-    var argv: [16:null]?[*:0]const u8 = @splat(null);
-    argv[0..10].* = .{
-        @import("startup.zig").exec_argv0, root_arg.ptr, path.ptr, session_arg.ptr, "/",
-        argc.ptr,                          "0",          "",       "",              path.ptr,
+    const root_arg = try std.fmt.bufPrintSentinel(&root_buffer, "{d}", .{root}, 0);
+    const session_arg = try std.fmt.bufPrintSentinel(&session_buffer, "{d}", .{session}, 0);
+    var argc_buffer: [16]u8 = undefined;
+    const argc = try std.fmt.bufPrintSentinel(&argc_buffer, "{d}", .{arguments.len}, 0);
+    const max_arguments = 1024;
+    if (arguments.len == 0 or arguments.len > max_arguments) return error.InvalidGuestArguments;
+    var argv: [9 + max_arguments + 6 + 1]?[*:0]const u8 = undefined;
+    argv[0..9].* = .{
+        @import("startup.zig").exec_argv0, root_arg.ptr, arguments[0], session_arg.ptr, "/",
+        argc.ptr,                          "0",          "",           "",
     };
-    if (arguments.len > 2) return null;
-    @memcpy(argv[10..][0..arguments.len], arguments);
-    argv[10 + arguments.len ..][0..4].* = .{
-        "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "TMPDIR=/tmp", "USER=root",
+    @memcpy(argv[9..][0..arguments.len], arguments);
+    argv[9 + arguments.len ..][0..5].* = .{
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "TMPDIR=/tmp", "USER=root", null,
     };
-    var gate: [2]linux.fd_t = undefined;
-    if (linux.errno(linux.pipe2(&gate, .{ .CLOEXEC = true })) != .SUCCESS) return null;
-    var log: [2]linux.fd_t = undefined;
-    if (linux.errno(linux.pipe2(&log, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) {
-        _ = linux.close(gate[0]);
-        _ = linux.close(gate[1]);
-        return null;
+    var environment_end = 9 + arguments.len + 4;
+    if (term_env) |term| {
+        argv[environment_end] = term;
+        environment_end += 1;
+        argv[environment_end] = null;
     }
-    var started = false;
-    defer if (!started) {
-        _ = linux.close(log[0]);
-    };
+    var gate: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&gate, .{ .CLOEXEC = true })) != .SUCCESS) return error.GuestStartupFailed;
     const child = linux.fork();
     if (child == 0) {
         _ = linux.close(gate[1]);
         _ = linux.close(wake_fd);
-        _ = linux.close(log[0]);
-        const output = linux.fcntl(log[1], linux.F.DUPFD_CLOEXEC, 3);
-        if (linux.errno(output) != .SUCCESS) linux.exit(125);
-        _ = linux.close(log[1]);
-        if (linux.errno(linux.dup2(@intCast(output), 1)) != .SUCCESS or
-            linux.errno(linux.dup2(@intCast(output), 2)) != .SUCCESS)
+        if (close_in_child) |fd| {
+            _ = linux.close(fd);
+            var signals = linux.sigemptyset();
+            linux.sigaddset(&signals, .CHLD);
+            if (linux.errno(linux.sigprocmask(linux.SIG.UNBLOCK, &signals, null)) != .SUCCESS)
+                linux.exit(125);
+        }
+        // Stage descriptors above stderr before changing any standard slot.
+        var copies: [3]?linux.fd_t = @splat(null);
+        for (stdio, 0..) |item, index| {
+            const fd = item orelse continue;
+            const copy = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
+            if (linux.errno(copy) != .SUCCESS) linux.exit(125);
+            copies[index] = @intCast(copy);
+        }
+        for (copies, 0..) |item, index| {
+            const fd = item orelse continue;
+            if (linux.errno(linux.dup2(fd, @intCast(index))) != .SUCCESS) linux.exit(125);
+            _ = linux.close(fd);
+        }
+        if ((desktop or term_env != null) and linux.errno(linux.setsid()) != .SUCCESS)
             linux.exit(125);
-        _ = linux.close(@intCast(output));
+        if (term_env != null and linux.errno(linux.ioctl(0, linux.T.IOCSCTTY, 0)) != .SUCCESS)
+            linux.exit(125);
+        var wayland_buffer: [32]u8 = undefined;
+        if (wayland) |fd| {
+            const inherited = linux.fcntl(fd, linux.F.DUPFD, 3);
+            if (linux.errno(inherited) != .SUCCESS) linux.exit(125);
+            const entry = std.fmt.bufPrintSentinel(&wayland_buffer, "WAYLAND_SOCKET={d}", .{inherited}, 0) catch unreachable;
+            argv[environment_end] = entry.ptr;
+            argv[environment_end + 1] = null;
+        }
         var byte: u8 = undefined;
         var ready: usize = undefined;
         while (true) {
@@ -5159,24 +5294,158 @@ fn startGuestService(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t
         _ = linux.close(gate[0]);
         if (ready != 0 or linux.errno(linux.fcntl(root, linux.F.SETFD, 0)) != .SUCCESS) linux.exit(125);
         if (arm and !installArmArgumentFilter()) linux.exit(125);
-        _ = linux.execve("/proc/self/exe", &argv, &.{null});
+        _ = linux.execve("/proc/self/exe", @ptrCast(&argv), &.{null});
         linux.exit(125);
     }
     _ = linux.close(gate[0]);
-    _ = linux.close(log[1]);
     if (linux.errno(child) != .SUCCESS) {
         _ = linux.close(gate[1]);
-        return null;
+        return error.GuestForkFailed;
     }
     const pid: linux.pid_t = @intCast(child);
     const attached = request(ptrace.SEIZE, pid, 0, trace_options);
     _ = linux.close(gate[1]);
-    attached catch {
+    attached catch |err| {
         killAndReap(pid);
-        return null;
+        return err;
     };
-    started = true;
-    return .{ .pid = pid, .log = log[0], .name = name };
+    return pid;
+}
+
+const DesktopJob = struct {
+    pid: linux.pid_t,
+    display: Framebuffer.Session,
+
+    fn deinit(self: DesktopJob) void {
+        _ = linux.close(self.display.fd);
+        _ = linux.close(self.display.present_fd.?);
+        if (self.display.flip_queue) |queue| _ = linux.munmap(@ptrCast(queue), @sizeOf(Framebuffer.FlipQueue));
+        if (self.display.flip_event_fd) |event| _ = linux.close(event);
+        if (self.display.flip_buffers) |pair| pair.deinit();
+    }
+};
+
+fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob) bool {
+    var buffer: [JobChannel.max_payload]u8 = undefined;
+    const received = JobChannel.receive(channel, &buffer) catch |err| return err == error.InvalidJobRequest;
+    const job = received orelse return true;
+    if (job.files().len != 4 and job.files().len != 5 and job.files().len != 7 and job.files().len != 11) {
+        if (job.files().len >= 4) JobChannel.reply(job.descriptors[3], "EInvalidJobRequest");
+        job.deinit();
+        return true;
+    }
+    defer for (job.files(), 0..) |fd, index| {
+        if (index != 3) _ = linux.close(fd);
+    };
+    const client = job.descriptors[3];
+    startJob(job, root, session, wake, main, joined, processes, generation, desktop) catch |err| {
+        defer _ = linux.close(client);
+        var failure: [128]u8 = undefined;
+        const message = std.fmt.bufPrint(&failure, "E{s}", .{@errorName(err)}) catch "EGuestJobFailed";
+        JobChannel.reply(client, message);
+        return true;
+    };
+    if (job.files().len >= 7) JobChannel.reply(client, "R");
+    return true;
+}
+
+fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob) !void {
+    var argv: [JobChannel.max_arguments][*:0]const u8 = undefined;
+    var payload = job.payload;
+    const term_env: ?[*:0]const u8 = if (std.mem.startsWith(u8, payload, "TERM=")) blk: {
+        const end = std.mem.indexOfScalar(u8, payload, 0) orelse return error.InvalidJobRequest;
+        if (end > 256) return error.InvalidJobRequest;
+        const term = payload[0..end :0].ptr;
+        payload = payload[end + 1 ..];
+        break :blk term;
+    } else null;
+    var display: ?Framebuffer.Session = null;
+    errdefer if (display) |value| (DesktopJob{ .pid = 0, .display = value }).deinit();
+    if (job.files().len >= 7) {
+        if (desktop.* != null) return error.DesktopAlreadyAttached;
+        const end = std.mem.indexOfScalar(u8, payload, 0) orelse return error.InvalidJobRequest;
+        const prefix = "DESKTOP=";
+        if (!std.mem.startsWith(u8, payload[0..end], prefix)) return error.InvalidJobRequest;
+        const dimensions = payload[prefix.len..end];
+        const comma = std.mem.indexOfScalar(u8, dimensions, ',') orelse return error.InvalidJobRequest;
+        const width = try std.fmt.parseInt(u32, dimensions[0..comma], 10);
+        const height_pitch = dimensions[comma + 1 ..];
+        const second_comma = std.mem.indexOfScalar(u8, height_pitch, ',') orelse height_pitch.len;
+        const height = try std.fmt.parseInt(u32, height_pitch[0..second_comma], 10);
+        const pitch = if (second_comma < height_pitch.len)
+            try std.fmt.parseInt(u32, height_pitch[second_comma + 1 ..], 10)
+        else
+            0;
+        if (width == 0 or height == 0 or @as(u128, width) * 4 * height > std.math.maxInt(u32))
+            return error.InvalidFramebufferGeometry;
+        if (job.files().len == 11 and pitch < @as(u64, width) * 4) return error.InvalidFramebufferGeometry;
+        var direct_fds: [3]linux.fd_t = @splat(-1);
+        errdefer for (direct_fds) |fd| {
+            if (fd >= 0) _ = linux.close(fd);
+        };
+        var flip_queue: ?*Framebuffer.FlipQueue = null;
+        if (job.files().len == 11) {
+            for (&direct_fds, job.descriptors[8..11]) |*output, source| {
+                const fd = linux.fcntl(source, linux.F.DUPFD_CLOEXEC, 3);
+                if (linux.errno(fd) != .SUCCESS) return error.InvalidJobRequest;
+                output.* = @intCast(fd);
+            }
+            var stat: linux.Statx = undefined;
+            if (linux.errno(linux.statx(job.descriptors[7], "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &stat)) != .SUCCESS or
+                stat.size < @sizeOf(Framebuffer.FlipQueue)) return error.InvalidJobRequest;
+            const addr = linux.mmap(null, @sizeOf(Framebuffer.FlipQueue), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, job.descriptors[7], 0);
+            if (linux.errno(addr) != .SUCCESS) return error.InvalidJobRequest;
+            flip_queue = @ptrFromInt(addr);
+        }
+        errdefer if (flip_queue) |queue| {
+            _ = linux.munmap(@ptrCast(queue), @sizeOf(Framebuffer.FlipQueue));
+        };
+        const buffer_fd = linux.fcntl(job.descriptors[5], linux.F.DUPFD_CLOEXEC, 3);
+        if (linux.errno(buffer_fd) != .SUCCESS) return error.InvalidJobRequest;
+        errdefer _ = linux.close(@intCast(buffer_fd));
+        const present_fd = linux.fcntl(job.descriptors[6], linux.F.DUPFD_CLOEXEC, 3);
+        if (linux.errno(present_fd) != .SUCCESS) return error.InvalidJobRequest;
+        display = .{
+            .fd = @intCast(buffer_fd),
+            .geometry = .{ .width = width, .height = height },
+            .present_fd = @intCast(present_fd),
+            .flip_queue = flip_queue,
+            .flip_event_fd = if (flip_queue != null) direct_fds[0] else null,
+            .flip_buffers = if (flip_queue != null) .{
+                .geometry = .{ .width = width, .height = height },
+                .pitch = pitch,
+                .descriptors = direct_fds[1..3].*,
+            } else null,
+        };
+        payload = payload[end + 1 ..];
+    }
+    const arguments = try JobChannel.decodeArguments(payload, &argv);
+    const working_directory = try WorkingDirectory.init("/");
+    const next_generation = try std.math.add(u32, generation.*, 1);
+    const launchd = processes.get(main) orelse return error.InstanceNotRunning;
+    try processes.ensureUnusedCapacity(std.heap.page_allocator, 1);
+    if (!joined.*) {
+        var path_buffer: [64]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/ns/pid", .{main}, 0);
+        const opened = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+        if (linux.errno(opened) != .SUCCESS) return error.GuestPidNamespaceUnavailable;
+        const namespace: linux.fd_t = @intCast(opened);
+        defer _ = linux.close(namespace);
+        if (linux.errno(linux.setns(namespace, linux.CLONE.NEWPID)) != .SUCCESS)
+            return error.GuestPidNamespaceUnavailable;
+        joined.* = true;
+    }
+    const fds = job.descriptors;
+    const pid = try startTracedLoader(root, session, wake, arguments, .{ fds[0], fds[1], fds[2] }, fds[3], term_env, if (job.files().len >= 5) fds[4] else null, display != null);
+    if (display) |value| desktop.* = .{ .pid = pid, .display = value };
+    generation.* = next_generation;
+    processes.putAssumeCapacity(pid, .{
+        .working_directory = working_directory,
+        .bootstrap_port = launchd.bootstrap_port,
+        .task_generation = next_generation,
+        .namespace_pid = guest_process.nestedPid(pid),
+        .job_client = fds[3],
+    });
 }
 
 fn drainKernelLog(fd: ?linux.fd_t, log: *sysctl.KernelMessages) void {
@@ -5214,7 +5483,7 @@ fn configdIdentity(root: linux.fd_t) ?[32]u8 {
     return identity;
 }
 
-pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, session: linux.pid_t, executable: []const u8, initial_identity: [32]u8, cwd: []const u8, wayland_socket: ?linux.fd_t, close_after_fork: *?linux.fd_t, startup_pid_pipe: ?linux.fd_t, exec_policy_mask: u8, exec_mach_wire: []const u8, exec_profile_wire: []const u8, has_audio: bool, start_services: bool, dedicated_tracer: bool, framebuffer_session: ?Framebuffer.Session, private_ipc: bool, keychain_host: ?SecretService.Host) !Exit {
+pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, session: linux.pid_t, executable: []const u8, initial_identity: [32]u8, cwd: []const u8, wayland_socket: ?linux.fd_t, close_after_fork: *?linux.fd_t, startup_pid_pipe: ?linux.fd_t, exec_policy_mask: u8, exec_mach_wire: []const u8, exec_profile_wire: []const u8, has_audio: bool, start_services: bool, dedicated_tracer: bool, framebuffer_session: ?Framebuffer.Session, private_ipc: bool, keychain_host: ?SecretService.Host, job_channel: ?linux.fd_t) !Exit {
     var profiles = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer profiles.deinit();
     const initial_policy = try GuestSandbox.restore(exec_policy_mask, exec_mach_wire, exec_profile_wire, profiles.allocator());
@@ -5263,9 +5532,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         if (framebuffer_session) |display| {
             _ = linux.close(display.fd);
             if (display.present_fd) |fd| _ = linux.close(fd);
+            if (display.flip_queue) |queue| _ = linux.close(queue.event_fd);
+            if (display.flip_buffers) |pair| pair.deinit();
         }
         if (use_descriptor_listener) _ = linux.close(descriptor_channel[0]);
         if (startup_pid_pipe) |fd| _ = linux.close(fd);
+        if (job_channel) |fd| _ = linux.close(fd);
         _ = linux.close(gate[1]);
         var byte: u8 = undefined;
         while (true) {
@@ -5357,6 +5629,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         if (item) |service| _ = linux.close(service.log);
     };
     var kernel_log = sysctl.KernelMessages.init();
+    var kernel_identity: GuestKernelIdentity = .{};
     const allocator = std.heap.page_allocator;
     defer named_semaphores.entries.deinit(allocator);
     var keychain_job: KeychainJob = .{};
@@ -5382,6 +5655,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         var states = processes.valueIterator();
         while (states.next()) |state| {
             state.named_semaphore_handles.deinit(allocator);
+            if (state.job_client) |fd| _ = linux.close(fd);
             if (state.loader_exec) |phase| if (phase == .waiting) phase.waiting.deinit();
             state.workqueue.closeSources(allocator);
             if (state.socket_path_fd) |fd| _ = linux.close(fd);
@@ -5457,7 +5731,24 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     defer if (notification) |stop| stop.deinit();
     var parked_memory_stops: usize = 0;
     var stops_since_workqueue_scan: u8 = 0;
+    var active_job_channel = if (starts_launchd) job_channel else null;
+    var joined_job_namespace = false;
+    var desktop_job: ?DesktopJob = null;
+    defer if (desktop_job) |desktop| desktop.deinit();
+    var powering_off = false;
     trace_events: while (true) {
+        if (active_job_channel) |fd| {
+            if (!dispatchJob(fd, root_fd, session, memory.wake_fd, main_pid, &joined_job_namespace, &processes, &next_task_generation, &desktop_job))
+                active_job_channel = null;
+        }
+        if (desktop_job) |desktop| {
+            const client = processes.get(desktop.pid).?.job_client.?;
+            var byte: u8 = undefined;
+            if (linux.recvfrom(client, @ptrCast(&byte), 1, linux.MSG.DONTWAIT | linux.MSG.PEEK, null, null) == 0) {
+                if (linux.getpgid(desktop.pid) == desktop.pid) _ = linux.kill(-desktop.pid, .KILL);
+                _ = linux.kill(desktop.pid, .KILL);
+            }
+        }
         if (keychain_host) |host| keychain_job.deliver(host.io, &processes, mach_wake_words, &kernel_log);
         if (service_deadline) |deadline| {
             const ready = for (services) |item| {
@@ -5467,15 +5758,18 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             if (ready or monotonicTicks() >= deadline) {
                 try request(ptrace.SYSCALL, main_pid, 0, 0);
                 service_deadline = null;
+                if (active_job_channel) |fd| JobChannel.reply(fd, "R");
             }
         }
         var raw_status: i32 = undefined;
         const ready = if (parked_memory_stops != 0) readyMemoryStop(&processes, &raw_status) else null;
         const trace_deadline = if (keychain_job.future != null)
             @min(service_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 10 * std.time.ns_per_ms)
+        else if (desktop_job != null)
+            @min(service_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 100 * std.time.ns_per_ms)
         else
             service_deadline;
-        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, &stops_since_workqueue_scan)) orelse continue;
+        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stops_since_workqueue_scan)) orelse continue;
         const status: u32 = @bitCast(raw_status);
         const state = processes.getPtr(stopped_pid) orelse {
             // The automatically attached child can report its initial stop
@@ -5492,6 +5786,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         const scratch_address = scratch_base + state.scratch_slot * scratch_size;
         const signal: u8 = @truncate(status);
         if (signal != 0x7f) {
+            if (desktop_job) |desktop| {
+                if (desktop.pid == stopped_pid) {
+                    desktop.deinit();
+                    desktop_job = null;
+                }
+            }
             named_semaphores.closeAll(state, allocator);
             if (state.semaphore_wait) |waiter| {
                 if (waiter.endpoint.task == 0) named_semaphores.finishWait(waiter.endpoint.name);
@@ -5532,16 +5832,24 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 stack.deinit(allocator);
             }
             if (state.thread_group == null) removeBootstrapServices(&bootstrap, allocator, stopped_pid);
+            const job_client = state.job_client;
             _ = processes.remove(stopped_pid);
             deliverPortNotifications(&processes, mach_wake_words);
+            if (job_client) |fd| {
+                defer _ = linux.close(fd);
+                const code: u8 = if (signal == 0) @truncate(status >> 8) else 128 + (signal & 0x7f);
+                JobChannel.reply(fd, &.{ 'X', code });
+            }
             if (stopped_pid == main_pid) {
                 child_alive = false;
+                if (powering_off) return .{ .exited = 0 };
                 if (fatal_child_signals.get(main_pid)) |fatal| return .{ .signaled = fatal };
                 return if (signal == 0) .{ .exited = @truncate(status >> 8) } else .{ .signaled = signal & 0x7f };
             }
             continue;
         }
         if (status >> 16 == ptrace.EVENT.EXIT) {
+            try completeSpawn(&processes, stopped_pid, syscallError(.NOEXEC));
             // A worker parked at syscall exit can still receive a fatal
             // signal. Its exit stop supersedes any queued timer delivery.
             state.workqueue_parked = false;
@@ -5632,7 +5940,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.named_semaphore_handles = try task_state.named_semaphore_handles.clone(allocator);
             errdefer child_state.named_semaphore_handles.deinit(allocator);
             child_state.spawned_exec = if (state.spawn) |spawn| spawn.plan else null;
+            child_state.spawn_parent = if (state.spawn != null) stopped_pid else null;
             child_state.spawn = null;
+            child_state.job_client = null;
             child_state.socket_path_fd = null;
             child_state.unix_connect_retry = null;
             child_state.pending_socket_bind = null;
@@ -5770,6 +6080,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     try request(ptrace.SYSCALL, stopped_pid, 0, 0);
                     continue;
                 }
+                try completeSpawn(&processes, stopped_pid, 0);
                 request(ptrace.SETOPTIONS, stopped_pid, 0, ptrace.O.EXITKILL | ptrace.O.TRACEEXIT) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             }
             state.host_exec = true;
@@ -5817,6 +6128,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 try readRegisters(stopped_pid, &fresh);
                 setDarwinEntry(&fresh, entry.entry, entry.stack);
                 try writeRegisters(stopped_pid, &fresh);
+                // The native launcher has published the guest process name and
+                // mapped its executable. AppKit can now find it in the guest list.
+                try completeSpawn(&processes, stopped_pid, 0);
                 publishProcessEvent(&processes, stopped_pid, state.task_generation, EventSource.note_exec, null);
                 state.workqueue.closeSources(allocator);
                 if (state.socket_path_fd) |fd| _ = linux.close(fd);
@@ -5853,6 +6167,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     .next_memory_port = state.next_memory_port,
                     .task_generation = state.task_generation,
                     .namespace_pid = state.namespace_pid,
+                    .job_client = state.job_client,
                     .audit_pid_version = next_task_generation,
                     .task_category = state.task_category,
                 };
@@ -5869,12 +6184,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     readRegisters(stopped_pid, &current) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     if (current.pc == restorer) {
                         var frame = stack.pop().?;
+                        if (stack.items.len == 0) {
+                            var removed = signal_frames.fetchRemove(stopped_pid).?;
+                            removed.value.deinit(allocator);
+                        }
                         frame.restore(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         state.event_batch = frame.event_batch;
-                        if (stack.items.len == 0) {
-                            stack.deinit(allocator);
-                            _ = signal_frames.remove(stopped_pid);
-                        }
                         request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         continue;
                     }
@@ -6047,7 +6362,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     readRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     const result = if (arm) regs.x[0] else regs.rax;
                     if (linux.errno(result) != .SUCCESS or state.spawned_exec_step == plan.execStep()) {
-                        // The parent already received its PID. Report failure via wait.
+                        const errno = linux.errno(result);
+                        try completeSpawn(&processes, stopped_pid, syscallError(if (errno == .SUCCESS) .NOEXEC else errno));
                         rewindForHostCall(&regs, .exit, .{ 127, 0, 0, 0, 0, 0 });
                         writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         request(ptrace.CONT, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
@@ -6208,6 +6524,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 state.return_peer_credentials = false;
                 state.return_socket_error = false;
                 state.return_socket_timeout = null;
+                state.return_socket_linger_ticks = null;
                 state.socket_interface = null;
                 state.return_pending_signals = false;
                 state.return_waited_signal = false;
@@ -6269,6 +6586,21 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 else
                     null;
                 switch (number) {
+                    bsdNumber(55) => { // reboot
+                        const halt = args[0] & 0x08 != 0; // RB_HALT
+                        if (!starts_launchd or !halt) {
+                            state.emulated_result = syscallError(.OPNOTSUPP);
+                        } else if (!task_state.guest_init or task_state.guest_sandbox != null) {
+                            state.emulated_result = syscallError(.PERM);
+                        } else {
+                            powering_off = true;
+                            kernel_log.append("brackish: guest requested power-off\n");
+                            state.emulated_result = if (linux.errno(linux.kill(main_pid, .KILL)) == .SUCCESS)
+                                0
+                            else
+                                syscallError(.SRCH);
+                        }
+                    },
                     bsdNumber(116) => state.emulated_result = guestGettimeofday(stopped_pid, args),
                     bsdNumber(234)...bsdNumber(241) => state.emulated_result = guestExtendedAttributes(stopped_pid, root_fd, task_state.working_directory.path(), number, args, file_profile),
                     bsdNumber(268), bsdNumber(270) => {
@@ -7326,6 +7658,39 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             break :socket_option;
                         }
                         if (args[1] == 0xffff) { // Darwin SOL_SOCKET.
+                            if (args[2] == 0x0080) { // Legacy SO_LINGER uses 100 Hz ticks.
+                                const linger_size = @sizeOf(SocketLinger);
+                                const length_address = scratch_address + linger_size;
+                                const length: u32 = linger_size;
+                                if (get) {
+                                    var capacity: u32 = undefined;
+                                    if (!readGuest(stopped_pid, args[4], std.mem.asBytes(&capacity))) {
+                                        state.emulated_result = syscallError(.FAULT);
+                                        break :socket_option;
+                                    }
+                                    if (!writeGuest(stopped_pid, length_address, std.mem.asBytes(&length))) return error.GuestScratchUnavailable;
+                                    state.return_socket_linger_ticks = @min(capacity, linger_size);
+                                } else {
+                                    if (@as(u32, @truncate(args[4])) < linger_size) {
+                                        state.emulated_result = syscallError(.INVAL);
+                                        break :socket_option;
+                                    }
+                                    var linger: SocketLinger = undefined;
+                                    if (!readGuest(stopped_pid, args[3], std.mem.asBytes(&linger))) {
+                                        state.emulated_result = syscallError(.FAULT);
+                                        break :socket_option;
+                                    }
+                                    // Linux accepts whole seconds. Round up so close does not
+                                    // time out before the guest requested.
+                                    const ticks = @max(0, linger.duration);
+                                    linger.duration = @divTrunc(ticks, 100) + @intFromBool(@mod(ticks, 100) != 0);
+                                    if (!writeGuest(stopped_pid, scratch_address, std.mem.asBytes(&linger))) return error.GuestScratchUnavailable;
+                                }
+                                setArguments(&regs, .{ args[0], linux.SOL.SOCKET, linux.SO.LINGER, scratch_address, if (get) length_address else linger_size, 0 });
+                                state.restore_args = args;
+                                host_number = if (get) @backingInt(linux.SYS.getsockopt) else @backingInt(linux.SYS.setsockopt);
+                                break :socket_option;
+                            }
                             if (args[2] == 0x1022) { // SO_NOSIGPIPE.
                                 state.emulated_result = socketSigpipeOption(stopped_pid, root_fd, fd, get, args, &socket_signal_options, allocator);
                                 break :socket_option;
@@ -7368,12 +7733,14 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                                 0x0002 => linux.SO.ACCEPTCONN,
                                 0x0004 => linux.SO.REUSEADDR,
                                 0x0008 => linux.SO.KEEPALIVE,
+                                0x0020 => linux.SO.BROADCAST,
                                 0x0100 => linux.SO.OOBINLINE,
                                 0x0200 => linux.SO.REUSEPORT,
                                 0x1001 => linux.SO.SNDBUF,
                                 0x1002 => linux.SO.RCVBUF,
                                 0x1007 => linux.SO.ERROR,
                                 0x1008 => linux.SO.TYPE,
+                                0x1080 => linux.SO.LINGER,
                                 else => {
                                     state.emulated_result = syscallError(.NOPROTOOPT);
                                     break :socket_option;
@@ -8122,12 +8489,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             state.emulated_result = if (found) entry[0].parent else 0;
                         }
                     },
-                    bsdNumber(202), bsdNumber(274) => state.emulated_result = guestSysctl(stopped_pid, if (starts_launchd) main_pid else session, &processes, task_state, number, args, topology, gpu_devices),
+                    bsdNumber(202), bsdNumber(274) => state.emulated_result = guestSysctl(stopped_pid, if (starts_launchd) main_pid else session, session, &processes, task_state, number, args, topology, gpu_devices, &kernel_identity),
                     bsdNumber(336) => {
                         if (args[0] == 4) for (services) |item| {
                             if (item) |daemon| drainKernelLog(daemon.log, &kernel_log);
                         };
-                        state.emulated_result = guestProcInfo(stopped_pid, root_fd, if (starts_launchd) main_pid else session, &processes, task_state, args, &kernel_log);
+                        state.emulated_result = guestProcInfo(stopped_pid, root_fd, if (starts_launchd) main_pid else session, session, &processes, task_state, args, &kernel_log);
                     },
                     bsdNumber(221), bsdNumber(229), bsdNumber(524) => state.emulated_result = guestSetTimes(stopped_pid, root_fd, task_state.working_directory.path(), number, args, filesystem_policy),
                     bsdNumber(138), bsdNumber(139) => state.emulated_result = guestUtimes(stopped_pid, root_fd, task_state.working_directory.path(), number == bsdNumber(139), args[0], args[1], filesystem_policy),
@@ -9335,7 +9702,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         0;
                 }
                 if ((arm and number == machNumber(47)) or (!arm and number == machNumber(31))) {
-                    const result = guestMachMessage(stopped_pid, &regs, session, root_fd, state, task_state, topology, scratch_address, &host_number, &processes, mach_wake_words, &bootstrap, framebuffer_session, gpu_devices, config_pid, notify_pid, &kernel_log, keychain_host, &keychain_job);
+                    const result = guestMachMessage(stopped_pid, &regs, session, root_fd, state, task_state, topology, scratch_address, &host_number, &processes, mach_wake_words, &bootstrap, if (desktop_job) |desktop| desktop.display else framebuffer_session, gpu_devices, config_pid, notify_pid, &kernel_log, keychain_host, &keychain_job);
                     if (result == defer_mach_mapping) {
                         // Keep the tracee at this stop until fork has finished
                         // taking its descriptor-table and mapping snapshots.
@@ -10157,6 +10524,15 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             }
                         }
                     }
+                    if (state.return_socket_linger_ticks) |length| {
+                        if (result == 0) {
+                            var linger: SocketLinger = undefined;
+                            if (!readGuest(stopped_pid, scratch_address, std.mem.asBytes(&linger))) return error.GuestScratchUnavailable;
+                            linger.duration *|= 100;
+                            if ((args[3] != 0 and !writeGuest(stopped_pid, args[3], std.mem.asBytes(&linger)[0..length])) or
+                                !writeGuest(stopped_pid, args[4], std.mem.asBytes(&length))) result = syscallError(.FAULT);
+                        }
+                    }
                     if (state.socket_interface) |interface| switch (interface) {
                         .set => if (result == syscallError(.ADDRNOTAVAIL)) {
                             result = syscallError(.NXIO);
@@ -10307,10 +10683,17 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     if (arm) regs.x[1] = @intFromBool(result == 0) else regs.rdx = @intFromBool(result == 0);
                     state.forking = false;
                 }
-                if (state.spawn) |spawn| {
+                if (state.spawn) |*spawn| {
                     if (result > 0) {
                         const child: linux.pid_t = @intCast(result);
-                        result = if (spawn.pid_address == 0 or writeGuest(stopped_pid, spawn.pid_address, std.mem.asBytes(&child))) 0 else syscallError(.FAULT);
+                        if (spawn.outcome) |outcome| {
+                            result = spawnResult(stopped_pid, child, spawn.pid_address, outcome);
+                        } else {
+                            spawn.child = child;
+                            state.pending = false;
+                            writeRegisters(stopped_pid, &regs) catch |err| if (err != error.TraceeUnavailable) return err;
+                            continue :trace_events;
+                        }
                     }
                     state.spawn = null;
                 }
@@ -10354,6 +10737,38 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             if (open_descriptor) |fd| try descriptor_notification.complete(listener, stopped_pid, open_cookie, fd, open_cloexec, &kernel_log);
         }
     }
+}
+
+fn spawnResult(parent: linux.pid_t, child: linux.pid_t, pid_address: usize, outcome: isize) isize {
+    if (outcome != 0 or pid_address == 0) return outcome;
+    return if (writeGuest(parent, pid_address, std.mem.asBytes(&child))) 0 else syscallError(.FAULT);
+}
+
+fn completeSpawn(processes: *TraceProcesses, child: linux.pid_t, outcome: isize) !void {
+    const child_state = processes.getPtr(child) orelse return;
+    const parent = child_state.spawn_parent orelse return;
+    child_state.spawn_parent = null;
+    const parent_state = processes.getPtr(parent) orelse return;
+    const spawn = if (parent_state.spawn) |*pending| pending else return;
+    if (spawn.child == null) {
+        // The child can exec before the parent's clone syscall exit stop.
+        spawn.outcome = outcome;
+        return;
+    }
+    const result = spawnResult(parent, child, spawn.pid_address, outcome);
+    parent_state.spawn = null;
+    var regs: Registers = undefined;
+    readRegisters(parent, &regs) catch |err| return if (err == error.TraceeUnavailable) {} else err;
+    const value = darwinErrno(linux.errno(@as(usize, @bitCast(result))));
+    if (arm) {
+        regs.x[0] = value;
+        regs.pstate = (regs.pstate & ~@as(usize, 1 << 29)) | (@as(usize, @intFromBool(result < 0)) << 29);
+    } else {
+        regs.rax = value;
+        regs.eflags = (regs.eflags & ~@as(usize, 1)) | @intFromBool(result < 0);
+    }
+    writeRegisters(parent, &regs) catch |err| return if (err == error.TraceeUnavailable) {} else err;
+    request(ptrace.SYSCALL, parent, 0, 0) catch |err| if (err != error.TraceeUnavailable) return err;
 }
 
 fn setDarwinEntry(regs: *Registers, entry: usize, stack: usize) void {
@@ -10872,7 +11287,7 @@ fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, recei
         if (port.deadline != null) updateMachTimer(port, monotonicTicks());
         if (!port.timer_pending) continue;
         var message: [48 + @as(usize, @backingInt(mach.Trail.access))]u8 = @splat(0);
-        const length = 48 + receive.trailer.write(message[48..], port.receive_sequence, .{});
+        const length = 48 + receive.trailer.write(message[48..], port.receive_sequence, mach.Sender.kernel);
         if (length > receive.size) {
             if (receive.large) return reportLargeMachMessage(pid, receive.*, entry.key_ptr.*, 48);
             port.receive_sequence +%= 1;
@@ -11268,8 +11683,14 @@ fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task
                 std.mem.readInt(u32, open_request[28..32], .little) != mach.task_port or
                 std.mem.readInt(u32, open_request[76..80], .little) != 0) return mach.invalid_data;
             const connection_type = std.mem.readInt(u32, open_request[64..68], .little);
-            const supported = if (kind == .gpu_service) connection_type == mach.gpu_render_connection_type else connection_type == 0;
-            const allowed = kind != .gpu_service or permitsGpuConnection(task.guest_sandbox);
+            const presenter = kind == .framebuffer_service and connection_type == mach.framebuffer_presenter_type;
+            const supported = if (kind == .gpu_service)
+                connection_type == mach.gpu_render_connection_type
+            else if (presenter)
+                display != null and display.?.flip_buffers != null and display.?.flip_queue != null
+            else
+                connection_type == 0;
+            const allowed = (kind != .gpu_service and !presenter) or permitsGpuConnection(task.guest_sandbox);
             if (!supported or !allowed) {
                 if (supported and !allowed) log.print("Seatbelt: thread {d} iokit-open IOAccelerator denied (profile version {d})\n", .{
                     pid, if (task.guest_sandbox.?.iokit_policy) |profile| profile.version else 0,
@@ -11282,7 +11703,7 @@ fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task
                 gpu_minor = port.?.iokit_gpu_minor;
                 break :blk .gpu_connection;
             }
-            break :blk .framebuffer_connection;
+            break :blk if (presenter) .framebuffer_presenter else .framebuffer_connection;
         } else return null,
         2865 => if (kind == .gpu_connection) {
             var method_request: [84]u8 = undefined;
@@ -11308,6 +11729,56 @@ fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task
                 return mach.invalid_data;
             }
             return 0;
+        } else if (kind == .framebuffer_presenter) {
+            const framebuffer = display orelse return mach.invalid_data;
+            const pair = framebuffer.flip_buffers orelse return mach.invalid_data;
+            const queue = framebuffer.flip_queue orelse return mach.invalid_data;
+            var method_request: [92]u8 = undefined;
+            if (sent > method_request.len or !readGuest(pid, address, method_request[0..sent])) return mach.invalid_data;
+            const presenter_request = mach.framebufferPresenterRequest(method_request[0..sent]) orelse return mach.invalid_data;
+            if (!permitsGpuConnection(task.guest_sandbox)) {
+                const bytes = mach.vmReply(id, null, null, 0xe00002e2, &reply);
+                if (bytes.len > capacity) return mach.receive_too_large;
+                return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
+            }
+            // Check room before mutating ownership, so failure can be retried.
+            const required_capacity: usize = switch (presenter_request) {
+                .info => 92,
+                .flip => 76,
+                .export_fileport => 68,
+                .acquire, .cancel => 60,
+                .unsupported => 44,
+            };
+            if (capacity < required_capacity) return mach.receive_too_large;
+            const busy = 0xe00002d5;
+            var fileport: ?u32 = null;
+            const bytes = switch (presenter_request) {
+                .info => mach.framebufferPresenterScalars(&.{ pair.geometry.width, pair.geometry.height, pair.pitch, pair.descriptors.len }, &reply),
+                .acquire => |index| if (!queue.isEnabled())
+                    mach.vmReply(id, null, null, 0xe00002c7, &reply)
+                else if (queue.transition(index, .free, .drawing))
+                    mach.framebufferPresenterScalars(&.{}, &reply)
+                else
+                    mach.vmReply(id, null, null, busy, &reply),
+                .cancel => |index| if (queue.transition(index, .drawing, .free))
+                    mach.framebufferPresenterScalars(&.{}, &reply)
+                else
+                    mach.vmReply(id, null, null, busy, &reply),
+                .flip => |index| if (queue.isEnabled() and queue.transition(index, .drawing, .queued)) blk: {
+                    queue.notify(display.?.flip_event_fd);
+                    break :blk mach.framebufferPresenterScalars(&.{ 0, 0 }, &reply);
+                } else mach.vmReply(id, null, null, busy, &reply),
+                .export_fileport => |index| blk: {
+                    fileport = copyMachMemoryRight(task, .{ .fd = pair.descriptors[index], .size = 0, .fileport = true }) orelse return mach.invalid_data;
+                    break :blk mach.framebufferPresenterScalars(&.{fileport.?}, &reply);
+                },
+                .unsupported => mach.vmReply(id, null, null, 0xe00002c7, &reply),
+            };
+            if (bytes.len > capacity or !writeGuest(pid, address, bytes)) {
+                if (fileport) |name| dropMachMemoryRight(task, name);
+                return if (bytes.len > capacity) mach.receive_too_large else mach.invalid_data;
+            }
+            return 0;
         } else if (kind == .framebuffer_connection) {
             var method_request: [mach.framebuffer_method_request_max]u8 = undefined;
             if (sent > method_request.len or !readGuest(pid, address, method_request[0..sent])) return mach.invalid_data;
@@ -11320,12 +11791,12 @@ fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task
             if (presented) framebuffer.notifyPresent();
             return 0;
         } else return null,
-        2816 => if (kind == .framebuffer_connection or kind == .gpu_connection) {
+        2816 => if (kind == .framebuffer_connection or kind == .framebuffer_presenter or kind == .gpu_connection) {
             if (sent != 24) return mach.invalid_data;
             const bytes = mach.vmReply(id, null, null, 0, &reply);
             if (bytes.len > capacity) return mach.receive_too_large;
             if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
-            if (kind == .gpu_connection) removeLocalPort(task, destination);
+            if (kind != .framebuffer_connection) removeLocalPort(task, destination);
             return 0;
         } else return null,
         else => return null,
@@ -11440,13 +11911,20 @@ fn machWaitArguments(pid: linux.pid_t, task: *TraceState, receive: MachReceive, 
     return .{ @intFromPtr(word), operation, 0, timeout, 0, std.math.maxInt(u32) };
 }
 
-fn pendingMachMember(task: *TraceState, name: u32) ?u32 {
+fn pendingMachMember(task: *TraceState, name: u32, check_timers: bool) ?u32 {
     const receiver = task.local_ports.getPtr(name) orelse return null;
-    if (receiver.kind != .set) return if (receiver.message_count != 0) name else null;
+    if (receiver.kind != .set) {
+        if (check_timers and receiver.timer) updateMachTimer(receiver, monotonicTicks());
+        return if (receiver.message_count != 0 or (check_timers and receiver.timer_pending)) name else null;
+    }
     var ports = task.local_ports.iterator();
     while (ports.next()) |entry| {
         const member = entry.key_ptr.*;
-        if (entry.value_ptr.message_count != 0 and portMatches(task, name, member)) return member;
+        const port = entry.value_ptr;
+        if (port.message_count == 0 and !(check_timers and port.timer)) continue;
+        if (!portMatches(task, name, member)) continue;
+        if (check_timers and port.timer) updateMachTimer(port, monotonicTicks());
+        if (port.message_count != 0 or (check_timers and port.timer_pending)) return member;
     }
     return null;
 }
@@ -11471,7 +11949,7 @@ fn peekMachPort(task: *TraceState, body: *const [48]u8, reply: *[96]u8, peek_rep
     }
     if (port.timer and index == 0) {
         updateMachTimer(port, monotonicTicks());
-        if (port.timer_pending) return mach.portPeekReply(sequence, 48, 0, trailer, .{}, peek_reply);
+        if (port.timer_pending) return mach.portPeekReply(sequence, 48, 0, trailer, mach.Sender.kernel, peek_reply);
     }
     return mach.vmReply(id, null, null, 5, reply); // KERN_FAILURE: no matching message.
 }
@@ -11663,6 +12141,7 @@ fn queuePortDestroyed(processes: *TraceProcesses, words: *[scratch_slots]u32, ta
     descriptors[0] = .{ .receive = moved };
     destination.messages[(destination.message_head + destination.message_count) % destination.messages.len] = .{
         .id = mach.port_destroyed_notification,
+        .sender = mach.Sender.kernel,
         .reply_target = null,
         .reply_disposition = 0,
         .received_disposition = 18,
@@ -11701,6 +12180,7 @@ fn queuePortNotification(processes: *TraceProcesses, words: *[scratch_slots]u32,
     }
     port.messages[(port.message_head + port.message_count) % port.messages.len] = .{
         .id = id,
+        .sender = mach.Sender.kernel,
         .reply_target = null,
         .reply_disposition = 0,
         .received_disposition = 18,
@@ -12302,11 +12782,15 @@ fn queueHostKeychainReply(pid: linux.pid_t, address: usize, sent_size: usize, id
     return 0;
 }
 
+fn auditPidVersion(task: *const TraceState) u32 {
+    return if (task.audit_pid_version != 0) task.audit_pid_version else task.task_generation;
+}
+
 fn guestTaskInfo(pid: linux.pid_t, task: *const TraceState, message: *const [40]u8, reply: *[96]u8) ?[]const u8 {
     if (std.mem.readInt(u32, message[32..36], .little) == 15) { // TASK_AUDIT_TOKEN
         if (std.mem.readInt(u32, message[36..40], .little) < 8)
             return mach.vmReply(3405, null, null, 4, reply);
-        var token = guest_process.auditToken(pid, if (task.audit_pid_version != 0) task.audit_pid_version else task.task_generation) orelse return null;
+        var token = guest_process.auditToken(pid, auditPidVersion(task)) orelse return null;
         if (task.namespace_pid) |guest_pid| token[5] = @intCast(guest_pid);
         if (task.guest_init) @memset(token[1..5], 0);
         return mach.taskAuditTokenReply(token, reply);
@@ -12533,16 +13017,16 @@ fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, ro
             // XNU derives the receiver's deallocate bit from the copy mode.
             if (descriptor[11] != 2) descriptor[8] = @intFromBool(descriptor[9] == 1);
         }
+        const sender_pid = task_state.namespace_pid orelse task_pid;
+        var sender: mach.Sender = if (task_state.guest_init) .{ .pid = sender_pid } else mach.Sender.current(sender_pid);
+        sender.pid_version = auditPidVersion(task_state);
         port.messages[(port.message_head + port.message_count) % port.messages.len] = .{
             .id = @truncate(message_id),
             .out_of_line = out_of_line,
             .reply_target = reply_identity,
             .reply_disposition = reply_disposition,
             .received_disposition = if (once or make_once) 18 else 17,
-            .sender = if (task_state.guest_init)
-                .{ .pid = task_state.namespace_pid orelse task_pid }
-            else
-                mach.Sender.current(task_state.namespace_pid orelse task_pid),
+            .sender = sender,
             .payload = payload,
             .descriptors = descriptors,
         };
@@ -13867,11 +14351,12 @@ fn guestProcSocketInfo(pid: linux.pid_t, target: linux.pid_t, root: linux.fd_t, 
     return if (writeGuest(pid, args[4], &info)) info.len else syscallError(.FAULT);
 }
 
-fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, processes: *const TraceProcesses, task: *const TraceState, args: [6]usize, kernel_log: *const sysctl.KernelMessages) isize {
+fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, tracer_session: linux.pid_t, processes: *const TraceProcesses, task: *const TraceState, args: [6]usize, kernel_log: *const sysctl.KernelMessages) isize {
     const target: u32 = @truncate(args[1]);
     const flavor: u32 = @truncate(args[2]);
     const output = args[4];
     const capacity: u32 = @truncate(args[5]);
+    var job_pids: [255]linux.pid_t = undefined;
     switch (@as(u32, @truncate(args[0]))) {
         1 => { // PROC_INFO_CALL_LISTPIDS
             if (target < 1 or target > 6) return syscallError(.INVAL);
@@ -13881,7 +14366,7 @@ fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, proce
                 5 => 6, // PROC_RUID_ONLY -> KERN_PROC_RUID
                 else => 0,
             };
-            const count = guest_process.snapshotView(session, task.namespace_pid != null, selector, flavor, &entries);
+            const count = guest_process.snapshotViewWithRoots(session, jobSnapshotRoots(processes, task, &job_pids), task.namespace_pid != null, selector, flavor, &entries);
             if (output == 0) return @intCast((count + 20) * @sizeOf(u32));
             if (capacity < @sizeOf(u32)) return syscallError(.NOMEM);
             var pids: [entries.len]u32 = undefined;
@@ -13922,7 +14407,7 @@ fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, proce
                 if (capacity < 1024) return syscallError(.NOMEM);
                 if (capacity > 4096) return syscallError(.OVERFLOW);
                 var buffer: [guest_process.argument_limit]u8 = undefined;
-                const record = guest_process.arguments(session, @intCast(host_pid), &buffer) orelse return syscallError(.SRCH);
+                const record = guest_process.arguments(session, tracer_session, jobSnapshotRoots(processes, task, &job_pids), @intCast(host_pid), &buffer) orelse return syscallError(.SRCH);
                 const path = record[@sizeOf(u32)..];
                 const end = std.mem.indexOfScalar(u8, path, 0) orelse unreachable;
                 const bytes = path[0 .. end + 1];
@@ -13940,7 +14425,7 @@ fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, proce
             };
             if (capacity < size) return syscallError(.NOMEM);
             var entry: [1]guest_process.Entry = undefined;
-            if (guest_process.snapshotView(session, task.namespace_pid != null, 1, target, &entry) != 1) return syscallError(.SRCH);
+            if (guest_process.snapshotViewWithRoots(session, jobSnapshotRoots(processes, task, &job_pids), task.namespace_pid != null, 1, target, &entry) != 1) return syscallError(.SRCH);
             if (flavor == 13) {
                 const did_exec = if (processes.getPtr(host_pid)) |state| state.audit_pid_version != 0 else false;
                 const info = entry[0].bsdShortInfo(host_pid, did_exec or host_pid == session) orelse return syscallError(.SRCH);
@@ -13980,11 +14465,11 @@ fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, proce
     }
 }
 
-fn guestProcessList(pid: linux.pid_t, session: linux.pid_t, isolated: bool, selector: u32, flag: u32, output: usize, length: usize) isize {
+fn guestProcessList(pid: linux.pid_t, session: linux.pid_t, roots: []const linux.pid_t, isolated: bool, selector: u32, flag: u32, output: usize, length: usize) isize {
     if (selector != 0 and selector != 1 and selector != 2 and selector != 4 and selector != 5 and selector != 6)
         return syscallError(.INVAL);
     var entries: [256]guest_process.Entry = undefined;
-    const count = guest_process.snapshotView(session, isolated, selector, flag, &entries);
+    const count = guest_process.snapshotViewWithRoots(session, roots, isolated, selector, flag, &entries);
     var size = count * guest_process.record_size;
     if (output != 0) {
         var capacity: usize = undefined;

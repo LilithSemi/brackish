@@ -404,8 +404,16 @@ pub fn mount(lower_path: [:0]const u8, workspace_path: [:0]const u8, expose_host
     _ = try makeDirectory(dev, "pts", &pts_buffer);
     var ptmx_buffer: [linux.PATH_MAX]u8 = undefined;
     const ptmx = try std.fmt.bufPrintSentinel(&ptmx_buffer, "{s}/ptmx", .{dev}, 0);
-    if (linux.errno(linux.symlinkat("pts/ptmx", linux.AT.FDCWD, ptmx)) != .SUCCESS)
-        return error.PseudoterminalMountFailed;
+    switch (linux.errno(linux.symlinkat("pts/ptmx", linux.AT.FDCWD, ptmx))) {
+        .SUCCESS => {},
+        .EXIST => {
+            var target: [9]u8 = undefined;
+            const length = linux.readlinkat(linux.AT.FDCWD, ptmx, &target, target.len);
+            if (length != "pts/ptmx".len or !std.mem.eql(u8, target[0..length], "pts/ptmx"))
+                return error.PseudoterminalMountFailed;
+        },
+        else => return error.PseudoterminalMountFailed,
+    }
     const work = try makeDirectory(workspace, "work", &work_buffer);
     const merged = try makeDirectory(workspace, "root", merged_buffer);
     var options_buffer: [3 * linux.PATH_MAX + 64]u8 = undefined;

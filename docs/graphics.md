@@ -10,7 +10,8 @@ when the PureDarwin input provides `pd.arm64.mesa-asahi`.
 
 ```sh
 nix build .#puredarwin-cocoa-rootfs -o result-cocoa
-zig-out/bin/brackish window ./result-cocoa /bin/zsh -fi
+zig-out/bin/brackish start cocoa "$(realpath result-cocoa)"
+zig-out/bin/brackish window cocoa /bin/zsh -fi
 ```
 
 Brackish detects an accessible Asahi render node and mounts it into the

@@ -5,6 +5,9 @@ const arm = @import("builtin").cpu.arch == .aarch64;
 const backing = @import("MachMemoryBacking.zig");
 const TraceMemory = @This();
 
+pub const max_slots = 512;
+const wake_word_groups = 4;
+
 pub const Layout = extern struct {
     scratch: usize = 0,
     wake: usize = 0,
@@ -16,7 +19,8 @@ wake_fd: linux.fd_t,
 slots: usize,
 
 pub fn init(slots: usize) !TraceMemory {
-    const fd = backing.allocate(std.heap.pageSize()) catch return error.GuestScratchUnavailable;
+    if (slots == 0 or slots > max_slots) return error.GuestScratchUnavailable;
+    const fd = backing.allocate(wakeSize(slots)) catch return error.GuestScratchUnavailable;
     errdefer _ = linux.close(fd);
     return .{ .layout = try map(slots, .{}, fd), .wake_fd = fd, .slots = slots };
 }
@@ -28,7 +32,7 @@ pub fn deinit(self: TraceMemory) void {
 
 fn unmap(self: TraceMemory) void {
     _ = linux.munmap(@ptrFromInt(self.layout.scratch), scratchSize() * self.slots);
-    _ = linux.munmap(@ptrFromInt(self.layout.wake), std.heap.pageSize());
+    _ = linux.munmap(@ptrFromInt(self.layout.wake), wakeSize(self.slots));
     if (arm) _ = linux.munmap(@ptrFromInt(self.layout.restorer), scratchSize());
 }
 
@@ -37,14 +41,19 @@ pub fn scratchSize() usize {
     return @max(std.heap.pageSize() * 8, 128 * 1024);
 }
 
+fn wakeSize(slots: usize) usize {
+    return std.mem.alignForward(usize, slots * wake_word_groups * @sizeOf(u32), std.heap.pageSize());
+}
+
 /// Restore the layout in another address space using the same wake backing.
 pub fn map(slots: usize, layout: Layout, wake_fd: linux.fd_t) !Layout {
-    const page = std.heap.pageSize();
+    if (slots == 0 or slots > max_slots) return error.GuestScratchUnavailable;
     const scratch_size = scratchSize() * slots;
+    const wake_size = wakeSize(slots);
     const scratch = try mapRegion(layout.scratch, scratch_size, -1);
     errdefer _ = linux.munmap(@ptrFromInt(scratch), scratch_size);
-    const wake = try mapRegion(layout.wake, page, wake_fd);
-    errdefer _ = linux.munmap(@ptrFromInt(wake), page);
+    const wake = try mapRegion(layout.wake, wake_size, wake_fd);
+    errdefer _ = linux.munmap(@ptrFromInt(wake), wake_size);
     const restorer = if (arm) try mapRegion(layout.restorer, scratchSize(), -1) else 0;
     errdefer if (arm) {
         _ = linux.munmap(@ptrFromInt(restorer), scratchSize());
@@ -75,19 +84,20 @@ fn mapRegion(address: usize, size: usize, fd: linux.fd_t) !usize {
 }
 
 test "restoring trace mappings refuses to replace a live mapping and shares wake words" {
-    const initial = try init(2);
+    const initial = try init(max_slots);
     defer initial.deinit();
-    try std.testing.expectError(error.GuestScratchUnavailable, map(2, initial.layout, initial.wake_fd));
+    try std.testing.expectError(error.GuestScratchUnavailable, map(initial.slots, initial.layout, initial.wake_fd));
 
-    const wake: *u32 = @ptrFromInt(initial.layout.wake);
+    const last_word = (initial.slots * wake_word_groups - 1) * @sizeOf(u32);
+    const wake: *u32 = @ptrFromInt(initial.layout.wake + last_word);
     wake.* = 42;
     const alias: TraceMemory = .{
-        .layout = try map(2, .{}, initial.wake_fd),
+        .layout = try map(initial.slots, .{}, initial.wake_fd),
         .wake_fd = initial.wake_fd,
-        .slots = 2,
+        .slots = initial.slots,
     };
     defer alias.unmap();
-    const alias_wake: *u32 = @ptrFromInt(alias.layout.wake);
+    const alias_wake: *u32 = @ptrFromInt(alias.layout.wake + last_word);
     try std.testing.expectEqual(@as(u32, 42), alias_wake.*);
     alias_wake.* = 43;
     try std.testing.expectEqual(@as(u32, 43), wake.*);
@@ -98,7 +108,7 @@ test "restoring trace mappings refuses to replace a live mapping and shares wake
         initial.unmap();
         const restored = map(initial.slots, initial.layout, initial.wake_fd) catch linux.exit(1);
         if (!std.meta.eql(initial.layout, restored)) linux.exit(2);
-        const restored_wake: *u32 = @ptrFromInt(restored.wake);
+        const restored_wake: *u32 = @ptrFromInt(restored.wake + last_word);
         if (restored_wake.* != 43) linux.exit(3);
         restored_wake.* = 44;
         linux.exit(0);

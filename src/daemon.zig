@@ -1,0 +1,810 @@
+const std = @import("std");
+const linux = std.os.linux;
+const guest = @import("guest_launch.zig");
+const storage = @import("storage.zig");
+const brackish = @import("brackish");
+const JobChannel = @import("brackish").JobChannel;
+
+const Command = enum { start, list, ps, stop, rm, exec, images, rmi, import, dmesg, desktop_input, build_root };
+const packet_capacity = linux.PATH_MAX + 128;
+
+const Instance = struct {
+    arena: std.heap.ArenaAllocator,
+    workspace: guest.Workspace,
+    child: guest.Child,
+    root: []const u8,
+    jobs: linux.fd_t,
+    audio: ?linux.fd_t,
+
+    fn deinit(self: *Instance) void {
+        self.child.deinit();
+        _ = linux.close(self.jobs);
+        if (self.audio) |fd| {
+            _ = linux.close(fd);
+            _ = linux.unlinkat(self.workspace.lock, brackish.AudioOutput.socket_name, 0);
+        }
+        self.workspace.release();
+        self.arena.deinit();
+    }
+};
+
+const Server = struct {
+    init: std.process.Init,
+    named: []const u8,
+    base: []const u8,
+    listener: linux.fd_t,
+    folder: linux.fd_t,
+    lease: linux.fd_t,
+    shutdown_fd: linux.fd_t,
+    child_signal_mask: *const linux.sigset_t,
+    instances: std.StringHashMapUnmanaged(Instance) = .empty,
+
+    fn reap(self: *Server) void {
+        var entries = self.instances.iterator();
+        while (entries.next()) |entry| {
+            if ((entry.value_ptr.child.wait(true) catch continue) == null) continue;
+            const instance = self.instances.fetchRemove(entry.key_ptr.*).?;
+            var stopped = instance.value;
+            stopped.deinit();
+        }
+    }
+
+    fn instancePath(self: *const Server, allocator: std.mem.Allocator, name: []const u8) ![:0]const u8 {
+        if (!storage.validName(name)) return error.InvalidInstance;
+        return std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ self.named, name }, 0);
+    }
+
+    fn start(self: *Server, name: []const u8, requested_root: ?[]const u8, client: linux.fd_t) !void {
+        if (!storage.validName(name)) return error.InvalidInstance;
+        if (self.instances.contains(name)) return error.InstanceAlreadyRunning;
+        var arena = std.heap.ArenaAllocator.init(self.init.gpa);
+        errdefer arena.deinit();
+        const allocator = arena.allocator();
+        const init = withArena(self.init, &arena);
+        const image_lock = try storage.lockImages(init);
+        defer _ = linux.close(image_lock);
+        const owned_name = try allocator.dupe(u8, name);
+        const path = try self.instancePath(allocator, name);
+        const cwd = std.Io.Dir.cwd();
+        const created = blk: {
+            cwd.createDir(init.io, path, .fromMode(0o700)) catch |err| switch (err) {
+                error.PathAlreadyExists => break :blk false,
+                else => return err,
+            };
+            break :blk true;
+        };
+        errdefer if (created) cwd.deleteDir(init.io, path) catch {};
+        const workspace = try guest.Workspace.open(path);
+        errdefer {
+            if (created) workspace.remove(init) catch {};
+            workspace.release();
+        }
+        const directory: std.Io.Dir = .{ .handle = workspace.lock };
+        const root_option = if (requested_root) |value|
+            (if (std.fs.path.isAbsolute(value)) value else try storage.imagePath(init, value))
+        else
+            null;
+        const owned_root = if (created) blk: {
+            const root = root_option orelse self.base;
+            if (!std.fs.path.isAbsolute(root) or root.len >= linux.PATH_MAX) return error.InvalidInstance;
+            const saved = try directory.createFile(init.io, "base-path", .{ .exclusive = true, .permissions = .fromMode(0o600) });
+            defer saved.close(init.io);
+            try saved.writeStreamingAll(init.io, root);
+            break :blk try allocator.dupeSentinel(u8, root, 0);
+        } else blk: {
+            const saved = try storage.readInstanceRoot(init, directory);
+            if (root_option) |root| {
+                if (!std.mem.eql(u8, root, saved)) return error.InstanceBaseMismatch;
+            }
+            break :blk try allocator.dupeSentinel(u8, saved, 0);
+        };
+        const folder = try std.Io.Dir.openDirAbsolute(init.io, owned_root, .{});
+        folder.close(init.io);
+        try self.instances.ensureUnusedCapacity(init.gpa, 1);
+        var channel: [2]linux.fd_t = undefined;
+        if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &channel)) != .SUCCESS)
+            return error.JobChannelUnavailable;
+        var child_channel_open = true;
+        defer if (child_channel_open) {
+            _ = linux.close(channel[1]);
+        };
+        errdefer _ = linux.close(channel[0]);
+        var inherited: std.ArrayList(linux.fd_t) = .empty;
+        try inherited.appendSlice(allocator, &.{ self.listener, self.folder, self.lease, self.shutdown_fd, client, channel[0], image_lock });
+        var instances = self.instances.valueIterator();
+        while (instances.next()) |instance| {
+            try inherited.appendSlice(allocator, &.{ instance.workspace.lock, instance.jobs });
+            if (instance.audio) |fd| try inherited.append(allocator, fd);
+        }
+        const console = try checkedFd(linux.openat(workspace.lock, "console.log", .{
+            .ACCMODE = .WRONLY,
+            .APPEND = true,
+            .CREAT = true,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+            .NONBLOCK = true,
+        }, 0o600));
+        defer _ = linux.close(console);
+        var console_stat: linux.Statx = undefined;
+        if (linux.errno(linux.statx(console, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &console_stat)) != .SUCCESS or
+            console_stat.mode & linux.S.IFMT != linux.S.IFREG)
+            return error.ConsoleLogUnavailable;
+        const audio_path = try std.fs.path.join(allocator, &.{ path, brackish.AudioOutput.socket_name });
+        _ = linux.unlinkat(workspace.lock, brackish.AudioOutput.socket_name, 0);
+        const audio = brackish.AudioOutput.bind(audio_path) catch null;
+        errdefer if (audio) |fd| {
+            _ = linux.close(fd);
+            _ = linux.unlinkat(workspace.lock, brackish.AudioOutput.socket_name, 0);
+        };
+        if (audio) |fd| try inherited.append(allocator, fd);
+        var child = try guest.Child.startClosing(init, workspace, &.{ owned_root, "/sbin/launchd" }, false, null, null, null, inherited.items, self.child_signal_mask, channel[1], console);
+        errdefer child.deinit();
+        _ = linux.close(channel[1]);
+        child_channel_open = false;
+        var ready = [_]std.posix.pollfd{
+            .{ .fd = channel[0], .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = self.shutdown_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        if (try std.posix.poll(&ready, 10_000) == 0) return error.InstanceStartupTimedOut;
+        if (ready[1].revents != 0) return error.DaemonStopping;
+        var response: [1]u8 = undefined;
+        if (!std.mem.eql(u8, receive(channel[0], &response) catch return error.InstanceStartupFailed, "R"))
+            return error.InstanceStartupFailed;
+        self.instances.putAssumeCapacity(owned_name, .{ .arena = arena, .workspace = workspace, .child = child, .root = owned_root, .jobs = channel[0], .audio = audio });
+    }
+
+    fn generatedName(self: *Server, buffer: *[64]u8) ![]const u8 {
+        const adjectives = [_][]const u8{ "brisk", "quiet", "bright", "calm", "nimble", "steady", "bold", "patient" };
+        const nouns = [_][]const u8{ "otter", "tern", "marten", "fox", "wren", "heron", "badger", "lynx" };
+        for (0..64) |_| {
+            var random: [3]u16 = undefined;
+            self.init.io.random(std.mem.asBytes(&random));
+            const name = try std.fmt.bufPrint(buffer, "{s}-{s}-{d:0>4}", .{
+                adjectives[random[0] % adjectives.len], nouns[random[1] % nouns.len], random[2] % 10000,
+            });
+            var path: [linux.PATH_MAX]u8 = undefined;
+            const instance = try std.fmt.bufPrint(&path, "{s}/{s}", .{ self.named, name });
+            std.Io.Dir.cwd().access(self.init.io, instance, .{}) catch |err| switch (err) {
+                error.FileNotFound => return name,
+                else => return err,
+            };
+        }
+        return error.InstanceNameUnavailable;
+    }
+
+    fn exec(self: *Server, client: linux.fd_t) !void {
+        var packet: [JobChannel.max_payload]u8 = undefined;
+        const job = (try JobChannel.receive(client, &packet)) orelse return error.InvalidRequest;
+        defer job.deinit();
+        const header = "exec\x00";
+        if (!std.mem.startsWith(u8, job.payload, header)) return error.InvalidRequest;
+        const rest = job.payload[header.len..];
+        const end = std.mem.indexOfScalar(u8, rest, 0) orelse return error.InvalidRequest;
+        if (!storage.validName(rest[0..end])) return error.InvalidInstance;
+        const instance = self.instances.getPtr(rest[0..end]) orelse return error.InstanceNotFound;
+        if (job.files().len != 4 and job.files().len != 5 and job.files().len != 7 and job.files().len != 11) return error.InvalidRequest;
+        var descriptors = job.descriptors;
+        descriptors[3] = client;
+        try JobChannel.send(instance.jobs, rest[end + 1 ..], descriptors[0..job.files().len]);
+    }
+
+    fn printStopped(self: *const Server, client: linux.fd_t) !void {
+        const io = self.init.io;
+        const folder = try std.Io.Dir.openDirAbsolute(io, self.named, .{ .iterate = true, .follow_symlinks = false });
+        defer folder.close(io);
+        var entries = folder.iterate();
+        while (try entries.next(io)) |entry| {
+            if (entry.kind != .directory or !storage.validName(entry.name) or self.instances.contains(entry.name)) continue;
+            const instance = folder.openDir(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            defer instance.close(io);
+            var arena = std.heap.ArenaAllocator.init(self.init.gpa);
+            defer arena.deinit();
+            const root = storage.readInstanceRoot(withArena(self.init, &arena), instance) catch |err| switch (err) {
+                error.FileNotFound, error.InvalidInstance => continue,
+                else => return err,
+            };
+            var line: [packet_capacity]u8 = undefined;
+            try send(client, try std.fmt.bufPrint(&line, "L{s}\t{s}\tstopped\n", .{ entry.name, root }));
+        }
+    }
+
+    fn showLogs(self: *const Server, client: linux.fd_t, name: ?[]const u8) !void {
+        const io = self.init.io;
+        const folder = try std.Io.Dir.openDirAbsolute(io, self.named, .{ .iterate = true, .follow_symlinks = false });
+        defer folder.close(io);
+        if (name) |instance| {
+            if (!storage.validName(instance)) return error.InvalidInstance;
+            try sendConsole(io, folder, client, instance, false);
+            return;
+        }
+        var entries = folder.iterate();
+        while (try entries.next(io)) |entry| {
+            if (entry.kind != .directory or !storage.validName(entry.name)) continue;
+            sendConsole(io, folder, client, entry.name, true) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+        }
+    }
+
+    fn request(self: *Server, client: linux.fd_t, packet: []const u8) !void {
+        var fields = std.mem.splitScalar(u8, packet, 0);
+        const command = std.meta.stringToEnum(Command, fields.next() orelse return error.InvalidRequest) orelse return error.InvalidRequest;
+        const name = fields.next();
+        const root = fields.next();
+        if (fields.next() != null) return error.InvalidRequest;
+        switch (command) {
+            .exec => return error.InvalidRequest,
+            .build_root => {
+                if (!sameOwner(client)) return error.NixBuilderAccessDenied;
+                const id = name orelse return error.InvalidRequest;
+                if (root != null or !storage.validName(id)) return error.InvalidRequest;
+                var arena = std.heap.ArenaAllocator.init(self.init.gpa);
+                defer arena.deinit();
+                const init = withArena(self.init, &arena);
+                const path = if (self.instances.getPtr(id)) |instance| instance.root else try storage.imagePath(init, id);
+                const directory = try std.Io.Dir.openDirAbsolute(init.io, path, .{});
+                directory.close(init.io);
+                var response: [packet_capacity]u8 = undefined;
+                return send(client, try std.fmt.bufPrint(&response, "L{s}", .{path}));
+            },
+            .desktop_input => {
+                const id = name orelse return error.InvalidRequest;
+                if (root != null or !storage.validName(id)) return error.InvalidRequest;
+                const instance = self.instances.getPtr(id) orelse return error.InstanceNotFound;
+                const input = try brackish.DesktopInput.open(self.init.io, instance.workspace.path, self.init.gpa);
+                defer input.deinit();
+                if (instance.audio) |fd| return JobChannel.send(client, "K", &.{ input.keyboard, input.mouse, fd });
+                return JobChannel.send(client, "K", &.{ input.keyboard, input.mouse });
+            },
+            .images, .rmi, .import => {
+                var arena = std.heap.ArenaAllocator.init(self.init.gpa);
+                defer arena.deinit();
+                const init = withArena(self.init, &arena);
+                const images = @import("image_commands.zig");
+                switch (command) {
+                    .images => {
+                        if (name != null) return error.InvalidRequest;
+                        try storage.listImages(init, client, sendOutput);
+                    },
+                    .rmi => {
+                        if (root != null) return error.InvalidRequest;
+                        try images.removeImage(init, name orelse return error.InvalidRequest);
+                    },
+                    .import => {
+                        const path = name orelse return error.InvalidRequest;
+                        if (!std.fs.path.isAbsolute(path)) return error.InvalidRequest;
+                        try images.importImage(init, path, root orelse "default");
+                    },
+                    else => unreachable,
+                }
+            },
+            .start => if (name) |instance_name| {
+                try self.start(instance_name, root, client);
+            } else {
+                var generated: [64]u8 = undefined;
+                const instance_name = try self.generatedName(&generated);
+                try self.start(instance_name, null, client);
+                var response: [68]u8 = undefined;
+                try send(client, try std.fmt.bufPrint(&response, "L{s}\n", .{instance_name}));
+            },
+            .stop => {
+                if (root != null) return error.InvalidRequest;
+                var stopped = (self.instances.fetchRemove(name orelse return error.InvalidRequest) orelse return error.InstanceNotFound).value;
+                stopped.deinit();
+            },
+            .rm => {
+                if (root != null) return error.InvalidRequest;
+                const instance_name = name orelse return error.InvalidRequest;
+                if (self.instances.contains(instance_name)) return error.InstanceAlreadyRunning;
+                var arena = std.heap.ArenaAllocator.init(self.init.gpa);
+                defer arena.deinit();
+                const init = withArena(self.init, &arena);
+                const workspace = try guest.Workspace.open(try self.instancePath(arena.allocator(), instance_name));
+                defer workspace.release();
+                _ = try storage.readInstanceRoot(init, .{ .handle = workspace.lock });
+                try workspace.remove(init);
+            },
+            .dmesg => {
+                if (root != null) return error.InvalidRequest;
+                try self.showLogs(client, name);
+            },
+            .list, .ps => {
+                const all = if (name) |option|
+                    command == .ps and std.mem.eql(u8, option, "--all")
+                else
+                    false;
+                if (root != null or (name != null and !all)) return error.InvalidRequest;
+                var entries = self.instances.iterator();
+                var line: [packet_capacity]u8 = undefined;
+                while (entries.next()) |entry| {
+                    const record = try std.fmt.bufPrint(&line, "L{s}\t{s}{s}\n", .{
+                        entry.key_ptr.*, entry.value_ptr.root, if (all) "\trunning" else "",
+                    });
+                    try send(client, record);
+                    if (command == .ps) try printProcesses(self.init, client, entry.value_ptr.child.pid, 1);
+                }
+                if (all) try self.printStopped(client);
+            },
+        }
+        try send(client, "K");
+    }
+};
+
+fn sendConsole(io: std.Io, folder: std.Io.Dir, client: linux.fd_t, name: []const u8, header: bool) !void {
+    const instance = try folder.openDir(io, name, .{ .follow_symlinks = false });
+    defer instance.close(io);
+    const log = try instance.openFile(io, "console.log", .{ .follow_symlinks = false, .allow_directory = false });
+    defer log.close(io);
+    const info = try log.stat(io);
+    if (info.kind != .file) return error.ConsoleLogUnavailable;
+    if (header) {
+        var label: [80]u8 = undefined;
+        try sendOutput(client, try std.fmt.bufPrint(&label, "\n[{s}]\n", .{name}));
+    }
+    var buffer: [4096]u8 = undefined;
+    var offset = info.size -| (64 * 1024);
+    while (offset < info.size) {
+        const limit: usize = @intCast(@min(info.size - offset, buffer.len));
+        const count = try log.readPositionalAll(io, buffer[0..limit], offset);
+        if (count == 0) break;
+        try sendOutput(client, buffer[0..count]);
+        offset += count;
+    }
+}
+
+fn sendOutput(client: linux.fd_t, line: []const u8) !void {
+    var packet: [packet_capacity]u8 = undefined;
+    if (line.len >= packet.len) return error.DaemonResponseTooLong;
+    packet[0] = 'L';
+    @memcpy(packet[1..][0..line.len], line);
+    try send(client, packet[0 .. line.len + 1]);
+}
+
+fn printProcesses(init: std.process.Init, client: linux.fd_t, pid: linux.pid_t, depth: usize) !void {
+    if (depth > 32) return;
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    var path_buffer: [64]u8 = undefined;
+    const comm_path = try std.fmt.bufPrint(&path_buffer, "/proc/{d}/comm", .{pid});
+    var name_buffer: [64]u8 = undefined;
+    const name_file = cwd.openFile(io, comm_path, .{}) catch return;
+    const name_size = name_file.readPositionalAll(io, &name_buffer, 0) catch 0;
+    name_file.close(io);
+    const comm = std.mem.trimEnd(u8, name_buffer[0..name_size], "\n");
+    for (name_buffer[0..comm.len]) |*byte| {
+        if (std.ascii.isControl(byte.*)) byte.* = '?';
+    }
+    const name = if (std.mem.startsWith(u8, comm, "bk:")) comm["bk:".len..] else comm;
+    var line: [160]u8 = undefined;
+    const indent: [64]u8 = @splat(' ');
+    try send(client, try std.fmt.bufPrint(&line, "L{s}{d} {s}\n", .{ indent[0 .. depth * 2], pid, name }));
+    const child_path = try std.fmt.bufPrint(&path_buffer, "/proc/{d}/task/{d}/children", .{ pid, pid });
+    const children_file = cwd.openFile(io, child_path, .{}) catch return;
+    defer children_file.close(io);
+    const children = try init.gpa.alloc(u8, 64 * 1024);
+    defer init.gpa.free(children);
+    const length = children_file.readStreaming(io, &.{children}) catch return;
+    var ids = std.mem.tokenizeAny(u8, children[0..length], " \n");
+    while (ids.next()) |id| {
+        const child = std.fmt.parseInt(linux.pid_t, id, 10) catch continue;
+        if (child > 0) try printProcesses(init, client, child, depth + 1);
+    }
+}
+
+fn withArena(init: std.process.Init, arena: *std.heap.ArenaAllocator) std.process.Init {
+    var result = init;
+    result.arena = arena;
+    return result;
+}
+
+pub fn serve(init: std.process.Init) !void {
+    var signals = linux.sigemptyset();
+    linux.sigaddset(&signals, .TERM);
+    linux.sigaddset(&signals, .INT);
+    var previous: linux.sigset_t = undefined;
+    if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &signals, &previous)) != .SUCCESS)
+        return error.DaemonSignalSetupFailed;
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &previous, null);
+    const shutdown_fd = try checkedFd(linux.signalfd(-1, &signals, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK));
+    defer _ = linux.close(shutdown_fd);
+    const directory = try storage.state(init);
+    _ = try std.Io.Dir.cwd().createDirPathStatus(init.io, directory, .fromMode(0o700));
+    const folder = try std.Io.Dir.openDirAbsolute(init.io, directory, .{ .follow_symlinks = false });
+    defer folder.close(init.io);
+    var info: linux.Statx = undefined;
+    if (linux.errno(linux.statx(folder.handle, "", linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true }, &info)) != .SUCCESS or
+        !info.mask.UID or !info.mask.MODE or info.uid != linux.geteuid() or info.mode & 0o022 != 0)
+        return error.UnsafeDaemonDirectory;
+    const lease = try checkedFd(linux.openat(folder.handle, "daemon.lock", .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600));
+    defer _ = linux.close(lease);
+    if (linux.errno(linux.flock(lease, 2 | 4)) != .SUCCESS) return error.DaemonAlreadyRunning;
+    const path = try storage.socket(init);
+    const activated = try systemListener(init, path);
+    const listener = activated orelse try bindListener(path);
+    defer _ = linux.close(listener);
+    defer if (activated == null) {
+        _ = linux.unlinkat(linux.AT.FDCWD, path, 0);
+    };
+    const overlays = try std.fs.path.join(init.arena.allocator(), &.{ directory, "overlays" });
+    _ = try std.Io.Dir.cwd().createDirPathStatus(init.io, overlays, .fromMode(0o700));
+    guest.reapWorkspaces(init, overlays);
+    const named = try std.fs.path.join(init.arena.allocator(), &.{ overlays, "instances" });
+    _ = try std.Io.Dir.cwd().createDirPathStatus(init.io, named, .fromMode(0o700));
+    var server: Server = .{
+        .init = init,
+        .named = named,
+        .base = try storage.imagePath(init, "default"),
+        .listener = listener,
+        .folder = folder.handle,
+        .lease = lease,
+        .shutdown_fd = shutdown_fd,
+        .child_signal_mask = &previous,
+    };
+    defer {
+        var instances = server.instances.valueIterator();
+        while (instances.next()) |instance| instance.deinit();
+        server.instances.deinit(init.gpa);
+    }
+
+    while (true) {
+        server.reap();
+        var poll = [_]std.posix.pollfd{
+            .{ .fd = listener, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = shutdown_fd, .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        if (try std.posix.poll(&poll, 250) == 0) continue;
+        if (shutdownRequested(poll[1])) return;
+        const client = checkedFd(linux.accept4(listener, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK)) catch continue;
+        defer _ = linux.close(client);
+        // For the systemd socket, filesystem permissions authorize members
+        // of the configured group, including supplementary group membership.
+        if (activated == null and !sameOwner(client)) continue;
+        poll[0] = .{ .fd = client, .events = std.posix.POLL.IN, .revents = 0 };
+        if (try std.posix.poll(&poll, 250) == 0) continue;
+        if (shutdownRequested(poll[1])) return;
+        var packet: [packet_capacity]u8 = undefined;
+        var first: [1]u8 = undefined;
+        if (linux.recvfrom(client, &first, 1, linux.MSG.PEEK, null, null) != 1) continue;
+        const result = if (first[0] == 'e')
+            server.exec(client)
+        else blk: {
+            const received = receive(client, &packet) catch continue;
+            break :blk server.request(client, received);
+        };
+        result catch |err| {
+            var response: [160]u8 = undefined;
+            const message = std.fmt.bufPrint(&response, "E{s}", .{@errorName(err)}) catch continue;
+            send(client, message) catch {};
+        };
+    }
+}
+
+fn shutdownRequested(poll: std.posix.pollfd) bool {
+    if (poll.revents & std.posix.POLL.IN == 0) return false;
+    var event: linux.signalfd_siginfo = undefined;
+    _ = linux.read(poll.fd, @ptrCast(&event), @sizeOf(linux.signalfd_siginfo));
+    return true;
+}
+
+pub fn runClient(init: std.process.Init, args: []const [:0]const u8) !u8 {
+    return runClientWithDisplay(init, args, null);
+}
+
+pub fn runClientWithDisplay(init: std.process.Init, args: []const [:0]const u8, display: ?linux.fd_t) !u8 {
+    const command = std.meta.stringToEnum(Command, args[0]) orelse return error.InvalidRequest;
+    const expected: usize = switch (command) {
+        .start => 3,
+        .list, .images => 1,
+        .dmesg => if (args.len == 2) 2 else 1,
+        .ps => if (args.len == 2 and std.mem.eql(u8, args[1], "--all")) 2 else 1,
+        .stop, .rm, .rmi => 2,
+        .import => if (args.len == 3) 3 else 2,
+        .exec => 0,
+        .desktop_input, .build_root => return error.InvalidRequest,
+    };
+    if (command == .exec) {
+        if (args.len < 2 or !storage.validName(args[1]) or (args.len >= 3 and !std.fs.path.isAbsolute(args[2]))) return error.InvalidRequest;
+    } else if (args.len != expected and !(command == .start and args.len < 3)) return error.InvalidRequest;
+    const fd = try connectClient(init);
+    defer _ = linux.close(fd);
+    var terminal = if (command == .exec and display == null) try @import("exec_terminal.zig").open() else null;
+    defer if (terminal) |*tty| tty.close();
+    const fields = if (command == .exec and (terminal != null or args.len == 2)) blk: {
+        const allocator = init.arena.allocator();
+        var formatted: std.ArrayList([:0]const u8) = .empty;
+        try formatted.appendSlice(allocator, args[0..2]);
+        if (terminal != null) {
+            const term = init.environ_map.get("TERM") orelse "dumb";
+            const guest_term = if (std.mem.eql(u8, term, "xterm-ghostty")) "xterm" else term;
+            try formatted.append(allocator, try std.fmt.allocPrintSentinel(allocator, "TERM={s}", .{guest_term}, 0));
+        }
+        try formatted.appendSlice(allocator, if (args.len == 2) &.{"/bin/sh"} else args[2..]);
+        break :blk formatted.items;
+    } else args;
+    var packet: [JobChannel.max_payload]u8 = undefined;
+    var length: usize = 0;
+    for (fields, 0..) |arg, index| {
+        const field = if (command == .import and index == 1 and !std.fs.path.isAbsolute(arg))
+            try std.Io.Dir.cwd().realPathFileAlloc(init.io, arg, init.arena.allocator())
+        else
+            arg;
+        if (field.len >= packet.len - length) return error.RequestTooLarge;
+        if (index != 0) {
+            packet[length] = 0;
+            length += 1;
+        }
+        @memcpy(packet[length..][0..field.len], field);
+        length += field.len;
+    }
+    if (command == .exec) {
+        packet[length] = 0;
+        const stdio: JobChannel.Descriptors = if (terminal) |tty| .{ tty.slave, tty.slave, tty.slave, fd } else .{ 0, 1, 2, fd };
+        if (display) |socket| {
+            try JobChannel.send(fd, packet[0 .. length + 1], &(stdio ++ .{socket}));
+        } else {
+            try JobChannel.send(fd, packet[0 .. length + 1], &stdio);
+        }
+        if (terminal) |*tty| try tty.relay(init.io, fd);
+    } else {
+        try send(fd, packet[0..length]);
+    }
+    while (true) {
+        const response = try receive(fd, &packet);
+        switch (response[0]) {
+            'L' => try std.Io.File.stdout().writeStreamingAll(init.io, response[1..]),
+            'K' => return 0,
+            'X' => if (response.len == 2 and command == .exec) return response[1] else return error.InvalidDaemonResponse,
+            'E' => {
+                guest.writeDiagnostic(init.io, "brackish: {s}\n", .{response[1..]});
+                return 1;
+            },
+            else => return error.InvalidDaemonResponse,
+        }
+    }
+}
+
+fn bindListener(path: [:0]const u8) !linux.fd_t {
+    var info: linux.Statx = undefined;
+    switch (linux.errno(linux.statx(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .UID = true }, &info))) {
+        .SUCCESS => {
+            if (!info.mask.TYPE or !info.mask.UID or info.uid != linux.geteuid() or info.mode & linux.S.IFMT != linux.S.IFSOCK)
+                return error.ControlSocketUnavailable;
+            if (linux.errno(linux.unlinkat(linux.AT.FDCWD, path, 0)) != .SUCCESS) return error.ControlSocketUnavailable;
+        },
+        .NOENT => {},
+        else => return error.ControlSocketUnavailable,
+    }
+    const listener = try newSocket();
+    errdefer _ = linux.close(listener);
+    const addr = try address(path);
+    const previous_mask = linux.syscall1(.umask, 0o177);
+    const bound = linux.bind(listener, @ptrCast(&addr), addressSize(path));
+    _ = linux.syscall1(.umask, previous_mask);
+    if (linux.errno(bound) != .SUCCESS) return error.ControlSocketUnavailable;
+    errdefer _ = linux.unlinkat(linux.AT.FDCWD, path, 0);
+    if (linux.errno(linux.listen(listener, 16)) != .SUCCESS) return error.ControlSocketUnavailable;
+    return listener;
+}
+
+fn systemListener(init: std.process.Init, path: [:0]const u8) !?linux.fd_t {
+    const pid = init.environ_map.get("LISTEN_PID") orelse return null;
+    if ((std.fmt.parseInt(usize, pid, 10) catch return error.InvalidControlSocket) != linux.getpid()) return null;
+    if (linux.geteuid() != 0 or !std.mem.eql(u8, path, storage.system_socket) or
+        !std.mem.eql(u8, init.environ_map.get("LISTEN_FDS") orelse "", "1"))
+        return error.InvalidControlSocket;
+    const fd = 3;
+    var local: linux.sockaddr.un = .{ .path = @splat(0) };
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.un);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&local), &len)) != .SUCCESS or
+        local.family != linux.AF.UNIX or len != addressSize(path) or
+        !std.mem.eql(u8, local.path[0..path.len], path))
+        return error.InvalidControlSocket;
+    var value: c_int = 0;
+    for ([_]u32{ linux.SO.TYPE, linux.SO.ACCEPTCONN }, [_]c_int{ linux.SOCK.SEQPACKET, 1 }) |option, expected| {
+        len = @sizeOf(c_int);
+        if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, option, std.mem.asBytes(&value), &len)) != .SUCCESS or
+            len != @sizeOf(c_int) or value != expected)
+            return error.InvalidControlSocket;
+    }
+    if (linux.errno(linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC)) != .SUCCESS)
+        return error.InvalidControlSocket;
+    return fd;
+}
+
+fn connectClient(init: std.process.Init) !linux.fd_t {
+    const path = try storage.socket(init);
+    return connectControl(path, false) catch |err| switch (err) {
+        error.DaemonUnavailable => if (linux.geteuid() != 0 and init.environ_map.get("BRACKISH_DAEMON_DIR") == null)
+            connectControl(storage.system_socket, true)
+        else
+            err,
+        else => err,
+    };
+}
+
+fn connectControl(path: [:0]const u8, system: bool) !linux.fd_t {
+    const addr = try address(path);
+    const fd = try newSocket();
+    errdefer _ = linux.close(fd);
+    switch (linux.errno(linux.connect(fd, &addr, addressSize(path)))) {
+        .SUCCESS => {},
+        .NOENT, .CONNREFUSED => return error.DaemonUnavailable,
+        .ACCES => return if (system) error.DaemonUnavailable else error.DaemonConnectFailed,
+        else => return error.DaemonConnectFailed,
+    }
+    if (!peerIsUid(fd, if (system) 0 else linux.geteuid())) return error.InvalidDaemonPeer;
+    return fd;
+}
+
+pub const DesktopClient = struct {
+    fd: linux.fd_t,
+
+    pub const Devices = struct {
+        input: brackish.DesktopInput,
+        audio: ?linux.fd_t,
+
+        pub fn deinit(self: Devices) void {
+            self.input.deinit();
+            if (self.audio) |fd| _ = linux.close(fd);
+        }
+    };
+
+    pub fn openDevices(init: std.process.Init, id: []const u8) !Devices {
+        const fd = try connectClient(init);
+        defer _ = linux.close(fd);
+        var command: [96]u8 = undefined;
+        try send(fd, try std.fmt.bufPrint(&command, "desktop_input\x00{s}", .{id}));
+        var ready = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&ready, 10_000) == 0) return error.DesktopInputUnavailable;
+        var packet: [JobChannel.max_payload]u8 = undefined;
+        const reply = (JobChannel.receive(fd, &packet) catch return error.DesktopInputUnavailable) orelse
+            return error.DesktopInputUnavailable;
+        errdefer reply.deinit();
+        if (!std.mem.eql(u8, reply.payload, "K") or (reply.files().len != 2 and reply.files().len != 3))
+            return error.InvalidDaemonResponse;
+        return .{
+            .input = .{ .keyboard = reply.descriptors[0], .mouse = reply.descriptors[1] },
+            .audio = if (reply.files().len == 3) reply.descriptors[2] else null,
+        };
+    }
+
+    pub const Scanout = struct {
+        queue_fd: linux.fd_t,
+        event_fd: linux.fd_t,
+        buffers: brackish.Framebuffer.FlipBuffers,
+    };
+
+    pub fn start(init: std.process.Init, args: []const [:0]const u8, wayland_path: []const u8, display: brackish.Framebuffer.Session, present_fd: linux.fd_t, scanout: ?Scanout) !DesktopClient {
+        const fd = try connectClient(init);
+        errdefer _ = linux.close(fd);
+        const wayland = try connectWayland(wayland_path);
+        defer _ = linux.close(wayland);
+        var packet: [JobChannel.max_payload]u8 = undefined;
+        const header = std.fmt.bufPrint(&packet, "exec\x00{s}\x00DESKTOP={d},{d},{d}\x00", .{
+            args[0], display.geometry.width, display.geometry.height, if (scanout) |direct| direct.buffers.pitch else 0,
+        }) catch return error.RequestTooLarge;
+        var used = header.len;
+        for (args[1..]) |arg| {
+            if (arg.len >= packet.len - used) return error.RequestTooLarge;
+            @memcpy(packet[used..][0..arg.len], arg);
+            used += arg.len;
+            packet[used] = 0;
+            used += 1;
+        }
+        const base = [_]linux.fd_t{ 0, 1, 2, fd, wayland, display.fd, present_fd };
+        if (scanout) |direct| {
+            try JobChannel.send(fd, packet[0..used], &(base ++ .{ direct.queue_fd, direct.event_fd } ++ direct.buffers.descriptors));
+        } else {
+            try JobChannel.send(fd, packet[0..used], &base);
+        }
+        var ready = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&ready, 10_000) == 0) return error.DesktopStartupTimedOut;
+        const response = try receive(fd, &packet);
+        if (!std.mem.eql(u8, response, "R")) {
+            if (response[0] == 'E') guest.writeDiagnostic(init.io, "brackish: {s}\n", .{response[1..]});
+            return error.DesktopStartupFailed;
+        }
+        return .{ .fd = fd };
+    }
+
+    pub fn wait(self: DesktopClient, io: std.Io) !?u8 {
+        var packet: [256]u8 = undefined;
+        const result = linux.recvfrom(self.fd, &packet, packet.len, linux.MSG.DONTWAIT | linux.MSG.TRUNC, null, null);
+        switch (linux.errno(result)) {
+            .INTR, .AGAIN => return null,
+            .SUCCESS => {},
+            else => return error.DaemonReceiveFailed,
+        }
+        if (result == 2 and packet[0] == 'X') return packet[1];
+        if (result > 1 and result <= packet.len and packet[0] == 'E') {
+            guest.writeDiagnostic(io, "brackish: {s}\n", .{packet[1..result]});
+            return 1;
+        }
+        return error.InvalidDaemonResponse;
+    }
+
+    pub fn deinit(self: DesktopClient) void {
+        _ = linux.shutdown(self.fd, linux.SHUT.RDWR);
+        _ = linux.close(self.fd);
+    }
+};
+
+pub fn resolveBuildRoot(init: std.process.Init, id: []const u8) ![:0]const u8 {
+    if (!storage.validName(id)) return error.InvalidImageName;
+    const fd = try connectClient(init);
+    defer _ = linux.close(fd);
+    var command: [96]u8 = undefined;
+    try send(fd, try std.fmt.bufPrint(&command, "build_root\x00{s}", .{id}));
+    var response: [packet_capacity]u8 = undefined;
+    const packet = try receive(fd, &response);
+    if (packet[0] == 'E') {
+        guest.writeDiagnostic(init.io, "brackish: {s}\n", .{packet[1..]});
+        return error.NixBuilderRootUnavailable;
+    }
+    if (packet[0] != 'L' or !std.fs.path.isAbsolute(packet[1..])) return error.InvalidDaemonResponse;
+    return init.arena.allocator().dupeSentinel(u8, packet[1..], 0);
+}
+
+pub fn connectWayland(path: []const u8) !linux.fd_t {
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    if (!std.fs.path.isAbsolute(path) or path.len >= addr.path.len) return error.InvalidWaylandDisplayPath;
+    @memcpy(addr.path[0..path.len], path);
+    const opened = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.WaylandSocketOpenFailed;
+    const fd: linux.fd_t = @intCast(opened);
+    errdefer _ = linux.close(fd);
+    if (linux.errno(linux.connect(fd, @ptrCast(&addr), addressSize(path))) != .SUCCESS)
+        return error.WaylandDisplayConnectFailed;
+    return fd;
+}
+
+fn address(path: []const u8) !linux.sockaddr.un {
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    if (!std.fs.path.isAbsolute(path) or path.len >= addr.path.len) return error.InvalidControlSocketPath;
+    @memcpy(addr.path[0..path.len], path);
+    return addr;
+}
+
+fn addressSize(path: []const u8) linux.socklen_t {
+    return @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len + 1);
+}
+
+fn checkedFd(result: usize) !linux.fd_t {
+    if (linux.errno(result) != .SUCCESS) return error.ControlSocketUnavailable;
+    return @intCast(result);
+}
+
+fn newSocket() !linux.fd_t {
+    return checkedFd(linux.socket(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0));
+}
+
+fn sameOwner(fd: linux.fd_t) bool {
+    return peerIsUid(fd, linux.geteuid());
+}
+
+fn peerIsUid(fd: linux.fd_t, uid: linux.uid_t) bool {
+    const Peer = extern struct { pid: linux.pid_t, uid: linux.uid_t, gid: linux.gid_t };
+    var peer: Peer = undefined;
+    var size: linux.socklen_t = @sizeOf(Peer);
+    return linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&peer), &size)) == .SUCCESS and
+        size == @sizeOf(Peer) and peer.uid == uid;
+}
+
+fn send(fd: linux.fd_t, packet: []const u8) !void {
+    while (true) {
+        const result = linux.sendto(fd, packet.ptr, packet.len, linux.MSG.NOSIGNAL, null, 0);
+        if (linux.errno(result) == .INTR) continue;
+        if (result != packet.len) return error.DaemonSendFailed;
+        return;
+    }
+}
+
+fn receive(fd: linux.fd_t, packet: []u8) ![]const u8 {
+    while (true) {
+        const result = linux.recvfrom(fd, packet.ptr, packet.len, linux.MSG.TRUNC, null, null);
+        if (linux.errno(result) == .INTR) continue;
+        if (linux.errno(result) != .SUCCESS or result == 0 or result > packet.len) return error.DaemonReceiveFailed;
+        return packet[0..result];
+    }
+}

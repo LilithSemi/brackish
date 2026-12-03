@@ -8,16 +8,19 @@ const sandbox_profile = @import("sandbox_profile.zig");
 
 const machine = if (builtin.cpu.arch == .aarch64) "arm64" else "x86_64";
 pub const cpu_type = if (builtin.cpu.arch == .aarch64) std.macho.CPU_TYPE_ARM64 else std.macho.CPU_TYPE_X86_64;
+pub const hostname_oid: [2]u32 = .{ 1, 10 };
+pub const product_version_oid: [2]u32 = .{ 1, 101 };
+pub const release_type_oid: [2]u32 = .{ 1, 103 };
 pub const proc_cputype_oid: [2]u32 = .{ 0, 0x7000 };
 const cpu_subtype_arm64_all: i32 = 0;
 pub const cpu_subtype = if (builtin.cpu.arch == .aarch64) cpu_subtype_arm64_all else std.macho.CPU_SUBTYPE_X86_64_ALL;
 const cpu_type_bytes = std.mem.toBytes(cpu_type);
 const cpu_subtype_bytes = std.mem.toBytes(cpu_subtype);
 const argument_limit = std.mem.toBytes(@as(u32, process.argument_limit));
-const hostname = "puredarwin";
+pub const hostname = "puredarwin";
 const release = "25.5.0";
 const build_version = "25F74";
-const product_version = "26.5";
+pub const product_version = "26.5";
 const hv_vmm_present = [4]u8{ 0, 0, 0, 0 };
 pub const kernel_version = "Brackish Darwin " ++ release;
 pub const KernelMessages = struct {
@@ -180,6 +183,7 @@ const Oid = struct {
     mib: [2]u32,
     kind: u32,
     format: [:0]const u8,
+    writable: bool = false,
 };
 
 const oids = [_]Oid{
@@ -188,12 +192,13 @@ const oids = [_]Oid{
     .{ .name = "kern.osrelease", .mib = .{ 1, 2 }, .kind = 3, .format = "A" },
     .{ .name = "kern.version", .mib = .{ 1, 4 }, .kind = 3, .format = "A" },
     .{ .name = "kern.argmax", .mib = .{ 1, 8 }, .kind = 2, .format = "I" },
-    .{ .name = "kern.hostname", .mib = .{ 1, 10 }, .kind = 3, .format = "A" },
+    .{ .name = "kern.hostname", .mib = hostname_oid, .kind = 3, .format = "A", .writable = true },
     .{ .name = "kern.boottime", .mib = .{ 1, 21 }, .kind = 5, .format = "S,timeval" },
     .{ .name = "kern.osversion", .mib = .{ 1, 65 }, .kind = 3, .format = "A" },
     .{ .name = "kern.msgbuf", .mib = .{ 1, 100 }, .kind = 2, .format = "I" },
-    .{ .name = "kern.osproductversion", .mib = .{ 1, 101 }, .kind = 3, .format = "A" },
+    .{ .name = "kern.osproductversion", .mib = product_version_oid, .kind = 3, .format = "A", .writable = true },
     .{ .name = "kern.hv_vmm_present", .mib = .{ 1, 102 }, .kind = 2, .format = "I" },
+    .{ .name = "kern.osreleasetype", .mib = release_type_oid, .kind = 3, .format = "A", .writable = true },
     .{ .name = "kern.pd_dri.major", .mib = dri_major_oid, .kind = 2, .format = "I" },
     .{ .name = "kern.pd_dri.devices", .mib = dri_devices_oid, .kind = 3, .format = "A" },
     .{ .name = "kern.brackish.sandbox_profile_version", .mib = .{ 1, 1002 }, .kind = 2, .format = "I" },
@@ -235,7 +240,8 @@ pub fn metadata(operation: u32, mib: []const u32, storage: *Storage, has_dri: bo
         return switch (operation) {
             1 => oid.name[0 .. oid.name.len + 1],
             4 => blk: {
-                std.mem.writeInt(u32, storage[0..4], 0x80000000 | oid.kind, .little);
+                const flags: u32 = if (oid.writable) 0xc0000000 else 0x80000000;
+                std.mem.writeInt(u32, storage[0..4], flags | oid.kind, .little);
                 @memcpy(storage[4..][0 .. oid.format.len + 1], oid.format[0 .. oid.format.len + 1]);
                 break :blk storage[0 .. 5 + oid.format.len];
             },

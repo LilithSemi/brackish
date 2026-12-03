@@ -1,5 +1,8 @@
 const std = @import("std");
 
+pub const DiskImage = @import("brackish/DiskImage.zig");
+pub const Ext4 = @import("brackish/Ext4.zig");
+pub const JobChannel = @import("brackish/JobChannel.zig");
 pub const Environment = @import("brackish/Environment.zig");
 pub const Executable = @import("brackish/Executable.zig");
 pub const Account = @import("brackish/Account.zig");
@@ -16,6 +19,7 @@ test {
     _ = @import("brackish/tests.zig");
     _ = @import("brackish/startup.zig");
     _ = @import("brackish/trace.zig");
+    _ = JobChannel;
     _ = @import("brackish/sandbox_profile.zig");
     _ = @import("brackish/descriptor_notification.zig");
     _ = @import("brackish/MachMemoryBacking.zig");

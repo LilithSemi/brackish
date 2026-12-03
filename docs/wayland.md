@@ -1,29 +1,17 @@
 # Wayland graphics
 
-For Wayland transport testing, a launcher can pass an already-connected
-Unix stream socket as an inherited descriptor and set `BRACKISH_WAYLAND_FD`
-to its number. Brackish sets `WAYLAND_SOCKET` in the initial guest executable's
-environment. The socket and exported guest variables can pass through a guest
-shell to the Wayland client.
-To connect from the CLI, set `BRACKISH_WAYLAND_DISPLAY` to the absolute path
-of that compositor's socket:
+Start the daemon and a graphical container before opening a display. Use the
+same daemon identity for `start` and the graphical commands.
 
 ```sh
-BRACKISH_WAYLAND_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" \
-  zig-out/bin/brackish run ./result-graphical /path/to/guest-wayland-client
+zig-out/bin/brackish start graphical "$(realpath result-graphical)"
+zig-out/bin/brackish window graphical /Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
+zig-out/bin/brackish desktop graphical
 ```
 
-To let several guest apps open independent connections to the host compositor,
-mount its socket into a private overlay and launch the apps from a guest shell:
-
-```sh
-zig-out/bin/brackish window ./result-graphical /bin/sh
-```
-
-Guest apps inherit `WAYLAND_DISPLAY=wayland-brackish` and libwayland resolves
-it inside `XDG_RUNTIME_DIR`. On ARM64, two concurrent guest clients used
-independent connections to submit separate shared-memory buffers. A host-side Wayland test
-server checked pixels in each buffer and returned both frame callbacks.
+`window` connects to the host compositor named by `WAYLAND_DISPLAY` in
+`XDG_RUNTIME_DIR` and passes that connection to the guest program as
+`WAYLAND_SOCKET`. Run `window` for each independent Wayland connection.
 
 On ARM64, a Mach-O client built with PureDarwin's vendored libwayland used
 this path to submit a shared-memory xdg-shell window and receive a frame
@@ -45,17 +33,18 @@ A separate guest-to-guest probe verified delivery of a synthetic keyboard
 event and mapping of the accompanying keymap descriptor.
 
 On a Wayland host, `desktop` opens a Lattice window, runs a nested compositor,
-and routes guest Wayland windows into that window:
+and routes guest Wayland windows into that window. By default it starts
+Argon with `/usr/libexec/argon-session`. You can also pass a guest executable:
 
 ```sh
-zig-out/bin/brackish desktop ./result-graphical /bin/sh
+zig-out/bin/brackish desktop graphical /bin/sh
 ```
 
 To start the graphical rootfs's Sway as a nested compositor, use its packaged
 configuration and let it connect to Lattice over Wayland:
 
 ```sh
-zig-out/bin/brackish desktop ./result-graphical /bin/sway -c /etc/sway/config
+zig-out/bin/brackish desktop graphical /bin/sway -c /etc/sway/config
 ```
 
 Starting Sway from a plain guest shell without a parent display makes wlroots
@@ -65,5 +54,5 @@ Guest Wayland applications can also open individual windows on the host
 compositor. `window` uses the host Wayland display:
 
 ```sh
-zig-out/bin/brackish window ./result-graphical /bin/netsurf-gtk3
+zig-out/bin/brackish window graphical /Applications/Utilities/Terminal.app/Contents/MacOS/Terminal
 ```

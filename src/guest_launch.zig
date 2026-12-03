@@ -19,70 +19,220 @@ pub fn stopAudio(audio: *brackish.AudioOutput, fd: linux.fd_t) void {
     _ = linux.close(fd);
 }
 
-pub fn createWorkspace(init: std.process.Init, runtime: []const u8) ![:0]const u8 {
+const workspace_marker = ".brackish-workspace";
+const lock_exclusive_nonblocking = 2 | 4; // LOCK_EX | LOCK_NB
+
+pub const Workspace = struct {
+    path: [:0]const u8,
+    lock: linux.fd_t,
+
+    pub fn deinit(self: Workspace, init: std.process.Init) void {
+        defer self.release();
+        if (!removeWorkspace(init, self.path)) markWorkspace(self.lock) catch {};
+    }
+
+    pub fn release(self: Workspace) void {
+        _ = linux.close(self.lock);
+    }
+
+    pub fn open(path: [:0]const u8) !Workspace {
+        return .{ .path = path, .lock = try lockWorkspace(path) };
+    }
+
+    pub fn remove(self: Workspace, init: std.process.Init) !void {
+        if (!removeWorkspace(init, self.path)) return error.WorkspaceRemovalFailed;
+    }
+};
+
+pub fn createUserWorkspace(init: std.process.Init) !Workspace {
+    const root = try @import("storage.zig").userOverlays(init);
+    _ = try std.Io.Dir.cwd().createDirPathStatus(init.io, root, .fromMode(0o700));
+    return createWorkspace(init, root);
+}
+
+pub fn createWorkspace(init: std.process.Init, runtime: []const u8) !Workspace {
+    reapWorkspaces(init, runtime);
     var random: u64 = undefined;
     init.io.random(std.mem.asBytes(&random));
     const path = try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}/brackish-{x}", .{ runtime, random }, 0);
     try std.Io.Dir.createDirAbsolute(init.io, path, .fromMode(0o700));
-    return path;
+    errdefer _ = removeWorkspace(init, path);
+    const lock = try lockWorkspace(path);
+    errdefer _ = linux.close(lock);
+    try markWorkspace(lock);
+    return .{ .path = path, .lock = lock };
 }
 
-pub fn removeWorkspace(init: std.process.Init, path: []const u8) void {
+fn markWorkspace(lock: linux.fd_t) !void {
+    // Publish the marker only after acquiring the lease.
+    const marker = linux.openat(lock, workspace_marker, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    switch (linux.errno(marker)) {
+        .SUCCESS => _ = linux.close(@intCast(marker)),
+        .EXIST => {},
+        else => return error.WorkspaceMarkerFailed,
+    }
+}
+
+fn lockWorkspace(path: [:0]const u8) !linux.fd_t {
+    const opened = linux.openat(linux.AT.FDCWD, path, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.WorkspaceOpenFailed;
+    const fd: linux.fd_t = @intCast(opened);
+    errdefer _ = linux.close(fd);
+    if (linux.errno(linux.flock(fd, lock_exclusive_nonblocking)) != .SUCCESS)
+        return error.WorkspaceLocked;
+    return fd;
+}
+
+pub fn reapWorkspaces(init: std.process.Init, runtime: []const u8) void {
+    const io = init.io;
+    const root = std.Io.Dir.openDirAbsolute(io, runtime, .{ .iterate = true }) catch return;
+    defer root.close(io);
+    var entries = root.iterate();
+    var path_buffer: [linux.PATH_MAX]u8 = undefined;
+    while (entries.next(io) catch null) |entry| {
+        const prefix = "brackish-";
+        if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, prefix)) continue;
+        const suffix = entry.name[prefix.len..];
+        if (suffix.len == 0 or suffix.len > 16) continue;
+        _ = std.fmt.parseInt(u64, suffix, 16) catch continue;
+        const path = std.fmt.bufPrintSentinel(&path_buffer, "{s}/{s}", .{ runtime, entry.name }, 0) catch continue;
+        const lock = lockWorkspace(path) catch continue;
+        defer _ = linux.close(lock);
+        var info: linux.Statx = undefined;
+        if (linux.errno(linux.statx(lock, "", linux.AT.EMPTY_PATH, .{ .UID = true }, &info)) != .SUCCESS or
+            !info.mask.UID or info.uid != linux.geteuid())
+            continue;
+        if (linux.errno(linux.statx(lock, workspace_marker, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .UID = true }, &info)) != .SUCCESS or
+            !info.mask.TYPE or !info.mask.UID or info.uid != linux.geteuid() or info.mode & linux.S.IFMT != linux.S.IFREG)
+            continue;
+        if (!removeWorkspace(init, path)) markWorkspace(lock) catch {};
+    }
+}
+
+fn removeWorkspace(init: std.process.Init, path: []const u8) bool {
     // OverlayFS leaves an empty mode-000 work directory behind.
     if (std.fs.path.join(init.arena.allocator(), &.{ path, "work", "work" })) |work| {
         std.Io.Dir.cwd().deleteDir(init.io, work) catch {};
     } else |_| {}
-    std.Io.Dir.cwd().deleteTree(init.io, path) catch {};
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(init.io, path) catch |err| {
+        makeWorkspaceDirectoriesWritable(init, path) catch {
+            writeDiagnostic(init.io, "brackish: could not remove workspace {s}: {s}\n", .{ path, @errorName(err) });
+            return false;
+        };
+        cwd.deleteTree(init.io, path) catch |retry_err| {
+            writeDiagnostic(init.io, "brackish: could not remove workspace {s}: {s}\n", .{ path, @errorName(retry_err) });
+            return false;
+        };
+    };
+    return true;
+}
+
+pub fn makeWorkspaceDirectoriesWritable(init: std.process.Init, path: []const u8) !void {
+    const io = init.io;
+    const dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    var walker = try dir.walkSelectively(std.heap.page_allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        entry.dir.setFilePermissions(io, entry.basename, .fromMode(0o700), .{ .follow_symlinks = false }) catch continue;
+        walker.enter(io, entry) catch continue;
+    }
 }
 
 pub const Child = struct {
     pid: linux.pid_t,
-    socket_pipe: ?linux.fd_t,
+    startup_socket: ?linux.fd_t,
 
     /// Fork before initializing the desktop backend. The child waits for
     /// the socket path before mounting the guest root in its own namespace.
-    pub fn start(init: std.process.Init, workspace: [:0]const u8, args: []const [:0]const u8, with_wayland: bool, framebuffer_fd: ?linux.fd_t, present_fd: ?linux.fd_t) !Child {
-        var pipe: [2]linux.fd_t = undefined;
-        if (with_wayland and linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true })) != .SUCCESS)
-            return error.GuestPipeFailed;
-        errdefer if (with_wayland) for (pipe) |fd| {
+    pub fn start(init: std.process.Init, workspace: Workspace, args: []const [:0]const u8, with_wayland: bool, framebuffer_fd: ?linux.fd_t, present_fd: ?linux.fd_t, flip_queue: ?*brackish.Framebuffer.FlipQueue) !Child {
+        return startClosing(init, workspace, args, with_wayland, framebuffer_fd, present_fd, flip_queue, &.{}, null, null, null);
+    }
+
+    pub fn startClosing(init: std.process.Init, workspace: Workspace, args: []const [:0]const u8, with_wayland: bool, framebuffer_fd: ?linux.fd_t, present_fd: ?linux.fd_t, flip_queue: ?*brackish.Framebuffer.FlipQueue, close_in_child: []const linux.fd_t, child_signal_mask: ?*const linux.sigset_t, job_channel: ?linux.fd_t, console: ?linux.fd_t) !Child {
+        if (framebuffer_fd != null and !with_wayland) return error.GuestStartupChannelFailed;
+        var sockets: [2]linux.fd_t = undefined;
+        // A sequenced packet keeps the display path and geometry together and
+        // allows the parent to attach GPU buffer descriptors after the fork.
+        if (with_wayland and linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &sockets)) != .SUCCESS)
+            return error.GuestStartupChannelFailed;
+        errdefer if (with_wayland) for (sockets) |fd| {
             _ = linux.close(fd);
         };
         const parent = linux.getpid();
         const result = linux.fork();
         if (linux.errno(result) != .SUCCESS) return error.GuestForkFailed;
         if (result == 0) {
-            if (with_wayland) _ = linux.close(pipe[1]);
+            for (close_in_child) |fd| _ = linux.close(fd);
+            if (child_signal_mask) |mask| {
+                if (linux.errno(linux.sigprocmask(linux.SIG.SETMASK, mask, null)) != .SUCCESS)
+                    linux.exit(125);
+            }
+            if (console) |log| {
+                if (linux.errno(linux.setsid()) != .SUCCESS or
+                    linux.errno(linux.dup2(log, 1)) != .SUCCESS or
+                    linux.errno(linux.dup2(log, 2)) != .SUCCESS)
+                    linux.exit(125);
+                if (log > 2) _ = linux.close(log);
+                const opened = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .CLOEXEC = true }, 0);
+                if (linux.errno(opened) != .SUCCESS) linux.exit(125);
+                const input: linux.fd_t = @intCast(opened);
+                if (input != 0) {
+                    if (linux.errno(linux.dup2(input, 0)) != .SUCCESS) linux.exit(125);
+                    _ = linux.close(input);
+                } else if (linux.errno(linux.fcntl(input, linux.F.SETFD, 0)) != .SUCCESS) linux.exit(125);
+            }
+            _ = linux.close(workspace.lock);
+            if (with_wayland) _ = linux.close(sockets[1]);
             const parent_death_signal = linux.prctl(1, @backingInt(linux.SIG.KILL), 0, 0, 0); // PR_SET_PDEATHSIG
             if (linux.errno(parent_death_signal) != .SUCCESS or linux.getppid() != parent)
                 linux.exit(125);
-            childMain(init, workspace, args, if (with_wayland) pipe[0] else null, framebuffer_fd, present_fd);
+            childMain(init, workspace.path, args, if (with_wayland) sockets[0] else null, framebuffer_fd, present_fd, flip_queue, job_channel);
         }
-        if (with_wayland) _ = linux.close(pipe[0]);
-        return .{ .pid = @intCast(result), .socket_pipe = if (with_wayland) pipe[1] else null };
+        if (with_wayland) _ = linux.close(sockets[0]);
+        return .{ .pid = @intCast(result), .startup_socket = if (with_wayland) sockets[1] else null };
     }
 
-    pub fn sendSocket(self: *Child, socket: []const u8, geometry: ?brackish.Framebuffer.Geometry) !void {
-        const fd = self.socket_pipe orelse return error.GuestPipeFailed;
+    pub fn sendSocket(self: *Child, socket: []const u8, geometry: ?brackish.Framebuffer.Geometry, flip_buffers: ?brackish.Framebuffer.FlipBuffers) !void {
+        const fd = self.startup_socket orelse return error.GuestStartupChannelFailed;
         if (socket.len == 0 or socket.len >= linux.PATH_MAX) return error.InvalidWaylandDisplayPath;
-        defer _ = linux.close(fd);
-        self.socket_pipe = null;
-        if (geometry) |size| {
-            const dimensions = [2]u32{ size.width, size.height };
-            try writePipe(fd, std.mem.asBytes(&dimensions));
+        if (flip_buffers) |pair| {
+            const size = geometry orelse return error.InvalidFramebufferGeometry;
+            if (size.width != pair.geometry.width or size.height != pair.geometry.height or pair.pitch == 0)
+                return error.InvalidFramebufferGeometry;
         }
-        try writePipe(fd, socket);
-    }
-
-    fn writePipe(fd: linux.fd_t, data: []const u8) !void {
-        var remaining = data;
-        while (remaining.len != 0) {
-            const written = linux.write(fd, remaining.ptr, remaining.len);
+        defer _ = linux.close(fd);
+        self.startup_socket = null;
+        var packet: [startup_packet_size]u8 = undefined;
+        var offset: usize = 0;
+        if (geometry) |size| {
+            std.mem.writeInt(u32, packet[0..4], size.width, .little);
+            std.mem.writeInt(u32, packet[4..8], size.height, .little);
+            std.mem.writeInt(u32, packet[8..12], if (flip_buffers) |pair| pair.pitch else 0, .little);
+            offset = startup_geometry_size;
+        }
+        @memcpy(packet[offset..][0..socket.len], socket);
+        const length = offset + socket.len;
+        var message = std.mem.zeroes(linux.msghdr_const);
+        const vector: std.posix.iovec_const = .{ .base = &packet, .len = length };
+        message.iov = @ptrCast(&vector);
+        message.iovlen = 1;
+        var control: StartupDescriptors = undefined;
+        if (flip_buffers) |pair| {
+            control = .{ .fds = pair.descriptors };
+            message.control = &control;
+            message.controllen = @sizeOf(StartupDescriptors);
+        }
+        while (true) {
+            const written = linux.sendmsg(fd, &message, linux.MSG.NOSIGNAL);
             switch (linux.errno(written)) {
-                .SUCCESS => remaining = remaining[written..],
+                .SUCCESS => if (written == length) return,
                 .INTR => continue,
-                else => return error.GuestPipeFailed,
+                else => {},
             }
+            return error.GuestStartupChannelFailed;
         }
     }
 
@@ -102,26 +252,42 @@ pub const Child = struct {
     }
 
     pub fn deinit(self: *Child) void {
-        if (self.socket_pipe) |fd| _ = linux.close(fd);
+        if (self.startup_socket) |fd| _ = linux.close(fd);
         if (self.pid == 0) return;
         _ = linux.kill(self.pid, .KILL);
         _ = self.wait(false) catch null;
     }
 };
 
-fn childMain(init: std.process.Init, workspace: [:0]const u8, args: []const [:0]const u8, socket_pipe: ?linux.fd_t, framebuffer_fd: ?linux.fd_t, present_fd: ?linux.fd_t) noreturn {
+const startup_geometry_size = 12;
+const startup_packet_size = linux.PATH_MAX + startup_geometry_size;
+const StartupDescriptors = extern struct {
+    header: linux.cmsghdr = .{ .len = @sizeOf(StartupDescriptors), .level = linux.SOL.SOCKET, .type = 1 }, // SCM_RIGHTS
+    fds: [2]linux.fd_t,
+};
+
+fn childMain(init: std.process.Init, workspace: [:0]const u8, args: []const [:0]const u8, startup_socket: ?linux.fd_t, framebuffer_fd: ?linux.fd_t, present_fd: ?linux.fd_t, flip_queue: ?*brackish.Framebuffer.FlipQueue, job_channel: ?linux.fd_t) noreturn {
+    var packet: [startup_packet_size]u8 = undefined;
+    const offset: usize = if (framebuffer_fd != null) startup_geometry_size else 0;
+    var flip_buffers: ?brackish.Framebuffer.FlipBuffers = null;
+    const socket: ?[:0]const u8 = if (startup_socket) |fd|
+        readStartupSocket(fd, &packet, offset, &flip_buffers) orelse linux.exit(125)
+    else
+        null;
     const framebuffer_session: ?brackish.Framebuffer.Session = if (framebuffer_fd) |fd| .{
         .fd = fd,
         .present_fd = present_fd,
-        .geometry = readGeometry(socket_pipe orelse linux.exit(125)) orelse linux.exit(125),
+        .flip_buffers = flip_buffers,
+        .flip_queue = flip_queue,
+        .geometry = .{
+            .width = std.mem.readInt(u32, packet[0..4], .little),
+            .height = std.mem.readInt(u32, packet[4..8], .little),
+        },
     } else null;
-    var socket_buf: [linux.PATH_MAX]u8 = undefined;
-    const socket = if (socket_pipe) |fd| readSocket(fd, &socket_buf) else null;
-    if (socket_pipe != null and socket == null) linux.exit(125);
     const path = if (args.len > 1) args[1] else "/bin/sh";
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
-    const code = runOverlay(threaded.io(), arena.allocator(), workspace, args[0], path, args[@min(2, args.len)..], socket, init.environ_map, framebuffer_session) catch |err| blk: {
+    const code = runOverlay(threaded.io(), arena.allocator(), workspace, args[0], path, args[@min(2, args.len)..], socket, init.environ_map, framebuffer_session, job_channel) catch |err| blk: {
         writeDiagnostic(threaded.io(), "brackish: {s}: {s}\n", .{ path, @errorName(err) });
         break :blk 1;
     };
@@ -135,36 +301,43 @@ pub fn writeDiagnostic(io: std.Io, comptime format: []const u8, args: anytype) v
     std.Io.File.stderr().writeStreamingAll(io, message) catch {};
 }
 
-fn readGeometry(fd: linux.fd_t) ?brackish.Framebuffer.Geometry {
-    var dimensions: [2]u32 = undefined;
-    var remaining: []u8 = std.mem.asBytes(&dimensions);
-    while (remaining.len != 0) {
-        const count = linux.read(fd, remaining.ptr, remaining.len);
-        switch (linux.errno(count)) {
-            .INTR => continue,
-            .SUCCESS => if (count == 0) return null,
-            else => return null,
-        }
-        remaining = remaining[count..];
-    }
-    return .{ .width = dimensions[0], .height = dimensions[1] };
-}
-
-fn readSocket(fd: linux.fd_t, buf: *[linux.PATH_MAX]u8) ?[:0]const u8 {
+fn readStartupSocket(fd: linux.fd_t, packet: *[startup_packet_size]u8, offset: usize, flip_buffers: *?brackish.Framebuffer.FlipBuffers) ?[:0]const u8 {
     defer _ = linux.close(fd);
-    var used: usize = 0;
-    while (used < buf.len - 1) {
-        const count = linux.read(fd, buf[used..].ptr, buf.len - 1 - used);
+    var vector: std.posix.iovec = .{ .base = packet, .len = packet.len };
+    var control: StartupDescriptors = undefined;
+    var message = std.mem.zeroes(linux.msghdr);
+    message.iov = @ptrCast(&vector);
+    message.iovlen = 1;
+    message.control = &control;
+    message.controllen = @sizeOf(StartupDescriptors);
+    while (true) {
+        const count = linux.recvmsg(fd, &message, linux.MSG.CMSG_CLOEXEC);
         switch (linux.errno(count)) {
             .INTR => continue,
-            .SUCCESS => if (count == 0) break,
+            .SUCCESS => {
+                if (count <= offset or count - offset >= linux.PATH_MAX) return null;
+                if (message.flags & (linux.MSG.TRUNC | linux.MSG.CTRUNC) != 0) return null;
+                const pitch = if (offset != 0) std.mem.readInt(u32, packet[8..12], .little) else 0;
+                if (pitch != 0) {
+                    if (message.controllen != @sizeOf(StartupDescriptors) or
+                        control.header.len != @sizeOf(StartupDescriptors) or
+                        control.header.level != linux.SOL.SOCKET or control.header.type != 1)
+                        return null;
+                    flip_buffers.* = .{
+                        .geometry = .{
+                            .width = std.mem.readInt(u32, packet[0..4], .little),
+                            .height = std.mem.readInt(u32, packet[4..8], .little),
+                        },
+                        .pitch = pitch,
+                        .descriptors = control.fds,
+                    };
+                } else if (message.controllen != 0) return null;
+                packet[count] = 0;
+                return packet[offset..count :0];
+            },
             else => return null,
         }
-        used += count;
     }
-    if (used == 0) return null;
-    buf[used] = 0;
-    return buf[0..used :0];
 }
 
 pub fn sessionBusSocket(io: std.Io, env: *const std.process.Environ.Map, buffer: *[linux.PATH_MAX]u8) ?[:0]const u8 {
@@ -197,7 +370,7 @@ fn isSocket(io: std.Io, path: []const u8) bool {
     return stat.kind == .unix_domain_socket;
 }
 
-fn runOverlay(io: std.Io, allocator: std.mem.Allocator, workspace: [:0]const u8, root: [:0]const u8, path: [:0]const u8, args: []const [:0]const u8, socket: ?[:0]const u8, env: *const std.process.Environ.Map, framebuffer_session: ?brackish.Framebuffer.Session) !u8 {
+fn runOverlay(io: std.Io, allocator: std.mem.Allocator, workspace: [:0]const u8, root: [:0]const u8, path: [:0]const u8, args: []const [:0]const u8, socket: ?[:0]const u8, env: *const std.process.Environ.Map, framebuffer_session: ?brackish.Framebuffer.Session, job_channel: ?linux.fd_t) !u8 {
     const account = try brackish.Account.fromEnvironment(allocator, env);
     if (account) |user| try user.stage(io, allocator, root, workspace);
     var environment = if (socket) |name|
@@ -205,7 +378,13 @@ fn runOverlay(io: std.Io, allocator: std.mem.Allocator, workspace: [:0]const u8,
     else
         try brackish.Environment.openOverlay(io, allocator, root, workspace);
     defer environment.deinit();
-    if (framebuffer_session != null) try brackish.DesktopInput.mountDevices(environment.root.handle, workspace);
+    if (job_channel != null) {
+        const input = try brackish.DesktopInput.init(io, workspace, allocator);
+        defer input.deinit();
+        try brackish.DesktopInput.mountDevices(environment.root.handle, workspace);
+    } else if (framebuffer_session != null) {
+        try brackish.DesktopInput.mountDevices(environment.root.handle, workspace);
+    }
     var bus_path: [linux.PATH_MAX]u8 = undefined;
     const host_bus = sessionBusSocket(io, env, &bus_path);
     if (host_bus) |bus| try environment.mountSessionBus(bus);
@@ -221,6 +400,7 @@ fn runOverlay(io: std.Io, allocator: std.mem.Allocator, workspace: [:0]const u8,
     var executable = try brackish.Executable.open(&environment, path);
     defer executable.deinit();
     executable.dedicated_tracer = true;
+    executable.job_channel = job_channel;
     if (host_bus) |bus| executable.configureHostKeychain(io, bus, root) catch {};
     executable.framebuffer_session = framebuffer_session;
     if (account) |user| {

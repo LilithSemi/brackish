@@ -11,9 +11,41 @@ pub fn main(init: std.process.Init) !u8 {
             guest_launch.writeDiagnostic(init.io, "brackish: guest exec: {s}\n", .{@errorName(err)});
             return 127;
         };
+    if (args.len >= 2) {
+        const daemon = @import("daemon.zig");
+        if (std.mem.eql(u8, args[1], "daemon") and args.len == 2) {
+            try daemon.serve(init);
+            return 0;
+        }
+        for ([_][]const u8{ "start", "list", "ps", "stop", "rm", "exec", "dmesg" }) |command| {
+            if (!std.mem.eql(u8, args[1], command)) continue;
+            return daemon.runClient(init, args[1..]) catch |err| {
+                guest_launch.writeDiagnostic(init.io, "brackish: {s}: {s}\n", .{ command, @errorName(err) });
+                return 1;
+            };
+        }
+    }
+    if (args.len >= 2) {
+        const command = args[1];
+        const images = std.mem.eql(u8, command, "images");
+        const remove = std.mem.eql(u8, command, "rmi");
+        const import = std.mem.eql(u8, command, "import");
+        if (images or remove or import) {
+            if ((images and args.len != 2) or (remove and args.len != 3) or
+                (import and (args.len < 3 or args.len > 4)))
+            {
+                guest_launch.writeDiagnostic(init.io, "usage: brackish images | rmi <image> | import <disk image> [name]\n", .{});
+                return 2;
+            }
+            return runImageCommand(init, args[1..]) catch |err| {
+                guest_launch.writeDiagnostic(init.io, "brackish: {s}: {s}\n", .{ command, @errorName(err) });
+                return 1;
+            };
+        }
+    }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "nix-builder")) {
         if (args.len != 4) {
-            guest_launch.writeDiagnostic(init.io, "usage: brackish nix-builder <rootfs> <build.json>\n", .{});
+            guest_launch.writeDiagnostic(init.io, "usage: brackish nix-builder <image, container-id, or absolute rootfs> <build.json>\n", .{});
             return 2;
         }
         return @import("nix_builder.zig").run(init, args[2], args[3]) catch |err| {
@@ -22,38 +54,17 @@ pub fn main(init: std.process.Init) !u8 {
         };
     }
     if (args.len >= 3 and std.mem.eql(u8, args[1], "desktop"))
-        return @import("desktop.zig").run(init, args[2..]);
+        return @import("desktop.zig").run(init, args[2..]) catch |err| {
+            guest_launch.writeDiagnostic(init.io, "brackish: desktop: {s}\n", .{@errorName(err)});
+            return 1;
+        };
     if (args.len >= 3 and std.mem.eql(u8, args[1], "window"))
         return runWindow(init, args[2..]) catch |err| {
             guest_launch.writeDiagnostic(init.io, "brackish: window: {s}\n", .{@errorName(err)});
             return 1;
         };
-    if (args.len < 3 or !std.mem.eql(u8, args[1], "run")) {
-        guest_launch.writeDiagnostic(init.io, "usage: brackish <run|desktop|window> <rootfs> [<absolute guest executable> [args...]]\n       brackish nix-builder <rootfs> <build.json>\n", .{});
-        return 2;
-    }
-    const guest_path = if (args.len >= 4) args[3] else "/bin/sh";
-    const read_only = switch (linux.errno(linux.faccessat(linux.AT.FDCWD, args[2], linux.W_OK, 0))) {
-        .ACCES, .ROFS => true,
-        else => false,
-    };
-    var bus_path: [linux.PATH_MAX]u8 = undefined;
-    if (read_only or std.mem.eql(u8, guest_path, "/sbin/launchd") or
-        guest_launch.sessionBusSocket(init.io, init.environ_map, &bus_path) != null or
-        try brackish.Account.fromEnvironment(allocator, init.environ_map) != null)
-        return runTemporaryGuest(init, args[2..], null) catch |err| {
-            guest_launch.writeDiagnostic(init.io, "brackish: {s}: {s}\n", .{ args[2], @errorName(err) });
-            return 1;
-        };
-    const environment = brackish.Environment.open(init.io, allocator, args[2]) catch |err| {
-        guest_launch.writeDiagnostic(init.io, "brackish: {s}: {s}\n", .{ args[2], @errorName(err) });
-        return 1;
-    };
-    defer environment.deinit();
-    return launch(&environment, guest_path, args[@min(4, args.len)..], init.environ_map) catch |err| {
-        guest_launch.writeDiagnostic(init.io, "brackish: {s}: {s}\n", .{ guest_path, @errorName(err) });
-        return 1;
-    };
+    guest_launch.writeDiagnostic(init.io, "usage: brackish desktop <container-id> [<absolute guest executable> [args...]]\n       brackish window <container-id> <absolute guest executable> [args...]\n       brackish daemon\n       brackish start [name [image or rootfs]]\n       brackish list\n       brackish ps [--all]\n       brackish dmesg [name]\n       brackish stop <name>\n       brackish rm <name>\n       brackish exec <name> [<absolute guest executable> [args...]]\n       brackish images\n       brackish rmi <image>\n       brackish import <disk image> [name]\n       brackish nix-builder <image, container-id, or absolute rootfs> <build.json>\n", .{});
+    return 2;
 }
 
 fn runWindow(init: std.process.Init, guest_args: []const [:0]const u8) !u8 {
@@ -63,33 +74,33 @@ fn runWindow(init: std.process.Init, guest_args: []const [:0]const u8) !u8 {
     if (display.len == 0) return error.InvalidWaylandDisplayPath;
     const runtime = host_env.get("XDG_RUNTIME_DIR");
     const socket = if (std.fs.path.isAbsolute(display)) display else try std.fs.path.join(allocator, &.{ runtime orelse return error.MissingRuntimeDirectory, display });
-    return runTemporaryGuest(init, guest_args, socket);
+    if (guest_args.len < 2 or !@import("storage.zig").validName(guest_args[0]) or !std.fs.path.isAbsolute(guest_args[1]))
+        return error.InvalidRequest;
+    const fd = try @import("daemon.zig").connectWayland(socket);
+    defer _ = linux.close(fd);
+    const args = try allocator.alloc([:0]const u8, guest_args.len + 1);
+    args[0] = "exec";
+    @memcpy(args[1..], guest_args);
+    return @import("daemon.zig").runClientWithDisplay(init, args, fd);
 }
 
-fn runTemporaryGuest(init: std.process.Init, guest_args: []const [:0]const u8, socket: ?[]const u8) !u8 {
-    const workspace = try guest_launch.createWorkspace(init, init.environ_map.get("XDG_RUNTIME_DIR") orelse "/tmp");
-    defer guest_launch.removeWorkspace(init, workspace);
-    var child = try guest_launch.Child.start(init, workspace, guest_args, socket != null, null, null);
-    defer child.deinit();
-    var audio: brackish.AudioOutput = undefined;
-    const audio_fd = if (socket != null) guest_launch.startAudio(init, workspace, &audio) else null;
-    defer if (audio_fd) |fd| guest_launch.stopAudio(&audio, fd);
-    if (socket) |name| try child.sendSocket(name, null);
-    if (audio_fd != null) {
-        while (true) {
-            if (try child.wait(true)) |code| return code;
-            audio.dispatch() catch break;
-            const interval: linux.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
-            _ = linux.nanosleep(&interval, null);
-        }
-    }
-    return (try child.wait(false)).?;
-}
-
-fn launch(environment: *const brackish.Environment, path: [:0]const u8, args: []const [:0]const u8, env: *const std.process.Environ.Map) !u8 {
-    var executable = try brackish.Executable.open(environment, path);
-    defer executable.deinit();
-    return guest_launch.runDirect(&executable, args, env);
+fn runImageCommand(init: std.process.Init, args: []const [:0]const u8) !u8 {
+    const storage = @import("storage.zig");
+    const images = @import("image_commands.zig");
+    const code = @import("daemon.zig").runClient(init, args) catch |err| switch (err) {
+        error.DaemonUnavailable => {
+            if (std.mem.eql(u8, args[0], "images")) {
+                try storage.listImages(init, init.io, images.writeImageLine);
+            } else if (std.mem.eql(u8, args[0], "rmi")) {
+                try images.removeImage(init, args[1]);
+            } else {
+                try images.importImage(init, args[1], if (args.len == 3) args[2] else "default");
+            }
+            return 0;
+        },
+        else => return err,
+    };
+    return code;
 }
 
 fn resumeGuestExec(init: std.process.Init, args: []const [:0]const u8) !u8 {

@@ -1,8 +1,11 @@
 # PureDarwin root filesystems and startup
 
+Run `zig-out/bin/brackish daemon` in a separate terminal before starting a container.
+
 ```sh
 nix build .#puredarwin-rootfs
-zig-out/bin/brackish run ./result [/absolute/guest/executable [args...]]
+zig-out/bin/brackish start basic "$(realpath result)"
+zig-out/bin/brackish exec basic [/absolute/guest/executable [args...]]
 ```
 
 The default executable is `/bin/sh`. The Nix package selects PureDarwin's
@@ -16,7 +19,8 @@ development:
 
 ```sh
 nix build .#puredarwin-graphical-rootfs --out-link result-graphical
-zig-out/bin/brackish run ./result-graphical /bin/sh
+zig-out/bin/brackish start graphical "$(realpath result-graphical)"
+zig-out/bin/brackish exec graphical /bin/sh
 ```
 
 This selects PureDarwin's ARM64 Virt Wayland or x86_64 Wayland minimal
@@ -33,3 +37,30 @@ Wayland minimal tree.
 ```sh
 nix build .#puredarwin-cocoa-rootfs --out-link result-cocoa
 ```
+
+## NixOS service
+
+Import the Brackish flake's module and enable the service in your NixOS
+configuration:
+
+```nix
+{
+  imports = [ inputs.brackish.nixosModules.default ];
+  virtualisation.brackish.enable = true;
+  users.users.alice.extraGroups = [ "brackish" ];
+}
+```
+
+The module installs the CLI and starts `brackish.service` at boot. Root and
+members of the `brackish` group can access the system socket at
+`/run/brackish.sock`. Group members can manage the root-run daemon, so grant
+membership only to trusted users. Log out and back in after changing groups.
+Images and overlays live under `/run/brackish`.
+Service restarts preserve those files. Rebooting clears them with the rest of
+`/run`.
+
+The flake's Linux checks include a NixOS VM test for service startup and image
+management. The AArch64 Linux checks also exercise container lifecycle and overlay
+isolation with a small Darwin test root.
+The container check uses KVM. Builders that sandbox access to devices need
+`/dev/kvm` in `nix.settings.extra-sandbox-paths`.

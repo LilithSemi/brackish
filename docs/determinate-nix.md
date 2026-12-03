@@ -2,7 +2,12 @@
 
 On an ARM64 Linux host, add the following to the Nix configuration used by
 the process that performs builds. Use absolute paths to the installed
-Brackish binary and the PureDarwin rootfs.
+Brackish binary and the PureDarwin rootfs. With the Brackish daemon running,
+the Nix daemon can instead pass an imported image name or running container
+ID as the second argument. A container ID selects its base image. Each
+build still uses a private overlay and publishes outputs with the calling
+Nix builder's credentials. Named lookup is available to the Brackish
+daemon's owner.
 
 ```ini
 extra-experimental-features = external-builders

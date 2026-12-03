@@ -4,11 +4,11 @@ Brackish maps the Mach-O images using the host's runtime page size, creates a
 Darwin startup stack and commpage, and starts dyld at its `LC_UNIXTHREAD`
 entry. On AArch64 Linux with 16 KiB pages, the PureDarwin preview's zsh 5.9.1
 runs builtins and external utilities such as `ls`, both interactively and
-with `-c`:
+with `-c`. With a running container named `basic`:
 
 ```sh
-zig-out/bin/brackish run ./result /bin/zsh -fc 'print -r -- "$ZSH_VERSION"'
-zig-out/bin/brackish run ./result /bin/zsh -fi
+zig-out/bin/brackish exec basic /bin/zsh -fc 'print -r -- "$ZSH_VERSION"'
+zig-out/bin/brackish exec basic /bin/zsh -fi
 ```
 
 Use `-fi` for a clean interactive prompt while PureDarwin's completion and

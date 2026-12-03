@@ -3,6 +3,9 @@ const lattice = @import("lattice");
 const guest_launch = @import("guest_launch.zig");
 const brackish = @import("brackish");
 const framebuffer = brackish.Framebuffer;
+const linux = std.os.linux;
+const HostWayland = lattice.backends.backends_wayland.Wayland;
+const has_external_dmabuf = @hasDecl(HostWayland, "importExternalDmabuf");
 
 const Desktop = struct {
     context: *lattice.Context,
@@ -17,6 +20,9 @@ const Desktop = struct {
     framebuffer_hash: u64,
     framebuffer_present_fd: std.os.linux.fd_t,
     framebuffer_explicit_present: bool = false,
+    flip_queue: ?*framebuffer.FlipQueue = null,
+    direct_active: bool = false,
+    redraw: bool = true,
     framebuffer_draw: ?lattice.compositor_draw.DrawCache = null,
     framebuffer_texture: struct {
         surface: struct {
@@ -27,18 +33,22 @@ const Desktop = struct {
         texture_height: u32 = 0,
     } = .{},
 
-    fn drawFramebuffer(self: *Desktop, target: lattice.RenderTarget) !void {
-        const device = self.compositor.device;
-        const linux = std.os.linux;
+    fn updateFramebuffer(self: *Desktop) !void {
         var events: u64 = undefined;
         const presented = linux.read(self.framebuffer_present_fd, std.mem.asBytes(&events), @sizeOf(u64)) == @sizeOf(u64);
         self.framebuffer_explicit_present = self.framebuffer_explicit_present or presented;
         // Clients that only map and write the aperture can still be displayed.
-        const hash = if (self.framebuffer_explicit_present) self.framebuffer_hash else std.hash.Wyhash.hash(0, self.framebuffer_pixels);
+        const hash = if (self.framebuffer_explicit_present or self.direct_active) self.framebuffer_hash else std.hash.Wyhash.hash(0, self.framebuffer_pixels);
         if (presented or hash != self.framebuffer_hash) {
-            try lattice.compositor_types.uploadToTexture(device, &self.framebuffer_texture, self.framebuffer_pixels, self.framebuffer_geometry.width, self.framebuffer_geometry.height, self.framebuffer_geometry.stride(), 0x34325258);
+            try lattice.compositor_types.uploadToTexture(self.compositor.device, &self.framebuffer_texture, self.framebuffer_pixels, self.framebuffer_geometry.width, self.framebuffer_geometry.height, self.framebuffer_geometry.stride(), 0x34325258);
             self.framebuffer_hash = hash;
+            self.direct_active = false;
+            self.redraw = true;
         }
+    }
+
+    fn drawFramebuffer(self: *Desktop, target: lattice.RenderTarget, commands: anytype) !void {
+        const device = self.compositor.device;
         const texture = self.framebuffer_texture.surface.texture orelse return;
         if (self.framebuffer_draw == null)
             self.framebuffer_draw = try lattice.compositor_draw.DrawCache.init(self.compositor.gpa, device);
@@ -56,9 +66,6 @@ const Desktop = struct {
         @memcpy(vertex_bytes[0..@sizeOf(@TypeOf(vertices))], std.mem.asBytes(&vertices));
         device.unmapResource(draw.vbuf);
 
-        const commands = try draw.ctx.beginCommands();
-        defer commands.deinit();
-        try commands.setRenderTarget(target.target);
         try commands.bindPipeline(draw.pipeline);
         try commands.bindVertexBuffer(draw.vbuf);
         try commands.bindTexture(.{
@@ -69,17 +76,20 @@ const Desktop = struct {
             .address_v = .clamp_to_edge,
         });
         try commands.draw(6, 0);
-        try draw.ctx.submit(commands);
     }
 
     fn handleOuter(data: *anyopaque, event: lattice.Event) void {
         const self: *Desktop = @ptrCast(@alignCast(data));
         switch (event) {
             .close_requested => self.context.quit(),
-            .window_configured => |config| if (!config.state.activated) self.guest_input.releaseHeld(),
+            .window_configured => |config| {
+                if (!config.state.activated) self.guest_input.releaseHeld();
+                self.redraw = true;
+            },
             .resized => |size| if (size.width != 0 and size.height != 0) {
                 self.window_geometry = .{ .width = size.width, .height = size.height };
                 self.pointer_on_framebuffer = false;
+                self.redraw = true;
             },
             .input => |input| switch (input) {
                 .pointer_motion => |motion| self.movePointer(motion.x, motion.y),
@@ -138,26 +148,36 @@ const Desktop = struct {
         switch (event) {
             .pointer_constraint => |request| self.context.applyPointerConstraint(request),
             .surface_mapped => |id| {
+                self.redraw = true;
                 // Give the first guest window keyboard focus before the
                 // host pointer moves over the desktop.
                 if (self.compositor.seat_ctx.focus_tracker.focused == null)
                     self.compositor.focus(id);
             },
+            .surface_committed, .surface_resized, .surface_unmapped, .client_disconnected => self.redraw = true,
             else => {},
         }
     }
 
     fn render(self: *Desktop) !void {
+        if (comptime has_external_dmabuf) {
+            if (try self.renderFlip()) return;
+        }
         if (!self.context.renderAvailable(self.surface)) return;
+        try self.updateFramebuffer();
+        if (!self.redraw) {
+            self.compositor.endFrame();
+            return;
+        }
         const target = try self.context.renderTarget(self.surface);
         {
             const commands = try target.context.beginCommands();
             defer commands.deinit();
             try commands.setRenderTarget(target.target);
             try commands.clear(.{ .r = 0.08, .g = 0.08, .b = 0.08, .a = 1 });
+            try self.drawFramebuffer(target, commands);
             try target.context.submit(commands);
         }
-        try self.drawFramebuffer(target);
         var left: f32 = 0;
         for (self.compositor.surfaces()) |window| {
             if (!window.mapped or window.texture == null) continue;
@@ -172,7 +192,52 @@ const Desktop = struct {
             left += width;
         }
         try self.context.commit(self.surface);
+        self.redraw = false;
         self.compositor.endFrame();
+    }
+
+    fn renderFlip(self: *Desktop) !bool {
+        const queue = self.flip_queue orelse return false;
+        const wayland: *HostWayland = @ptrCast(@alignCast(self.context.backend.ptr));
+        for (0..2) |slot| {
+            const index: u1 = @intCast(slot);
+            const state = wayland.externalDmabufState(self.surface, slot) orelse continue;
+            if (state == .ready and !state.ready.busy) _ = queue.transition(index, .displayed, .free);
+        }
+        if (!queue.isEnabled()) return false;
+        if (self.window_geometry.width != self.framebuffer_geometry.width or
+            self.window_geometry.height != self.framebuffer_geometry.height)
+        {
+            queue.disable();
+            guest_launch.writeDiagnostic(self.compositor.io, "brackish: direct scanout paused after resize from {d}x{d} to {d}x{d}\n", .{
+                self.framebuffer_geometry.width,
+                self.framebuffer_geometry.height,
+                self.window_geometry.width,
+                self.window_geometry.height,
+            });
+            return false;
+        }
+        for (self.compositor.surfaces()) |window| {
+            if (window.mapped and window.texture != null) {
+                queue.disable();
+                guest_launch.writeDiagnostic(self.compositor.io, "brackish: direct scanout paused for a hosted surface\n", .{});
+                return false;
+            }
+        }
+        if (!self.context.renderAvailable(self.surface)) return false;
+        var events: u64 = undefined;
+        _ = linux.read(queue.event_fd, std.mem.asBytes(&events), @sizeOf(u64));
+        for (0..2) |slot| {
+            const index: u1 = @intCast(slot);
+            if (queue.get(index) != .queued) continue;
+            try wayland.presentExternalDmabuf(self.surface, slot, self.framebuffer_geometry.width, self.framebuffer_geometry.height);
+            if (!queue.transition(index, .queued, .displayed)) return error.InvalidFramebufferFlip;
+            self.direct_active = true;
+            self.redraw = false;
+            self.compositor.endFrame();
+            return true;
+        }
+        return false;
     }
 };
 
@@ -226,24 +291,27 @@ const InitialWindow = struct {
     }
 };
 
-pub fn run(init: std.process.Init, guest_args: []const [:0]const u8) !u8 {
+pub fn run(init: std.process.Init, requested_args: []const [:0]const u8) !u8 {
+    const storage = @import("storage.zig");
+    if (!storage.validName(requested_args[0]) or
+        (requested_args.len > 1 and !std.fs.path.isAbsolute(requested_args[1])))
+        return error.InvalidRequest;
+    const guest_args: []const [:0]const u8 = if (requested_args.len == 1)
+        &.{ requested_args[0], "/usr/libexec/argon-session" }
+    else
+        requested_args;
     const allocator = init.arena.allocator();
     const io = init.io;
     const environment = init.environ_map;
     const runtime_dir = environment.get("XDG_RUNTIME_DIR") orelse return error.MissingRuntimeDirectory;
-    const workspace = try guest_launch.createWorkspace(init, runtime_dir);
-    defer guest_launch.removeWorkspace(init, workspace);
     const framebuffer_fd = try framebuffer.Backing.createDescriptor();
     defer _ = std.os.linux.close(framebuffer_fd);
-    const linux = std.os.linux;
     const event = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     if (linux.errno(event) != .SUCCESS) return error.FramebufferNotificationUnavailable;
     const present_fd: linux.fd_t = @intCast(event);
     defer _ = linux.close(present_fd);
-    var child = try guest_launch.Child.start(init, workspace, guest_args, true, framebuffer_fd, present_fd);
-    defer child.deinit();
-    const guest_input = try brackish.DesktopInput.init(io, workspace, allocator);
-    defer guest_input.deinit();
+    const devices = try @import("daemon.zig").DesktopClient.openDevices(init, guest_args[0]);
+    defer devices.deinit();
     var context = try lattice.Context.init(init.gpa, io, environment, .{ .backend = .wayland });
     defer context.deinit();
     const host_wayland: *lattice.backends.backends_wayland.Wayland = @ptrCast(@alignCast(context.backend.ptr));
@@ -287,18 +355,55 @@ pub fn run(init: std.process.Init, guest_args: []const [:0]const u8) !u8 {
     const target = try context.renderTarget(surface.id);
     const backing = try framebuffer.Backing.map(framebuffer_fd, .{ .width = target.width, .height = target.height });
     defer backing.deinit();
+    const direct_device = if (has_external_dmabuf) environment.get("BRACKISH_SCANOUT_DEVICE") else null;
+    const direct_queue_fd: ?linux.fd_t = if (direct_device != null) framebuffer.Backing.createDescriptor() catch null else null;
+    defer if (direct_queue_fd) |fd| {
+        _ = linux.close(fd);
+    };
+    const direct_queue: ?*framebuffer.FlipQueue = if (direct_queue_fd) |fd| blk: {
+        if (linux.errno(linux.ftruncate(fd, @sizeOf(framebuffer.FlipQueue))) != .SUCCESS) break :blk null;
+        const addr = linux.mmap(null, @sizeOf(framebuffer.FlipQueue), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (linux.errno(addr) != .SUCCESS) break :blk null;
+        const queue: *framebuffer.FlipQueue = @ptrFromInt(addr);
+        queue.* = .{};
+        break :blk queue;
+    } else null;
+    defer if (direct_queue) |queue| {
+        _ = linux.munmap(@ptrCast(queue), @sizeOf(framebuffer.FlipQueue));
+    };
+    const direct: ?@import("daemon.zig").DesktopClient.Scanout = if (comptime has_external_dmabuf) blk: {
+        const queue = direct_queue orelse break :blk null;
+        const notification = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(notification) != .SUCCESS) break :blk null;
+        const fd: linux.fd_t = @intCast(notification);
+        const device_path = try allocator.dupeSentinel(u8, direct_device.?, 0);
+        const pair = prepareFlipBuffers(&context, host_wayland, surface.id, &window, device_path, backing.session.geometry) catch {
+            _ = linux.close(fd);
+            break :blk null;
+        };
+        queue.event_fd = fd;
+        break :blk .{ .queue_fd = direct_queue_fd.?, .event_fd = fd, .buffers = pair };
+    } else null;
+    defer if (direct) |scanout| {
+        scanout.buffers.deinit();
+        _ = linux.close(scanout.event_fd);
+    };
+    if (window.closed) return 0;
     const initial_framebuffer_hash = std.hash.Wyhash.hash(0, backing.pixels);
-    const guest_xkb = try std.fs.path.join(allocator, &.{ guest_args[0], "usr/share/X11/xkb" });
-    const compositor = try initCompositor(init, &context, runtime_dir, environment.get("XKB_CONFIG_ROOT") orelse guest_xkb);
+    const compositor = try initCompositor(init, &context, runtime_dir, environment.get("XKB_CONFIG_ROOT") orelse "/usr/share/X11/xkb");
     defer compositor.deinit();
     try @import("desktop_data_device.zig").register(compositor.display);
     const socket = try std.fs.path.join(allocator, &.{ runtime_dir, compositor.socketName() });
 
-    var audio: @import("brackish").AudioOutput = undefined;
-    const audio_fd = guest_launch.startAudio(init, workspace, &audio);
-    defer if (audio_fd) |fd| guest_launch.stopAudio(&audio, fd);
-    var audio_active = audio_fd != null;
-    try child.sendSocket(socket, backing.session.geometry);
+    const job = try @import("daemon.zig").DesktopClient.start(init, guest_args, socket, backing.session, present_fd, direct);
+    defer job.deinit();
+    var audio: brackish.AudioOutput = undefined;
+    const audio_started = if (devices.audio) |fd| blk: {
+        audio.init(io, environment, fd) catch break :blk false;
+        break :blk true;
+    } else false;
+    defer if (audio_started) audio.deinit();
+    var audio_active = audio_started;
     var desktop: Desktop = .{
         .context = &context,
         .compositor = compositor,
@@ -307,16 +412,17 @@ pub fn run(init: std.process.Init, guest_args: []const [:0]const u8) !u8 {
         .framebuffer_pixels = backing.pixels,
         .framebuffer_geometry = backing.session.geometry,
         .window_geometry = backing.session.geometry,
-        .guest_input = guest_input,
+        .guest_input = devices.input,
         .framebuffer_hash = initial_framebuffer_hash,
         .framebuffer_present_fd = present_fd,
+        .flip_queue = if (direct != null) direct_queue else null,
     };
     defer if (desktop.framebuffer_draw) |*draw| draw.deinit(compositor.device);
     defer if (desktop.framebuffer_texture.surface.texture) |texture| compositor.device.destroyResource(texture);
 
     context.running = true;
     while (context.running) {
-        if (try child.wait(true)) |code| return code;
+        if (try job.wait(io)) |code| return code;
         if (audio_active) audio.dispatch() catch {
             audio_active = false;
         };
@@ -324,6 +430,7 @@ pub fn run(init: std.process.Init, guest_args: []const [:0]const u8) !u8 {
             .{ .fd = compositor.fd(), .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = context.fd() orelse -1, .events = std.posix.POLL.IN, .revents = 0 },
             .{ .fd = if (context.renderAvailable(surface.id)) present_fd else -1, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = if (desktop.flip_queue) |queue| eligibleFlipEvent(queue, &context, surface.id) else -1, .events = std.posix.POLL.IN, .revents = 0 },
         };
         _ = try std.posix.poll(&descriptors, 16);
         try compositor.pump(0, Desktop.handleGuest, &desktop);
@@ -331,4 +438,33 @@ pub fn run(init: std.process.Init, guest_args: []const [:0]const u8) !u8 {
         if (context.running) try desktop.render();
     }
     return 0;
+}
+
+fn eligibleFlipEvent(queue: *framebuffer.FlipQueue, context: *lattice.Context, surface: lattice.SurfaceId) linux.fd_t {
+    return if (queue.isEnabled() and context.renderAvailable(surface)) queue.event_fd else -1;
+}
+
+fn prepareFlipBuffers(context: *lattice.Context, host: *HostWayland, surface: lattice.SurfaceId, window: *InitialWindow, device_path: [:0]const u8, geometry: framebuffer.Geometry) !framebuffer.FlipBuffers {
+    const pair = try framebuffer.FlipBuffers.init(device_path, geometry);
+    errdefer pair.deinit();
+    for (pair.descriptors, 0..) |fd, index| {
+        try host.importExternalDmabuf(surface, index, .{
+            .fd = fd,
+            .width = geometry.width,
+            .height = geometry.height,
+            .stride = pair.pitch,
+            .format = framebuffer.FlipBuffers.format,
+            .offset = 0,
+            .modifier = 0,
+        });
+    }
+    for (0..10) |_| {
+        try context.poll(50, InitialWindow.handle, window);
+        if (window.closed) return error.DesktopClosed;
+        const first = host.externalDmabufState(surface, 0) orelse return error.ScanoutImportFailed;
+        const second = host.externalDmabufState(surface, 1) orelse return error.ScanoutImportFailed;
+        if (first == .rejected or second == .rejected) return error.ScanoutImportFailed;
+        if (first == .ready and second == .ready) return pair;
+    }
+    return error.ScanoutImportTimeout;
 }

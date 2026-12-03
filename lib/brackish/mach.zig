@@ -48,11 +48,15 @@ pub const bootstrap_port = 0x903;
 pub const Endpoint = struct { task: std.os.linux.pid_t, name: u32 };
 
 pub const Sender = struct {
+    pub const kernel: Sender = .{ .from_kernel = true };
+
     pid: std.os.linux.pid_t = 0,
     uid: u32 = 0,
     euid: u32 = 0,
     gid: u32 = 0,
     egid: u32 = 0,
+    pid_version: u32 = 0,
+    from_kernel: bool = false,
 
     pub fn current(pid: std.os.linux.pid_t) Sender {
         if (pid == 0) return .{};
@@ -87,6 +91,11 @@ pub const Trail = enum(u8) {
         @memset(bytes[0..size], 0);
         std.mem.writeInt(u32, bytes[4..8], size, .little);
         if (size >= 12) std.mem.writeInt(u32, bytes[8..12], sequence, .little);
+        if (sender.from_kernel) {
+            // XNU uses security token {0, 1} and an all-zero audit token.
+            if (size >= 20) std.mem.writeInt(u32, bytes[16..20], 1, .little);
+            return size;
+        }
         if (size >= 20) {
             std.mem.writeInt(u32, bytes[12..16], sender.euid, .little);
             std.mem.writeInt(u32, bytes[16..20], sender.egid, .little);
@@ -95,10 +104,20 @@ pub const Trail = enum(u8) {
             std.mem.writeInt(u32, bytes[20..24], std.math.maxInt(u32), .little); // no audit login identity
             const identity = [_]u32{ sender.euid, sender.egid, sender.uid, sender.gid, @intCast(sender.pid) };
             for (identity, 0..) |field, index| std.mem.writeInt(u32, bytes[24 + index * 4 ..][0..4], field, .little);
+            std.mem.writeInt(u32, bytes[48..52], sender.pid_version, .little);
         }
         return size;
     }
 };
+
+test "kernel notifications carry XNU security and audit tokens" {
+    var bytes: [52]u8 = undefined;
+    try std.testing.expectEqual(bytes.len, Trail.audit.write(&bytes, 7, Sender.kernel));
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, bytes[8..12], .little));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, bytes[12..16], .little));
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, bytes[16..20], .little));
+    try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), bytes[20..52]);
+}
 
 pub const MemoryRight = struct {
     fd: std.os.linux.fd_t,
@@ -172,7 +191,7 @@ pub const port_out_of_line_capacity = 16 * 1024 * 1024;
 pub const GpuMatch = enum { all, agx, pci };
 
 pub const LocalPort = struct {
-    kind: enum { receive, set, dead, send, send_once, task, clock, iokit_main, iokit_iterator, framebuffer_service, gpu_service, gpu_device, gpu_connection, framebuffer_connection } = .receive,
+    kind: enum { receive, set, dead, send, send_once, task, clock, iokit_main, iokit_iterator, framebuffer_service, gpu_service, gpu_device, gpu_connection, framebuffer_connection, framebuffer_presenter } = .receive,
     refs: u16 = 0,
     iokit_iterator_entry: ?enum { framebuffer_service, gpu_service, gpu_device } = null,
     iokit_iterator_index: usize = 0,
@@ -232,7 +251,7 @@ pub const LocalPort = struct {
             .set => 1 << 19,
             .send_once => 1 << 18,
             .dead => 1 << 20,
-            .send, .task, .clock, .iokit_main, .iokit_iterator, .framebuffer_service, .gpu_service, .gpu_device, .gpu_connection, .framebuffer_connection => port_type_send,
+            .send, .task, .clock, .iokit_main, .iokit_iterator, .framebuffer_service, .gpu_service, .gpu_device, .gpu_connection, .framebuffer_connection, .framebuffer_presenter => port_type_send,
         };
     }
 
@@ -696,6 +715,73 @@ pub fn iokitMatchingPayload(request: []const u8) ?[]const u8 {
 
 pub const framebuffer_method_request_max = 108;
 pub const framebuffer_method_reply_max = 232;
+pub const framebuffer_presenter_type = 0x70647066; // 'pdpf'
+
+pub const FramebufferPresenterRequest = union(enum) {
+    info,
+    flip: u1,
+    export_fileport: u1,
+    acquire: u1,
+    cancel: u1,
+    unsupported,
+};
+
+pub fn framebufferPresenterRequest(message: []const u8) ?FramebufferPresenterRequest {
+    if (message.len < 84 or message[3] & 0x80 != 0) return null;
+    const selector = std.mem.readInt(u32, message[32..36], .little);
+    const input_count = std.mem.readInt(u32, message[36..40], .little);
+    if (input_count > 1 or message.len != 84 + @as(usize, input_count) * 8) return null;
+    const tail = message[40 + @as(usize, input_count) * 8 ..];
+    if (!std.mem.allEqual(u8, tail[0..24], 0) or !std.mem.allEqual(u8, tail[28..44], 0))
+        return null;
+    const output_count = std.mem.readInt(u32, tail[24..28], .little);
+    return switch (selector) {
+        0 => if (input_count == 0 and output_count >= 4) .info else null,
+        1, 3, 4, 5 => if (input_count == 1 and output_count >= @as(u32, if (selector == 1) 2 else if (selector == 3) 1 else 0)) blk: {
+            const index = std.mem.readInt(u64, message[40..48], .little);
+            if (index > 1) break :blk null;
+            break :blk switch (selector) {
+                1 => .{ .flip = @intCast(index) },
+                3 => .{ .export_fileport = @intCast(index) },
+                4 => .{ .acquire = @intCast(index) },
+                5 => .{ .cancel = @intCast(index) },
+                else => unreachable,
+            };
+        } else null,
+        else => .unsupported,
+    };
+}
+
+pub fn framebufferPresenterScalars(values: []const u64, reply: *[96]u8) []const u8 {
+    std.debug.assert(values.len <= 4);
+    const bytes = migReply(2865, 52 + values.len * 8, false, reply);
+    reply[28] = 1;
+    std.mem.writeInt(u32, reply[40..44], @intCast(values.len), .little);
+    for (values, 0..) |value, i|
+        std.mem.writeInt(u64, reply[44 + i * 8 ..][0..8], value, .little);
+    return bytes;
+}
+
+test "framebuffer presenter accepts info and a bounded fileport slot" {
+    var message: [92]u8 = @splat(0);
+    std.mem.writeInt(u32, message[64..68], 4, .little);
+    try std.testing.expect(framebufferPresenterRequest(message[0..84]).? == .info);
+
+    @memset(&message, 0);
+    std.mem.writeInt(u32, message[32..36], 3, .little);
+    std.mem.writeInt(u32, message[36..40], 1, .little);
+    std.mem.writeInt(u32, message[72..76], 1, .little);
+    std.mem.writeInt(u64, message[40..48], 1, .little);
+    try std.testing.expectEqual(@as(u1, 1), framebufferPresenterRequest(&message).?.export_fileport);
+    std.mem.writeInt(u64, message[40..48], 2, .little);
+    try std.testing.expect(framebufferPresenterRequest(&message) == null);
+
+    var reply: [96]u8 = undefined;
+    const bytes = framebufferPresenterScalars(&.{ 744, 898, 3008, 2 }, &reply);
+    try std.testing.expectEqual(@as(usize, 92), bytes.len);
+    try std.testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, bytes[40..44], .little));
+    try std.testing.expectEqual(@as(u64, 3008), std.mem.readInt(u64, bytes[60..68], .little));
+}
 
 pub fn framebufferMethodReply(message: []const u8, geometry: @import("Framebuffer.zig").Geometry, presented: *bool, reply: *[framebuffer_method_reply_max]u8) ?[]const u8 {
     const Framebuffer = @import("Framebuffer.zig");

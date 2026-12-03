@@ -36,6 +36,7 @@ framebuffer_session: ?@import("Framebuffer.zig").Session = null,
 /// Enable SIGCHLD wakeups in a process dedicated to tracing the guest.
 dedicated_tracer: bool = false,
 startup_pid_pipe: ?linux.fd_t = null,
+job_channel: ?linux.fd_t = null,
 exec_policy_mask: u8 = 0,
 exec_mach_wire: []const u8 = "",
 exec_profile_wire: []const u8 = "",
@@ -273,7 +274,7 @@ fn runConfigured(self: *const Executable, argv0: ?[:0]const u8, arguments: []con
     };
     const stack = try self.prepareStack(argv0, arguments, environment, wayland_socket);
     defer stack.deinit();
-    return trace.run(self.entry, stack.pointer, self.root_fd, session, self.path, self.identity, cwd, wayland_socket, &owned_socket, self.startup_pid_pipe, self.exec_policy_mask, self.exec_mach_wire, self.exec_profile_wire, self.has_audio, self.start_services, self.dedicated_tracer, self.framebuffer_session, self.private_ipc, self.keychain_host);
+    return trace.run(self.entry, stack.pointer, self.root_fd, session, self.path, self.identity, cwd, wayland_socket, &owned_socket, self.startup_pid_pipe, self.exec_policy_mask, self.exec_mach_wire, self.exec_profile_wire, self.has_audio, self.start_services, self.dedicated_tracer, self.framebuffer_session, self.private_ipc, self.keychain_host, self.job_channel);
 }
 
 fn prepareStack(self: *const Executable, argv0: ?[:0]const u8, arguments: []const [:0]const u8, environment: ?[]const [:0]const u8, wayland_socket: ?linux.fd_t) !startup.Stack {

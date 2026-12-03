@@ -20,7 +20,7 @@ const Request = struct {
     topTmpDir: [:0]const u8,
 };
 
-pub fn run(init: std.process.Init, rootfs: [:0]const u8, json_path: [:0]const u8) !u8 {
+pub fn run(init: std.process.Init, root: [:0]const u8, json_path: [:0]const u8) !u8 {
     const allocator = init.arena.allocator();
     const io = init.io;
     const json = try Dir.cwd().readFileAlloc(io, json_path, allocator, .limited(64 * 1024 * 1024));
@@ -48,25 +48,30 @@ pub fn run(init: std.process.Init, rootfs: [:0]const u8, json_path: [:0]const u8
         entry.* = try std.fmt.allocPrintSentinel(allocator, "{s}={s}", .{ key, value }, 0);
     }
 
+    const rootfs = if (std.fs.path.isAbsolute(root))
+        root
+    else
+        try @import("daemon.zig").resolveBuildRoot(init, root);
     const workspace = try guest_launch.createWorkspace(init, request.topTmpDir);
-    defer guest_launch.removeWorkspace(init, workspace);
-    const staged_store = try std.fmt.allocPrintSentinel(allocator, "{s}/store", .{workspace}, 0);
+    defer workspace.deinit(init);
+    const staged_store = try std.fmt.allocPrintSentinel(allocator, "{s}/store", .{workspace.path}, 0);
     try Dir.createDirAbsolute(io, staged_store, .fromMode(0o755));
 
     const parent = linux.getpid();
     const forked = linux.fork();
     if (linux.errno(forked) != .SUCCESS) return error.GuestForkFailed;
     if (forked == 0) {
+        _ = linux.close(workspace.lock);
         if (linux.errno(linux.prctl(1, @backingInt(linux.SIG.KILL), 0, 0, 0)) != .SUCCESS or
             linux.getppid() != parent) linux.exit(125); // PR_SET_PDEATHSIG
-        const code = build(rootfs, workspace, staged_store, request, env) catch |err| blk: {
+        const code = build(rootfs, workspace.path, staged_store, request, env) catch |err| blk: {
             var threaded: std.Io.Threaded = .init_single_threaded;
             guest_launch.writeDiagnostic(threaded.io(), "brackish: nix-builder: {s}\n", .{@errorName(err)});
             break :blk 1;
         };
         linux.exit(code);
     }
-    var child: guest_launch.Child = .{ .pid = @intCast(forked), .socket_pipe = null };
+    var child: guest_launch.Child = .{ .pid = @intCast(forked), .startup_socket = null };
     defer child.deinit();
     const code = (try child.wait(false)).?;
     if (code != 0) return code;
@@ -165,8 +170,8 @@ fn publish(init: std.process.Init, staged_path: [:0]const u8, request: Request) 
     const store = try Dir.openDirAbsolute(io, request.realStoreDir, .{});
     defer store.close(io);
     const transaction = try guest_launch.createWorkspace(init, request.realStoreDir);
-    defer guest_launch.removeWorkspace(init, transaction);
-    const destination = try Dir.openDirAbsolute(io, transaction, .{});
+    defer transaction.deinit(init);
+    const destination = try Dir.openDirAbsolute(io, transaction.path, .{});
     defer destination.close(io);
     const paths = request.outputs.map.values();
     for (paths) |path| {

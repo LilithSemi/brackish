@@ -33,9 +33,21 @@ pub fn init(io: std.Io, workspace: []const u8, allocator: std.mem.Allocator) !De
     defer allocator.free(path);
     const directory = try std.Io.Dir.cwd().createDirPathOpen(io, path, .{ .permissions = .fromMode(0o700) });
     defer directory.close(io);
-    const keyboard = try openFifo(directory.handle, "usb_hid_kbd");
+    return openDevices(directory.handle, true);
+}
+
+pub fn open(io: std.Io, workspace: []const u8, allocator: std.mem.Allocator) !DesktopInput {
+    const path = try std.fs.path.join(allocator, &.{ workspace, "input" });
+    defer allocator.free(path);
+    const directory = try std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer directory.close(io);
+    return openDevices(directory.handle, false);
+}
+
+fn openDevices(directory: linux.fd_t, create: bool) !DesktopInput {
+    const keyboard = try openFifo(directory, "usb_hid_kbd", create);
     errdefer _ = linux.close(keyboard);
-    return .{ .keyboard = keyboard, .mouse = try openFifo(directory.handle, "usb_hid_mouse") };
+    return .{ .keyboard = keyboard, .mouse = try openFifo(directory, "usb_hid_mouse", create) };
 }
 
 pub fn mountDevices(root: linux.fd_t, workspace: []const u8) !void {
@@ -46,12 +58,20 @@ pub fn mountDevices(root: linux.fd_t, workspace: []const u8) !void {
     }
 }
 
-fn openFifo(dir: linux.fd_t, name: [:0]const u8) !linux.fd_t {
-    if (linux.errno(linux.mknodat(dir, name, linux.S.IFIFO | 0o600, 0)) != .SUCCESS)
-        return error.DesktopInputDeviceUnavailable;
+fn openFifo(dir: linux.fd_t, name: [:0]const u8, create: bool) !linux.fd_t {
+    if (create) switch (linux.errno(linux.mknodat(dir, name, linux.S.IFIFO | 0o600, 0))) {
+        .SUCCESS, .EXIST => {},
+        else => return error.DesktopInputDeviceUnavailable,
+    };
     const fd = linux.openat(dir, name, .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
     if (linux.errno(fd) != .SUCCESS) return error.DesktopInputDeviceUnavailable;
-    return @intCast(fd);
+    const handle: linux.fd_t = @intCast(fd);
+    errdefer _ = linux.close(handle);
+    var stat: linux.Statx = undefined;
+    if (linux.errno(linux.statx(handle, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stat)) != .SUCCESS or
+        stat.mode & linux.S.IFMT != linux.S.IFIFO)
+        return error.DesktopInputDeviceUnavailable;
+    return handle;
 }
 
 pub fn deinit(self: DesktopInput) void {

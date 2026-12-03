@@ -66,6 +66,16 @@
         };
       };
 
+      nixosModules = {
+        default = self.nixosModules.brackish;
+        brackish = { pkgs, ... }: {
+          imports = [ ./nix/module.nix ];
+          virtualisation.brackish.package =
+            lib.mkDefault
+              self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        };
+      };
+
       packages = forAllSystems (
         { pkgs, system }:
         let
@@ -252,6 +262,7 @@
                   ++ lib.optional (pdArm ? corewlan) pdArm.corewlan
                   ++ lib.optional (pdArm ? coreml) pdArm.coreml
                   ++ lib.optional (pdArm ? mslc-pd) pdArm.mslc-pd
+                  ++ lib.optional (pdArm ? pd-metal-surface) pdArm.pd-metal-surface
                   ++ lib.optional (pdArm ? kerberos) pdArm.kerberos
                   ++ lib.optional (pdArm ? openal) pdArm.openal
                   ++ lib.optional (pdArm ? certificates-bundle) pdArm.certificates-bundle
@@ -364,6 +375,19 @@
         {
           default = pkgs.brackish;
           formatting = treefmtEval.${system}.config.build.check self;
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nixos-daemon = import ./nix/tests/daemon.nix {
+            inherit pkgs;
+            module = self.nixosModules.brackish;
+          };
+        }
+        // lib.optionalAttrs (system == "aarch64-linux") {
+          nixos-container = import ./nix/tests/container.nix {
+            inherit pkgs;
+            module = self.nixosModules.brackish;
+            rootfs = self.packages.${system}.puredarwin-rootfs;
+          };
         }
       );
     };
