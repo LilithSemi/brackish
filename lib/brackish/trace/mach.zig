@@ -19,6 +19,7 @@ const trace_guest_memory = @import("guest_memory.zig");
 const trace_iokit = @import("iokit.zig");
 const trace_paths = @import("paths.zig");
 const trace_pages = @import("pages.zig");
+const guestThreadId = @import("processes.zig").guestThreadId;
 const GuestPages = @import("../GuestPages.zig");
 
 const EventSource = trace_events.EventSource;
@@ -251,21 +252,24 @@ fn taskIsForking(processes: *TraceProcesses, group: linux.pid_t) bool {
 }
 
 pub const defer_mach_mapping = std.math.minInt(isize);
+pub const defer_thread_stop = std.math.minInt(isize) + 1;
 
-pub const ParkedMemoryStop = struct {
+pub const ParkedStop = struct {
     status: i32,
-    kind: enum { mapping, fork },
+    kind: enum { mapping, fork, suspended, thread_stop },
 };
 
-pub fn readyMemoryStop(processes: *TraceProcesses, status: *i32) ?linux.pid_t {
+pub fn readyParkedStop(processes: *TraceProcesses, status: *i32) ?linux.pid_t {
     var tasks = processes.iterator();
     while (tasks.next()) |entry| {
         const state = entry.value_ptr;
-        const parked = state.parked_memory_stop orelse continue;
+        const parked = state.parked_stop orelse continue;
         const group = state.thread_group orelse entry.key_ptr.*;
         const busy = switch (parked.kind) {
             .mapping => taskIsForking(processes, group),
             .fork => taskHasMachMapping(processes, group),
+            .suspended => state.suspend_count != 0 and !state.terminate_requested,
+            .thread_stop => waitsForThread(processes, state),
         };
         if (busy) continue;
         status.* = parked.status;
@@ -273,6 +277,13 @@ pub fn readyMemoryStop(processes: *TraceProcesses, status: *i32) ?linux.pid_t {
     }
     return null;
 }
+
+fn waitsForThread(processes: *TraceProcesses, state: *const TraceState) bool {
+    const wait = state.thread_stop_wait orelse return false;
+    const target = processes.getPtr(wait.thread) orelse return false;
+    return target.exit_status == null and !trace.threadQuiescent(target);
+}
+
 pub const MappedMemory = struct {
     fd: linux.fd_t,
     refs: usize = 1,
@@ -1679,6 +1690,164 @@ fn terminateMachThread(regs: *Registers, state: *TraceState, host_number: *i32, 
     return 0;
 }
 
+/// thread_terminate, thread_get_state, thread_set_state, thread_suspend,
+/// thread_resume, thread_abort and thread_abort_safely on a thread of the
+/// caller's task. A message that must see the target stopped returns
+/// defer_thread_stop until the target stops.
+fn threadMessage(pid: linux.pid_t, state: *TraceState, processes: *TraceProcesses, task_pid: linux.pid_t, destination: u32, id: u32, address: usize, sent_size: u64, receive_size: u32) ?isize {
+    if (id != 3600 and (id < 3603 or id > 3608)) return null;
+    const waited = state.thread_stop_wait;
+    state.thread_stop_wait = null;
+    const thread = guestThreadId(processes, task_pid, destination) orelse return null;
+    const target = processes.getPtr(thread).?;
+    const self = thread == pid;
+    const replay = if (waited) |wait| wait.thread == thread else false;
+    if (id != 3603 and id != 3604 and sent_size != 24) return mach.invalid_data;
+    switch (id) {
+        3600 => {
+            if (target.workqueue_worker != null) return writeReplyCode(pid, address, receive_size, id, 5); // KERN_FAILURE
+            target.terminate_requested = true;
+            target.exit_instruction = syscallInstruction(state.syscall_registers);
+            // A blocked syscall must end, so the thread can exit at its syscall exit.
+            if (target.pending) {
+                trace.request(linux.PTRACE.INTERRUPT, thread, 0, 0) catch {};
+            } else if (!target.newborn) trace.interruptThread(thread, target);
+            return writeReplyCode(pid, address, receive_size, id, 0);
+        },
+        3605 => {
+            if (!replay) {
+                target.suspend_count = std.math.add(u32, target.suspend_count, 1) catch
+                    return writeReplyCode(pid, address, receive_size, id, 5);
+                if (!self and holdThread(thread, target)) {
+                    state.thread_stop_wait = .{ .thread = thread, .holds = false };
+                    return defer_thread_stop;
+                }
+            }
+            return writeReplyCode(pid, address, receive_size, id, 0);
+        },
+        3607, 3608 => {
+            // A blocked syscall ends with EINTR, or MACH_RCV_INTERRUPTED for mach_msg.
+            if (!self and target.pending) trace.request(linux.PTRACE.INTERRUPT, thread, 0, 0) catch {};
+            return writeReplyCode(pid, address, receive_size, id, 0);
+        },
+        3606 => {
+            if (target.suspend_count == 0) return writeReplyCode(pid, address, receive_size, id, 5);
+            target.suspend_count -= 1;
+            return writeReplyCode(pid, address, receive_size, id, 0);
+        },
+        else => {
+            if (!arm or (self and id == 3604)) return writeReplyCode(pid, address, receive_size, id, 4);
+            if (!self and !replay and !trace.threadQuiescent(target)) {
+                target.suspend_count = std.math.add(u32, target.suspend_count, 1) catch
+                    return writeReplyCode(pid, address, receive_size, id, 5);
+                if (!target.newborn) trace.interruptThread(thread, target);
+                state.thread_stop_wait = .{ .thread = thread, .holds = true };
+                return defer_thread_stop;
+            }
+            defer if (replay and waited.?.holds) {
+                target.suspend_count -= 1;
+            };
+            return if (id == 3603)
+                getThreadState(pid, thread, target, self, address, sent_size, receive_size)
+            else
+                setThreadState(pid, thread, target, address, sent_size, receive_size);
+        },
+    }
+}
+
+/// Interrupt a thread that has a new suspend. Returns true when the caller
+/// must wait for the thread to stop.
+fn holdThread(thread: linux.pid_t, target: *TraceState) bool {
+    if (trace.threadQuiescent(target)) return false;
+    if (!target.newborn) trace.interruptThread(thread, target);
+    return true;
+}
+
+fn syscallInstruction(registers: Registers) usize {
+    return if (arm) registers.pc - 4 else registers.rip - 2;
+}
+
+/// The registers the target thread has in guest code. A thread in a syscall
+/// shows its registers from the syscall entry.
+fn threadRegisters(thread: linux.pid_t, target: *const TraceState, self: bool) ?Registers {
+    if (target.replaced_registers) |replaced| return replaced;
+    if (self or target.pending) return target.syscall_registers;
+    var registers: Registers = undefined;
+    trace.readRegisters(thread, &registers) catch return null;
+    return registers;
+}
+
+const arm_state_count: u32 = 68; // ARM_THREAD_STATE64_COUNT
+const arm_unified_count = arm_state_count + 2; // ARM_THREAD_STATE_COUNT
+
+/// Find the flavor and the offset of the ARM_THREAD_STATE64 words.
+/// ARM_THREAD_STATE puts its own flavor and count first.
+fn armStateHeader(flavor: u32) ?usize {
+    return switch (flavor) {
+        6 => 0, // ARM_THREAD_STATE64
+        1 => 8, // ARM_THREAD_STATE
+        else => null,
+    };
+}
+
+fn getThreadState(pid: linux.pid_t, thread: linux.pid_t, target: *const TraceState, self: bool, address: usize, sent_size: u64, receive_size: u32) isize {
+    var request: [40]u8 = undefined;
+    if (sent_size != request.len or !readGuest(pid, address, &request)) return mach.invalid_data;
+    const flavor = std.mem.readInt(u32, request[32..36], .little);
+    const capacity = std.mem.readInt(u32, request[36..40], .little);
+    const header = armStateHeader(flavor) orelse return writeReplyCode(pid, address, receive_size, 3603, 4);
+    const count: u32 = if (header == 0) arm_state_count else arm_unified_count;
+    if (capacity < count) return writeReplyCode(pid, address, receive_size, 3603, 4);
+    const registers = threadRegisters(thread, target, self) orelse return writeReplyCode(pid, address, receive_size, 3603, 5);
+
+    const size = 40 + count * 4;
+    if (size > receive_size) return mach.receive_too_large;
+    var reply: [40 + arm_unified_count * 4 + 8]u8 = undefined;
+    _ = mach.migReply(3603, size, false, &reply);
+    reply[28] = 1; // NDR int representation
+    std.mem.writeInt(u32, reply[36..40], count, .little);
+    const state = reply[40 + header ..];
+    if (header != 0) {
+        std.mem.writeInt(u32, reply[40..44], 6, .little);
+        std.mem.writeInt(u32, reply[44..48], arm_state_count, .little);
+    }
+    for (registers.x[0..31], 0..) |value, index| std.mem.writeInt(u64, state[index * 8 ..][0..8], value, .little);
+    std.mem.writeInt(u64, state[248..256], registers.sp, .little);
+    std.mem.writeInt(u64, state[256..264], registers.pc, .little);
+    std.mem.writeInt(u32, state[264..268], @truncate(registers.pstate), .little);
+    std.mem.writeInt(u32, state[268..272], 0, .little);
+    return if (writeGuest(pid, address, reply[0..size])) 0 else mach.invalid_data;
+}
+
+fn setThreadState(pid: linux.pid_t, thread: linux.pid_t, target: *TraceState, address: usize, sent_size: u64, receive_size: u32) isize {
+    var request: [40 + arm_unified_count * 4]u8 = undefined;
+    if (sent_size < 40 or sent_size > request.len or !readGuest(pid, address, request[0..@intCast(sent_size)])) return mach.invalid_data;
+    const flavor = std.mem.readInt(u32, request[32..36], .little);
+    const count = std.mem.readInt(u32, request[36..40], .little);
+    const header = armStateHeader(flavor) orelse return writeReplyCode(pid, address, receive_size, 3604, 4);
+    const expected: u32 = if (header == 0) arm_state_count else arm_unified_count;
+    if (count != expected or sent_size != 40 + @as(u64, count) * 4)
+        return writeReplyCode(pid, address, receive_size, 3604, 4);
+    if (header != 0 and std.mem.readInt(u32, request[40..44], .little) != 6)
+        return writeReplyCode(pid, address, receive_size, 3604, 4);
+    var registers = threadRegisters(thread, target, false) orelse return writeReplyCode(pid, address, receive_size, 3604, 5);
+
+    const state = request[40 + header ..];
+    for (&registers.x, 0..) |*value, index| value.* = std.mem.readInt(u64, state[index * 8 ..][0..8], .little);
+    registers.sp = std.mem.readInt(u64, state[248..256], .little);
+    registers.pc = std.mem.readInt(u64, state[256..264], .little);
+    // Only the condition flags come from the guest.
+    const flags_mask: usize = 0xf000_0000;
+    const cpsr = std.mem.readInt(u32, state[264..268], .little);
+    registers.pstate = (registers.pstate & ~flags_mask) | (cpsr & flags_mask);
+    if (target.pending) {
+        target.replaced_registers = registers;
+    } else {
+        trace.writeRegisters(thread, &registers) catch return writeReplyCode(pid, address, receive_size, 3604, 5);
+    }
+    return writeReplyCode(pid, address, receive_size, 3604, 0);
+}
+
 pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task_state: *TraceState, topology: cpu.Topology, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages, keychain_host: ?SecretService.Host, keychain_job: *KeychainJob) isize {
     const retry_deadline = state.mach_send_deadline;
     state.mach_send_deadline = null;
@@ -1705,6 +1874,9 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             return createMachThread(pid, regs, state, processes, host_number, address, sent_size, receive_size);
         if (destination == state.thread_port_name and id == 3600)
             return terminateMachThread(regs, state, host_number, sent_size);
+        if ((destination >= thread_port_base and destination < thread_port_limit) or destination == mach.thread_port) {
+            if (threadMessage(pid, state, processes, task_pid, destination, id, address, sent_size, receive_size)) |result| return result;
+        }
         if (framebuffer_session) |display| {
             if (task_state.local_ports.get(destination)) |port| {
                 if (port.kind == .framebuffer_connection) switch (id) {

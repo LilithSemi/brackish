@@ -267,7 +267,7 @@ pub const LocalPort = struct {
     }
 };
 
-fn migReply(id: u32, size: usize, complex: bool, reply: []u8) []const u8 {
+pub fn migReply(id: u32, size: usize, complex: bool, reply: []u8) []const u8 {
     @memset(reply, 0);
     std.mem.writeInt(u32, reply[0..4], (18 << 8) | @as(u32, if (complex) 0x80000000 else 0), .little);
     std.mem.writeInt(u32, reply[4..8], @intCast(size), .little);

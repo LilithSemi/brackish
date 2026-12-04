@@ -77,12 +77,12 @@ const MachMemoryEntry = trace_mach.MachMemoryEntry;
 const MachReceive = trace_mach.MachReceive;
 const MachSendWait = trace_mach.MachSendWait;
 const MappedMemory = trace_mach.MappedMemory;
-const ParkedMemoryStop = trace_mach.ParkedMemoryStop;
+const ParkedStop = trace_mach.ParkedStop;
 const RegisteredPort = trace_mach.RegisteredPort;
 const deinitLocalPorts = trace_mach.deinitLocalPorts;
 const deinitMachMemory = trace_mach.deinitMachMemory;
 const deliverPortNotifications = trace_mach.deliverPortNotifications;
-const readyMemoryStop = trace_mach.readyMemoryStop;
+const readyParkedStop = trace_mach.readyParkedStop;
 const removeBootstrapServices = trace_mach.removeBootstrapServices;
 const removeLocalPort = trace_mach.removeLocalPort;
 const removePortMemberships = trace_mach.removePortMemberships;
@@ -613,7 +613,7 @@ comptime {
 pub const TraceState = struct {
     named_semaphore_handles: std.ArrayList(?u32) = .empty,
     executable_identity: ?[32]u8 = null,
-    parked_memory_stop: ?ParkedMemoryStop = null,
+    parked_stop: ?ParkedStop = null,
     return_semaphore_set: ?usize = null,
     guest_sandbox: ?GuestSandbox = null,
     thread_group: ?linux.pid_t = null,
@@ -637,6 +637,21 @@ pub const TraceState = struct {
     workqueue_retiring: bool = false,
     bound_workloop: ?u64 = null,
     terminating_thread: bool = false,
+    // Mach thread control from other threads. A suspended thread waits at
+    // the stop from PTRACE_INTERRUPT and runs no guest code.
+    suspend_count: u32 = 0,
+    interrupt_pending: bool = false,
+    terminate_requested: bool = false,
+    // A syscall instruction in the task. The thread runs it to exit.
+    exit_instruction: usize = 0,
+    // Guest registers at the current syscall entry. After a skipped entry,
+    // pc points at the syscall instruction.
+    syscall_registers: Registers = std.mem.zeroes(Registers),
+    entry_skipped: bool = false,
+    replaced_registers: ?Registers = null,
+    // The thread this thread waits for in a thread message. holds is true
+    // when the wait added a suspend that the message must remove.
+    thread_stop_wait: ?struct { thread: linux.pid_t, holds: bool } = null,
     pending: bool = false,
     emulated_result: ?isize = null,
     darwin_errno_override: ?u16 = null,
@@ -1190,7 +1205,7 @@ pub const SyscallContext = struct {
     workloop_wake_words: *[scratch_slots]u32,
     scratch_address: usize,
     scratch_size: usize,
-    parked_memory_stops: *usize,
+    parked_stops: *usize,
     powering_off: *bool,
     topology: cpu.Topology,
     open_descriptor: *?linux.fd_t,
@@ -1434,7 +1449,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     // SIGCHLD can be delivered to a sibling host thread in embedded callers.
     const notification = if (dedicated_tracer) TraceStopNotification.init() else null;
     defer if (notification) |stop| stop.deinit();
-    var parked_memory_stops: usize = 0;
+    var parked_stops: usize = 0;
     var stops_since_workqueue_scan: u8 = 0;
     var active_job_channel = if (starts_launchd) job_channel else null;
     var joined_job_namespace = false;
@@ -1467,7 +1482,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             }
         }
         var raw_status: i32 = undefined;
-        const ready = if (parked_memory_stops != 0) readyMemoryStop(&processes, &raw_status) else null;
+        const ready = if (parked_stops != 0) readyParkedStop(&processes, &raw_status) else null;
         const trace_deadline = if (keychain_job.future != null)
             @min(service_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 10 * std.time.ns_per_ms)
         else if (desktop_job != null)
@@ -1482,9 +1497,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             if (isForkStop(status)) try processes.put(allocator, stopped_pid, .{ .newborn = true, .working_directory = try WorkingDirectory.init("/") });
             continue;
         };
-        if (state.parked_memory_stop != null) {
-            state.parked_memory_stop = null;
-            parked_memory_stops -= 1;
+        if (state.parked_stop != null) {
+            state.parked_stop = null;
+            parked_stops -= 1;
         }
         const task_state = if (state.thread_group) |group| processes.getPtr(group) orelse state else state;
         const service = serviceForTask(&services, state.thread_group orelse stopped_pid);
@@ -1556,6 +1571,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         }
         if (status >> 16 == ptrace.EVENT.EXIT) {
             try completeSpawn(&processes, stopped_pid, syscallError(.NOEXEC));
+            if (state.thread_stop_wait) |stop_wait| {
+                if (stop_wait.holds) {
+                    if (processes.getPtr(stop_wait.thread)) |target| target.suspend_count -|= 1;
+                }
+                state.thread_stop_wait = null;
+            }
             // A worker parked at syscall exit can still receive a fatal
             // signal. Its exit stop supersedes any queued timer delivery.
             state.workqueue_parked = false;
@@ -1700,6 +1721,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.audit_pid_version = 0;
             child_state.thread_port_refs = 0;
             child_state.thread_port_name = mach.thread_port;
+            child_state.suspend_count = 0;
+            child_state.interrupt_pending = false;
+            child_state.terminate_requested = false;
+            child_state.replaced_registers = null;
+            child_state.thread_stop_wait = null;
             child_state.bootstrap_port = task_state.bootstrap_port;
             child_state.exception_port_metadata = task_state.exception_port_metadata;
             child_state.registered_ports = @splat(.none);
@@ -1741,6 +1767,17 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     state.new_thread = null;
                 } else try startForkChild(stopped_pid, state);
                 state.newborn = false;
+                if (wantsStop(state)) interruptThread(stopped_pid, state);
+            } else if (stop_signal == @backingInt(linux.SIG.TRAP) and !state.host_exec) {
+                // The stop from PTRACE_INTERRUPT, with the thread in guest code.
+                state.interrupt_pending = false;
+                const hold = finishInterrupt(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                if (hold) {
+                    state.parked_stop = .{ .status = raw_status, .kind = .suspended };
+                    parked_stops += 1;
+                    continue;
+                }
+                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             } else if (isJobStop(@fromBackingInt(@as(u32, stop_signal)))) {
                 // Keep the process group stopped, but let the kernel wake
                 // the tracer on SIGCONT from any permitted sender.
@@ -2160,7 +2197,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             .workloop_wake_words = workloop_wake_words,
             .scratch_address = scratch_address,
             .scratch_size = scratch_size,
-            .parked_memory_stops = &parked_memory_stops,
+            .parked_stops = &parked_stops,
             .powering_off = &powering_off,
             .topology = topology,
             .open_descriptor = &open_descriptor,
@@ -2283,6 +2320,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
+                if (wantsStop(state)) {
+                    holdSyscallEntry(stopped_pid, &regs, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    continue;
+                }
+                state.syscall_registers = regs;
                 state.emulated_result = null;
                 state.vm_allocate = null;
                 state.removed_mapping = null;
@@ -2432,7 +2475,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 state.pending = true;
             },
             2 => {
-                if (try trace_syscall_exit.finish(&syscall_context) == .next_event) continue :trace_events;
+                if (state.entry_skipped) {
+                    // Put the thread back at its syscall instruction.
+                    state.entry_skipped = false;
+                    state.pending = false;
+                    writeRegisters(stopped_pid, &state.syscall_registers) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                } else if (try trace_syscall_exit.finish(&syscall_context) == .next_event) continue :trace_events;
+                if (!state.pending and wantsStop(state)) interruptThread(stopped_pid, state);
             },
             else => return error.UnexpectedSyscallStop,
         }
@@ -2605,6 +2654,79 @@ pub fn availableThreadSlots(processes: *TraceProcesses) SlotMask {
             allocated |= pending.remaining_slots | slotBit(pending.launch.slot);
     }
     return ~allocated;
+}
+
+pub fn wantsStop(state: *const TraceState) bool {
+    return state.suspend_count != 0 or state.terminate_requested or
+        state.replaced_registers != null or state.interrupt_pending;
+}
+
+/// Send PTRACE_INTERRUPT. The thread must not be in a syscall, because the
+/// interrupt would end a blocked call early.
+pub fn interruptThread(pid: linux.pid_t, state: *TraceState) void {
+    if (state.interrupt_pending) return;
+    request(ptrace.INTERRUPT, pid, 0, 0) catch return;
+    state.interrupt_pending = true;
+}
+
+/// A quiescent thread runs no guest code until the tracer lets it.
+pub fn threadQuiescent(state: *const TraceState) bool {
+    if (state.pending) return true;
+    const parked = state.parked_stop orelse return false;
+    return parked.kind == .suspended;
+}
+
+/// Stop a thread at a guest syscall entry before the syscall runs. The
+/// syscall is skipped and runs again after the thread is resumed.
+fn holdSyscallEntry(pid: linux.pid_t, regs: *Registers, state: *TraceState) !void {
+    var number: i32 = -1;
+    if (state.terminate_requested) {
+        state.terminating_thread = true;
+        setArguments(regs, @splat(0));
+        number = @backingInt(linux.SYS.exit);
+    } else {
+        state.syscall_registers = regs.*;
+        if (arm) {
+            state.syscall_registers.pc -= 4;
+        } else {
+            state.syscall_registers.rax = regs.orig_rax;
+            state.syscall_registers.rip -= 2;
+        }
+        state.entry_skipped = true;
+        state.pending = true;
+    }
+    if (arm) {
+        try writeRegisters(pid, regs);
+        var iov: std.posix.iovec = .{ .base = @ptrCast(&number), .len = @sizeOf(i32) };
+        try request(ptrace.SETREGSET, pid, 0x404, @intFromPtr(&iov)); // NT_ARM_SYSTEM_CALL
+    } else {
+        regs.orig_rax = @bitCast(@as(isize, number));
+        try writeRegisters(pid, regs);
+    }
+}
+
+/// Apply thread messages at an interrupt stop. Returns true when the thread
+/// must stay stopped.
+fn finishInterrupt(pid: linux.pid_t, state: *TraceState) !bool {
+    if (state.replaced_registers) |*replaced| {
+        try writeRegisters(pid, replaced);
+        state.replaced_registers = null;
+    }
+    if (!state.terminate_requested) return state.suspend_count != 0;
+    var regs: Registers = undefined;
+    try readRegisters(pid, &regs);
+    if (arm) {
+        regs.pc = state.exit_instruction;
+        regs.x[8] = @backingInt(linux.SYS.exit);
+        regs.x[0] = 0;
+    } else {
+        regs.rip = state.exit_instruction;
+        regs.rax = @backingInt(linux.SYS.exit);
+        regs.rdi = 0;
+    }
+    try writeRegisters(pid, &regs);
+    state.terminating_thread = true;
+    return false;
 }
 
 pub fn setPthreadEntry(regs: *Registers, port: u32, launch: PthreadStart) void {

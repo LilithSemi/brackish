@@ -1348,6 +1348,7 @@ pub fn resumeWorkqueueWorker(pid: linux.pid_t, state: *TraceState, event: ?Darwi
     state.workqueue_parked = false;
     state.workqueue_retiring = event == null;
     state.bound_workloop = workloop_id;
+    if (trace.wantsStop(state)) trace.interruptThread(pid, state);
     try request(ptrace.SYSCALL, pid, 0, 0);
 }
 

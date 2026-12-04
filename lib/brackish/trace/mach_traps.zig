@@ -22,6 +22,7 @@ const allocateLocalPort = trace_mach.allocateLocalPort;
 const builtinSendModRefs = trace_mach.builtinSendModRefs;
 const builtinSendRefs = trace_mach.builtinSendRefs;
 const defer_mach_mapping = trace_mach.defer_mach_mapping;
+const defer_thread_stop = trace_mach.defer_thread_stop;
 const deliverPortNotifications = trace_mach.deliverPortNotifications;
 const guestMachMessage = trace_mach.guestMachMessage;
 const guestMachPortAttributes = trace_mach.guestMachPortAttributes;
@@ -61,7 +62,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
     const wake_words = ctx.wake_words;
     const mach_wake_words = ctx.mach_wake_words;
     const scratch_address = ctx.scratch_address;
-    const parked_memory_stops = ctx.parked_memory_stops;
+    const parked_stops = ctx.parked_stops;
     const topology = ctx.topology;
     const bootstrap = ctx.bootstrap;
     const desktop_job = ctx.desktop_job;
@@ -261,8 +262,14 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         if (result == defer_mach_mapping) {
             // Keep the tracee at this stop until fork has finished
             // taking its descriptor-table and mapping snapshots.
-            state.parked_memory_stop = .{ .status = raw_status, .kind = .mapping };
-            parked_memory_stops.* += 1;
+            state.parked_stop = .{ .status = raw_status, .kind = .mapping };
+            parked_stops.* += 1;
+            return .next_event;
+        }
+        if (result == defer_thread_stop) {
+            // Keep the caller at this stop until the target thread stops.
+            state.parked_stop = .{ .status = raw_status, .kind = .thread_stop };
+            parked_stops.* += 1;
             return .next_event;
         }
         if (result == mach.receive_too_large or task_state.notification_queue_full)

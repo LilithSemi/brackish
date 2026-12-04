@@ -101,7 +101,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
     const workloop_wake_words = ctx.workloop_wake_words;
     const scratch_address = ctx.scratch_address;
     const scratch_size = ctx.scratch_size;
-    const parked_memory_stops = ctx.parked_memory_stops;
+    const parked_stops = ctx.parked_stops;
     const powering_off = ctx.powering_off;
     const topology = ctx.topology;
     const number = syscall_entry.number;
@@ -664,8 +664,8 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         },
         bsdNumber(2), bsdNumber(66) => {
             if (taskHasMachMapping(processes, state.thread_group orelse stopped_pid)) {
-                state.parked_memory_stop = .{ .status = raw_status, .kind = .fork };
-                parked_memory_stops.* += 1;
+                state.parked_stop = .{ .status = raw_status, .kind = .fork };
+                parked_stops.* += 1;
                 return .next_event;
             }
             state.forking = true;
@@ -788,8 +788,8 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     break :exec_call;
                 }
                 if (!replace and taskHasMachMapping(processes, state.thread_group orelse stopped_pid)) {
-                    state.parked_memory_stop = .{ .status = raw_status, .kind = .fork };
-                    parked_memory_stops.* += 1;
+                    state.parked_stop = .{ .status = raw_status, .kind = .fork };
+                    parked_stops.* += 1;
                     return .next_event;
                 }
                 if (!replace and args[0] != 0) {
