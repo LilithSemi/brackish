@@ -211,6 +211,33 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         }
         state.mmap_retry = null;
     }
+    if (state.open_lock) |*lock| open_lock: {
+        // Darwin closes the new descriptor when the lock fails.
+        const next: linux.SYS = switch (lock.stage) {
+            .open => if (result >= 0) next: {
+                lock.descriptor = @intCast(result);
+                break :next .flock;
+            } else break :open_lock,
+            .lock => if (result < 0) next: {
+                lock.failure = if (result <= -512 and result >= -516) syscallError(.INTR) else result;
+                break :next .close;
+            } else {
+                result = lock.descriptor;
+                break :open_lock;
+            },
+            .close => {
+                result = lock.failure;
+                break :open_lock;
+            },
+        };
+        lock.stage = if (next == .flock) .lock else .close;
+        const fd: usize = @intCast(lock.descriptor);
+        rewindForHostCall(regs, next, .{ fd, if (next == .flock) lock.operation else 0, 0, 0, 0, 0 });
+        writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+        request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+        return .next_event;
+    }
+    state.open_lock = null;
     if (state.workqueue_return) {
         state.workqueue_return = false;
         if (state.workqueue_return_event) |event| {

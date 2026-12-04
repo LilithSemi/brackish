@@ -672,6 +672,8 @@ pub const TraceState = struct {
     restore_args: ?[6]usize = null,
     vm_allocate: ?[6]usize = null,
     mmap_retry: ?struct { args: [6]usize, alignment: usize, remaining: u8 = 32, allow_kernel_choice: bool = false } = null,
+    // The flock stage of a Darwin open with O_SHLOCK or O_EXLOCK.
+    open_lock: ?struct { operation: u32, stage: enum { open, lock, close } = .open, descriptor: i32 = -1, failure: isize = 0 } = null,
     iokit_property_data: mach.IOKitProperty = undefined,
     mach_out_of_line: ?enum { processor_info, processor_ports, task_threads, iokit_property, port_set_members } = null,
     mach_port_set_members: ?[]u32 = null,
@@ -2221,6 +2223,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 }
                 if (state.pending and state.psynch_cond != null) {
                     if (info.data[0] != @backingInt(linux.SYS.futex)) return error.UnexpectedSyscallStop;
+                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    continue;
+                }
+                if (state.pending and state.open_lock != null) {
+                    const call: linux.SYS = if (state.open_lock.?.stage == .lock) .flock else .close;
+                    if (info.data[0] != @backingInt(call)) return error.UnexpectedSyscallStop;
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }

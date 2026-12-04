@@ -845,7 +845,19 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 break :open_call;
             };
             const first = raw_path[0];
-            if (guestOpenFlags(flags)) |translated_flags| {
+            // Darwin O_SHLOCK and O_EXLOCK take a flock lock after the open.
+            // The LOCK_SH, LOCK_EX and LOCK_NB values are the same on Linux.
+            const lock_flags = flags & 0x30;
+            const lock_operation: u32 = switch (lock_flags) {
+                0 => 0,
+                0x10 => 1 | if (flags & 4 != 0) @as(u32, 4) else 0,
+                0x20 => 2 | if (flags & 4 != 0) @as(u32, 4) else 0,
+                else => {
+                    state.emulated_result = syscallError(.INVAL);
+                    break :open_call;
+                },
+            };
+            if (guestOpenFlags(flags & ~lock_flags)) |translated_flags| {
                 var open_flags = translated_flags;
                 var base_buffer: [linux.PATH_MAX]u8 = undefined;
                 const base = guestPathBase(stopped_pid, root_fd, task_state.working_directory.path(), dirfd, first, &base_buffer) catch |err| {
@@ -974,6 +986,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     host_number.* = @backingInt(linux.SYS.openat2);
                 }
                 state.restore_args = args;
+                if (lock_operation != 0) state.open_lock = .{ .operation = lock_operation };
             } else state.emulated_result = syscallError(.INVAL);
         },
         bsdNumber(41) => {
