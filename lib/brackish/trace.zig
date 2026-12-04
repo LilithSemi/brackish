@@ -21,7 +21,7 @@ pub const host_keychain_endpoint: mach.Endpoint = .{ .task = 0, .name = 1 };
 const arm_argument_stop = 8192;
 // x86_64 machine-dependent call 3, thread_fast_set_cthread_self64.
 const x86_set_tsd_base = 0x03000003;
-const pthread_clone_flags = linux.CLONE.VM | linux.CLONE.FS | linux.CLONE.FILES | linux.CLONE.SIGHAND | linux.CLONE.THREAD | linux.CLONE.SYSVSEM;
+pub const pthread_clone_flags = linux.CLONE.VM | linux.CLONE.FS | linux.CLONE.FILES | linux.CLONE.SIGHAND | linux.CLONE.THREAD | linux.CLONE.SYSVSEM;
 const workqueue_stack_size = 512 * 1024;
 const workqueue_event_capacity = 16; // WQ_KEVENT_LIST_LEN
 const loader = @import("macho.zig");
@@ -733,6 +733,8 @@ pub const TraceState = struct {
     thread_group: ?linux.pid_t = null,
     scratch_slot: usize = 0,
     new_thread: ?PthreadStart = null,
+    // The guest buffer for the thread_create_running reply, and the new thread's port.
+    mach_thread_reply: ?struct { address: usize, receive_size: u32, port: u32 = 0 } = null,
     workqueue_worker: ?PthreadStart = null,
     workqueue_start: ?struct {
         stage: enum { mapping, guard, cloning, cleanup } = .mapping,
@@ -905,13 +907,23 @@ pub const TraceState = struct {
     signal_actions: [32]GuestSignalAction = @splat(.{}),
 };
 
-const PthreadStart = struct {
-    registration: PthreadRegistration,
-    args: [6]usize,
+pub const PthreadStart = struct {
+    registration: PthreadRegistration = .{ .entry = 0, .workqueue_entry = 0, .object_size = 0 },
+    args: [6]usize = @splat(0),
     slot: usize,
     worker_flags: ?usize = null,
     worker_event: ?DarwinEventQos = null,
     worker_idle: bool = false,
+    mach_state: ?MachThreadState = null,
+};
+
+/// The arm64 registers that thread_create_running gives a new thread.
+pub const MachThreadState = struct {
+    x: [29]u64,
+    fp: u64,
+    lr: u64,
+    sp: u64,
+    pc: u64,
 };
 
 pub const SlotMask = @Int(.unsigned, TraceMemory.max_slots);
@@ -1647,6 +1659,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             const thread_port = next_thread_port;
             if (thread_port >= thread_port_limit) return error.GuestThreadPortExhausted;
             next_thread_port += 4;
+            if (state.mach_thread_reply) |*pending| pending.port = thread_port;
             // The parent can join the thread as soon as clone returns.
             // Publish its Mach port in shared memory even if the child has
             // not reached its initial ptrace stop yet.
@@ -5545,7 +5558,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     // The same count the commpage gives. Continuous time equals absolute time.
                     state.emulated_result = @bitCast(commpage.machNow());
                 }
-                if (number == machNumber(47) or (!arm and number == machNumber(31))) {
+                if (number == machNumber(47) or number == machNumber(31)) {
                     const result = guestMachMessage(stopped_pid, &regs, session, root_fd, state, task_state, topology, scratch_address, &host_number, &processes, mach_wake_words, &bootstrap, if (desktop_job) |desktop| desktop.display else framebuffer_session, gpu_devices, config_pid, notify_pid, &kernel_log, keychain_host, &keychain_job);
                     if (result == defer_mach_mapping) {
                         // Keep the tracee at this stop until fork has finished
@@ -5560,7 +5573,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         state.destroyed_semaphore = null;
                         _ = wakeSemaphoreWaiters(&processes, wake_words, .{ .task = state.thread_group orelse stopped_pid, .name = name }, 37, true, false); // KERN_TERMINATED
                     }
-                    if (state.memory_call != null or state.framebuffer_unmap_message != null or state.timer_wait != null or state.mach_send_wait != null or state.mach_receive_mapping != null or state.removed_mapping != null) {
+                    if (state.memory_call != null or state.framebuffer_unmap_message != null or state.timer_wait != null or state.mach_send_wait != null or state.mach_receive_mapping != null or state.removed_mapping != null or
+                        state.mach_thread_reply != null or state.terminating_thread)
+                    {
                         state.restore_args = args;
                     } else if (state.mach_out_of_line) |kind| {
                         const flags: linux.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
@@ -6060,7 +6075,19 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         result = 0x10004005; // MACH_RCV_INTERRUPTED
                     }
                 }
-                if (state.new_thread) |launch| {
+                if (state.mach_thread_reply) |pending| {
+                    // thread_create_running: the clone result becomes a MIG reply.
+                    var reply: [96]u8 = undefined;
+                    const message = if (result >= 0 and pending.port != 0)
+                        mach.portReply(3412, pending.port, &reply)
+                    else
+                        mach.vmReply(3412, null, null, 6, &reply); // KERN_RESOURCE_SHORTAGE
+                    result = if (message.len > pending.receive_size)
+                        mach.receive_too_large
+                    else if (writeGuest(stopped_pid, pending.address, message)) 0 else mach.invalid_data;
+                    state.mach_thread_reply = null;
+                    state.new_thread = null;
+                } else if (state.new_thread) |launch| {
                     if (result >= 0) result = if (launch.worker_flags == null) @bitCast(launch.args[3]) else 0;
                     state.new_thread = null;
                 }
@@ -6806,7 +6833,7 @@ fn workqueueStackArguments(length: usize) [6]usize {
     return .{ 0, length, 3, @as(u32, @bitCast(flags)), std.math.maxInt(usize), 0 };
 }
 
-fn availableThreadSlots(processes: *TraceProcesses) SlotMask {
+pub fn availableThreadSlots(processes: *TraceProcesses) SlotMask {
     var allocated: SlotMask = 1;
     var states = processes.valueIterator();
     while (states.next()) |other| {
@@ -6838,14 +6865,22 @@ pub fn setPthreadEntry(regs: *Registers, port: u32, launch: PthreadStart) void {
 fn startPthread(pid: linux.pid_t, port: u32, launch: PthreadStart) !void {
     var regs: Registers = undefined;
     try readRegisters(pid, &regs);
-    var tsd = launch.args[3] + launch.registration.tsd_offset;
+    // A Mach thread starts without a thread pointer and sets its own.
+    var tsd = if (launch.mach_state != null) 0 else launch.args[3] + launch.registration.tsd_offset;
     if (arm) {
         var iov: std.posix.iovec = .{ .base = @ptrCast(&tsd), .len = @sizeOf(usize) };
         try request(ptrace.SETREGSET, pid, 0x401, @intFromPtr(&iov)); // NT_ARM_TLS
     } else {
         regs.gs_base = tsd;
     }
-    setPthreadEntry(&regs, port, launch);
+    if (arm and launch.mach_state != null) {
+        const machine = launch.mach_state.?;
+        regs.x[0..29].* = machine.x;
+        regs.x[29] = machine.fp;
+        regs.x[30] = machine.lr;
+        regs.sp = machine.sp;
+        regs.pc = machine.pc;
+    } else setPthreadEntry(&regs, port, launch);
     try writeRegisters(pid, &regs);
     try request(ptrace.SYSCALL, pid, 0, 0);
 }

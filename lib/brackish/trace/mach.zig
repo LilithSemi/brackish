@@ -1160,10 +1160,10 @@ pub fn machReceiveMappingArguments(length: usize) [6]usize {
     return .{ 0, length, 3, @as(u32, @bitCast(flags)), std.math.maxInt(usize), 0 };
 }
 
-/// Tell mach_msg2_trap from the x86_64 mach_msg_trap. Both have Darwin
-/// numbers on x86_64, AArch64 has only mach_msg2_trap.
+/// Tell mach_msg2_trap from mach_msg_trap by the trap number.
 fn isMachMessage2(regs: Registers) bool {
-    return arm or regs.orig_rax == machNumber(47);
+    if (arm) return @as(i32, @bitCast(@as(u32, @truncate(regs.x[16])))) == -47;
+    return regs.orig_rax == machNumber(47);
 }
 
 /// mach_msg2_trap has eight arguments. Darwin x86_64 passes the last two on
@@ -1637,6 +1637,48 @@ fn guestTaskInfo(pid: linux.pid_t, task: *const TraceState, message: *const [40]
     return mach.taskInfoReply(message, usage, reply);
 }
 
+fn writeReplyCode(pid: linux.pid_t, address: usize, receive_size: u32, id: u32, code: u32) isize {
+    var reply: [96]u8 = undefined;
+    const bytes = mach.vmReply(id, null, null, code, &reply);
+    if (bytes.len > receive_size) return mach.receive_too_large;
+    return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
+}
+
+/// thread_create_running on the caller's task. A host clone starts the
+/// thread, and the reply is written when the clone returns.
+fn createMachThread(pid: linux.pid_t, regs: *Registers, state: *TraceState, processes: *TraceProcesses, host_number: *i32, address: usize, sent_size: u64, receive_size: u32) isize {
+    const header_size = 40; // Header, NDR record, flavor and count.
+    const state_size = 272; // ARM_THREAD_STATE64
+    if (!arm) return writeReplyCode(pid, address, receive_size, 3412, 4); // KERN_INVALID_ARGUMENT
+    if (sent_size != header_size + state_size) return mach.invalid_data;
+    var request: [header_size + state_size]u8 = undefined;
+    if (!readGuest(pid, address, &request)) return mach.invalid_data;
+    const flavor = std.mem.readInt(u32, request[32..36], .little);
+    const count = std.mem.readInt(u32, request[36..40], .little);
+    if (flavor != 6 or count != state_size / 4) return writeReplyCode(pid, address, receive_size, 3412, 4);
+
+    var words: [33]u64 = undefined;
+    for (&words, 0..) |*word, index| word.* = std.mem.readInt(u64, request[header_size + index * 8 ..][0..8], .little);
+    const machine: trace.MachThreadState = .{ .x = words[0..29].*, .fp = words[29], .lr = words[30], .sp = words[31], .pc = words[32] };
+    const slot = @ctz(trace.availableThreadSlots(processes));
+    if (slot == scratch_slots) return writeReplyCode(pid, address, receive_size, 3412, 6); // KERN_RESOURCE_SHORTAGE
+
+    state.new_thread = .{ .slot = slot, .mach_state = machine };
+    state.mach_thread_reply = .{ .address = address, .receive_size = receive_size };
+    setArguments(regs, .{ trace.pthread_clone_flags, machine.sp, 0, 0, 0, 0 });
+    host_number.* = @backingInt(linux.SYS.clone);
+    return 0;
+}
+
+/// thread_terminate on the caller's own thread. The thread exits and gets no reply.
+fn terminateMachThread(regs: *Registers, state: *TraceState, host_number: *i32, sent_size: u64) isize {
+    if (sent_size != 24) return mach.invalid_data;
+    state.terminating_thread = true;
+    setArguments(regs, .{ 0, 0, 0, 0, 0, 0 });
+    host_number.* = @backingInt(linux.SYS.exit);
+    return 0;
+}
+
 pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task_state: *TraceState, topology: cpu.Topology, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages, keychain_host: ?SecretService.Host, keychain_job: *KeychainJob) isize {
     const retry_deadline = state.mach_send_deadline;
     state.mach_send_deadline = null;
@@ -1659,6 +1701,10 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         return bootstrapMessage(pid, task_pid, task_state, bootstrap, processes, @truncate(message_id), address, sent_size, receive_size, config_pid, notify_pid, keychain_host != null);
     if (options & 3 == 3 and message_id <= std.math.maxInt(u32)) {
         const id: u32 = @intCast(message_id);
+        if (destination == mach.task_port and id == 3412)
+            return createMachThread(pid, regs, state, processes, host_number, address, sent_size, receive_size);
+        if (destination == state.thread_port_name and id == 3600)
+            return terminateMachThread(regs, state, host_number, sent_size);
         if (framebuffer_session) |display| {
             if (task_state.local_ports.get(destination)) |port| {
                 if (port.kind == .framebuffer_connection) switch (id) {
