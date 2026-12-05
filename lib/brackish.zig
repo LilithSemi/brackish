@@ -27,6 +27,8 @@ test {
     _ = @import("brackish/trace/gpu.zig");
     _ = @import("brackish/trace/guest_memory.zig");
     _ = @import("brackish/trace/iokit.zig");
+    _ = @import("brackish/iokit_registry.zig");
+    _ = @import("brackish/attrlist.zig");
     _ = @import("brackish/trace/mach.zig");
     _ = @import("brackish/trace/paths.zig");
     _ = @import("brackish/trace/processes.zig");

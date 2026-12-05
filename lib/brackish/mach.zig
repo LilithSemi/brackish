@@ -206,7 +206,7 @@ pub const GpuMatch = enum { all, agx, pci };
 pub const LocalPort = struct {
     kind: enum { receive, set, dead, send, send_once, task, clock, iokit_main, iokit_iterator, framebuffer_service, gpu_service, gpu_device, gpu_connection, framebuffer_connection, framebuffer_presenter } = .receive,
     refs: u16 = 0,
-    iokit_iterator_entry: ?enum { framebuffer_service, gpu_service, gpu_device } = null,
+    iokit_iterator_entry: ?enum { framebuffer_service, gpu_service, gpu_device, iokit_main } = null,
     iokit_iterator_index: usize = 0,
     iokit_gpu_minor: ?u8 = null,
     iokit_gpu_match: ?GpuMatch = null,
@@ -858,25 +858,71 @@ pub fn framebufferMethodReply(message: []const u8, geometry: @import("Framebuffe
 }
 
 pub const gpu_registry_id: u64 = 0x100000001;
-// IOKit vendor-id is a four-byte little-endian OSData property.
-pub const IOKitProperty = ["<data>axAAAA==</data>\x00".len]u8;
+/// An XML property value in a bounded buffer. The length counts the closing NUL.
+pub const IOKitProperty = struct {
+    pub const capacity = 512;
 
-pub fn iokitNumericProperty(value: u32) IOKitProperty {
-    var property: IOKitProperty = "<data>........</data>\x00".*;
-    var data: [4]u8 = undefined;
-    std.mem.writeInt(u32, &data, value, .little);
-    _ = std.base64.standard.Encoder.encode(property[6..14], &data);
-    return property;
-}
+    bytes: [capacity]u8 = undefined,
+    len: u32 = 0,
 
-pub fn iokitPropertyReply(id: u32, reply: *[96]u8) []const u8 {
+    pub fn data(property: *const IOKitProperty) []const u8 {
+        return property.bytes[0..property.len];
+    }
+
+    fn append(property: *IOKitProperty, text: []const u8) bool {
+        if (property.len + text.len > capacity) return false;
+        @memcpy(property.bytes[property.len..][0..text.len], text);
+        property.len += @intCast(text.len);
+        return true;
+    }
+
+    /// An OSData value of four little-endian bytes, the form of vendor-id.
+    pub fn numeric(value: u32) IOKitProperty {
+        var property: IOKitProperty = .{};
+        var raw: [4]u8 = undefined;
+        std.mem.writeInt(u32, &raw, value, .little);
+        var text: [8]u8 = undefined;
+        _ = std.base64.standard.Encoder.encode(&text, &raw);
+        _ = property.append("<data>") and property.append(&text) and property.append("</data>\x00");
+        return property;
+    }
+
+    /// An OSString value.
+    pub fn string(text: []const u8) ?IOKitProperty {
+        var property: IOKitProperty = .{};
+        if (!(property.append("<string>") and property.append(text) and property.append("</string>\x00"))) return null;
+        return property;
+    }
+
+    /// An OSDictionary that maps each key to a string.
+    pub fn dictionary(pairs: []const [2][]const u8) ?IOKitProperty {
+        var property: IOKitProperty = .{};
+        if (!property.append("<dict>")) return null;
+        for (pairs) |pair| {
+            if (!(property.append("<key>") and property.append(pair[0]) and property.append("</key><string>") and
+                property.append(pair[1]) and property.append("</string>"))) return null;
+        }
+        if (!property.append("</dict>\x00")) return null;
+        return property;
+    }
+};
+
+pub fn iokitPropertyReply(id: u32, length: u32, reply: *[96]u8) []const u8 {
     const bytes = migReply(id, 56, true, reply);
     std.mem.writeInt(u32, reply[24..28], 1, .little);
     reply[39] = 1; // MACH_MSG_OOL_DESCRIPTOR
-    std.mem.writeInt(u32, reply[40..44], @sizeOf(IOKitProperty), .little);
+    std.mem.writeInt(u32, reply[40..44], length, .little);
     reply[48] = 1;
-    std.mem.writeInt(u32, reply[52..56], @sizeOf(IOKitProperty), .little);
+    std.mem.writeInt(u32, reply[52..56], length, .little);
     return bytes;
+}
+
+test "string and dictionary properties end with a NUL" {
+    const text = IOKitProperty.string("AGX").?;
+    try std.testing.expectEqualStrings("<string>AGX</string>\x00", text.data());
+    const pairs = IOKitProperty.dictionary(&.{.{ "IOName", "GFX0" }}).?;
+    try std.testing.expectEqualStrings("<dict><key>IOName</key><string>GFX0</string></dict>\x00", pairs.data());
+    try std.testing.expectEqualStrings("<data>axAAAA==</data>\x00", IOKitProperty.numeric(0x106b).data());
 }
 
 pub fn iokitRegistryIDReply(id: u32, registry_id: u64, reply: *[96]u8) []const u8 {

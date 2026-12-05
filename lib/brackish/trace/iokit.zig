@@ -4,6 +4,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const filesystem = @import("../filesystem.zig");
 const mach = @import("../mach.zig");
+const registry = @import("../iokit_registry.zig");
 const Framebuffer = @import("../Framebuffer.zig");
 const memory_backing = @import("../MachMemoryBacking.zig");
 const sysctl = @import("../sysctl.zig");
@@ -102,6 +103,36 @@ test "GPU service matching filters a mixed render-node inventory" {
     try std.testing.expectEqual(null, matchingGpu(&devices, .pci, 1));
 }
 
+fn registeredDevice(devices: []const filesystem.RenderDevice, minor: ?u8) ?filesystem.RenderDevice {
+    for (devices) |device| {
+        if (device.minor == minor) return device;
+    }
+    return null;
+}
+
+/// The IOClass of a registry entry that Brackish shows for a render node.
+fn registryClassName(kind: @FieldType(mach.LocalPort, "kind"), devices: []const filesystem.RenderDevice, minor: ?u8) ?[]const u8 {
+    var accelerator_class: ?[]const u8 = null;
+    var pci_parent = false;
+    if (kind == .gpu_service or kind == .gpu_device) {
+        for (devices) |device| {
+            if (device.minor != minor) continue;
+            if (device.asahi) accelerator_class = "AGXAccelerator";
+            if (device.pci != null) {
+                accelerator_class = "IOGraphicsAccelerator2";
+                pci_parent = true;
+            }
+            break;
+        }
+    }
+    return switch (kind) {
+        .framebuffer_service => "IOFramebuffer",
+        .gpu_service => accelerator_class orelse "IOAccelerator",
+        .gpu_device => if (pci_parent) "IOPCIDevice" else "IOPlatformDevice",
+        else => null,
+    };
+}
+
 fn permitsGpuConnection(policy: ?GuestSandbox) bool {
     const sandbox = policy orelse return true;
     const profile = sandbox.iokit_policy orelse return false;
@@ -133,30 +164,13 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
     const kind = if (port) |entry| entry.kind else null;
     var reply: [96]u8 = undefined;
     var iterator_entry: @FieldType(mach.LocalPort, "iokit_iterator_entry") = null;
+    var device_name: [16]u8 = undefined;
     var gpu_minor: ?u8 = null;
     var gpu_match: ?mach.GpuMatch = null;
     var new_kind: @FieldType(mach.LocalPort, "kind") = switch (id) {
         205 => if (destination == mach.host_port) .iokit_main else return null,
         2800, 2801 => {
-            var accelerator_class: ?[]const u8 = null;
-            var pci_parent = false;
-            if (kind == .gpu_service or kind == .gpu_device) {
-                for (gpu_devices) |device| {
-                    if (device.minor != port.?.iokit_gpu_minor) continue;
-                    if (device.asahi) accelerator_class = "AGXAccelerator";
-                    if (device.pci != null) {
-                        accelerator_class = "IOGraphicsAccelerator2";
-                        pci_parent = true;
-                    }
-                    break;
-                }
-            }
-            const name: []const u8 = switch (kind orelse return null) {
-                .framebuffer_service => "IOFramebuffer",
-                .gpu_service => accelerator_class orelse "IOAccelerator",
-                .gpu_device => if (pci_parent) "IOPCIDevice" else "IOPlatformDevice",
-                else => return null,
-            };
+            const name = registryClassName(kind orelse return null, gpu_devices, if (port) |entry| entry.iokit_gpu_minor else null) orelse return null;
             const bytes = if (id == 2800) blk: {
                 if (sent != 24) return mach.invalid_data;
                 break :blk mach.iokitClassReply(name, &reply);
@@ -192,6 +206,7 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
                             .framebuffer_service => .framebuffer_service,
                             .gpu_service => .gpu_service,
                             .gpu_device => .gpu_device,
+                            .iokit_main => .iokit_main,
                         };
                     }
                 }
@@ -203,6 +218,67 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
             return 0;
         } else return null,
         2804, 2868, 2873, 2884 => if (kind == .iokit_main) .iokit_iterator else return null,
+        registry.get_name_id, registry.get_name_in_plane_id => {
+            const name: []const u8 = switch (kind orelse return null) {
+                .iokit_main => registry.root_name,
+                .framebuffer_service => registry.framebuffer_name,
+                .gpu_service => registry.acceleratorName(registeredDevice(gpu_devices, port.?.iokit_gpu_minor)),
+                .gpu_device => registry.deviceName(&device_name, port.?.iokit_gpu_minor orelse return mach.invalid_data),
+                else => return null,
+            };
+            if (id == registry.get_name_id) {
+                if (sent != 24) return mach.invalid_data;
+            } else {
+                var plane_request: [40 + 128]u8 = undefined;
+                if (sent > plane_request.len or !readGuest(pid, address, plane_request[0..sent])) return mach.invalid_data;
+                var cursor: usize = 32;
+                _ = ioKitRegistryString(plane_request[0..sent], &cursor) orelse return mach.invalid_data;
+                if (cursor != sent) return mach.invalid_data;
+            }
+            const bytes = registry.nameReply(id, name, &reply);
+            if (bytes.len > capacity) return mach.receive_too_large;
+            return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
+        },
+        registry.retain_count_id => switch (kind orelse return null) {
+            .iokit_main, .iokit_iterator, .framebuffer_service, .gpu_service, .gpu_device => {
+                if (sent != 24) return mach.invalid_data;
+                const bytes = registry.wordReply(id, 1, &reply);
+                if (bytes.len > capacity) return mach.receive_too_large;
+                return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
+            },
+            else => return null,
+        },
+        registry.get_root_entry_id => if (kind == .iokit_main) .iokit_main else return null,
+        registry.entry_from_path_id => if (kind == .iokit_main) blk: {
+            var path_request: [40 + 128]u8 = undefined;
+            if (sent > path_request.len or !readGuest(pid, address, path_request[0..sent])) return mach.invalid_data;
+            var cursor: usize = 32;
+            const path = ioKitRegistryString(path_request[0..sent], &cursor) orelse return mach.invalid_data;
+            if (cursor != sent) return mach.invalid_data;
+            if (!registry.isRootPath(path)) {
+                const bytes = mach.vmReply(id, null, null, not_found, &reply);
+                if (bytes.len > capacity) return mach.receive_too_large;
+                return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
+            }
+            break :blk .iokit_main;
+        } else return null,
+        registry.child_iterator_id => if (kind == .iokit_main or kind == .gpu_device) blk: {
+            var plane_request: [40 + 128]u8 = undefined;
+            if (sent > plane_request.len or !readGuest(pid, address, plane_request[0..sent])) return mach.invalid_data;
+            var cursor: usize = 32;
+            const plane = ioKitRegistryString(plane_request[0..sent], &cursor) orelse return mach.invalid_data;
+            if (cursor != sent) return mach.invalid_data;
+            if (std.mem.eql(u8, plane, "IOService")) {
+                if (kind == .iokit_main) {
+                    iterator_entry = .gpu_device;
+                    gpu_match = .all;
+                } else {
+                    iterator_entry = .gpu_service;
+                    gpu_minor = port.?.iokit_gpu_minor;
+                }
+            }
+            break :blk .iokit_iterator;
+        } else return null,
         2814 => if (kind == .gpu_service or kind == .gpu_device) blk: {
             var plane_request: [40 + 128]u8 = undefined;
             if (sent > plane_request.len or !readGuest(pid, address, plane_request[0..sent])) return mach.invalid_data;
@@ -212,6 +288,8 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
             if (kind == .gpu_service and std.mem.eql(u8, plane, "IOService")) {
                 iterator_entry = .gpu_device;
                 gpu_minor = port.?.iokit_gpu_minor;
+            } else if (kind == .gpu_device and std.mem.eql(u8, plane, "IOService")) {
+                iterator_entry = .iokit_main;
             }
             break :blk .iokit_iterator;
         } else return null,
@@ -231,6 +309,17 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
             const options = if (id == 2855) std.mem.readInt(u32, message[cursor..][0..4], .little) else 0;
             const search_parents = std.mem.eql(u8, plane, "IOService") and options & 3 == 3;
             var numeric: ?u32 = null;
+            var text: ?mach.IOKitProperty = null;
+            var device_name_buffer: [16]u8 = undefined;
+            const class_name = registryClassName(kind.?, gpu_devices, port.?.iokit_gpu_minor).?;
+            const entry_name = if (kind == .gpu_device)
+                registry.deviceName(&device_name_buffer, port.?.iokit_gpu_minor orelse return mach.invalid_data)
+            else
+                registry.acceleratorName(registeredDevice(gpu_devices, port.?.iokit_gpu_minor));
+            const provider_class = registryClassName(.gpu_device, gpu_devices, port.?.iokit_gpu_minor).?;
+            if (std.mem.eql(u8, property, "IOName")) text = mach.IOKitProperty.string(entry_name);
+            if (std.mem.eql(u8, property, "IOClass")) text = mach.IOKitProperty.string(class_name);
+            if (std.mem.eql(u8, property, "IOProviderClass")) text = mach.IOKitProperty.string(if (kind == .gpu_device) "IOPlatformExpertDevice" else provider_class);
             for (gpu_devices) |device| {
                 if (device.minor != port.?.iokit_gpu_minor) continue;
                 if (kind == .gpu_device or search_parents or device.asahi) {
@@ -241,19 +330,43 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
                         numeric = pci.device;
                     };
                     if (device.pci) |pci| {
+                        if (std.mem.eql(u8, property, "subsystem-vendor-id")) numeric = pci.subsystem_vendor;
+                        if (std.mem.eql(u8, property, "subsystem-id")) numeric = pci.subsystem_device;
                         if (std.mem.eql(u8, property, "class-code")) numeric = pci.class_code;
                         if (std.mem.eql(u8, property, "revision-id")) numeric = pci.revision;
                     }
                 }
                 break;
             }
-            const bytes = if (numeric != null) mach.iokitPropertyReply(id, &reply) else mach.vmReply(id, null, null, not_found, &reply);
+            if (numeric) |value| text = mach.IOKitProperty.numeric(value);
+            const bytes = if (text != null) mach.iokitPropertyReply(id, text.?.len, &reply) else mach.vmReply(id, null, null, not_found, &reply);
             if (bytes.len > capacity) return mach.receive_too_large;
             if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
-            if (numeric) |value| {
-                state.iokit_property_data = mach.iokitNumericProperty(value);
+            if (text) |value| {
+                state.iokit_property_data = value;
                 state.mach_out_of_line = .iokit_property;
             }
+            return 0;
+        } else return null,
+        2811 => if (kind == .gpu_service or kind == .gpu_device) {
+            if (sent != 24) return mach.invalid_data;
+            var device_name_buffer: [16]u8 = undefined;
+            const entry_name = if (kind == .gpu_device)
+                registry.deviceName(&device_name_buffer, port.?.iokit_gpu_minor orelse return mach.invalid_data)
+            else
+                registry.acceleratorName(registeredDevice(gpu_devices, port.?.iokit_gpu_minor));
+            const class_name = registryClassName(kind.?, gpu_devices, port.?.iokit_gpu_minor).?;
+            const provider = if (kind == .gpu_device) "IOPlatformExpertDevice" else registryClassName(.gpu_device, gpu_devices, port.?.iokit_gpu_minor).?;
+            const properties = mach.IOKitProperty.dictionary(&.{
+                .{ "IOName", entry_name },
+                .{ "IOClass", class_name },
+                .{ "IOProviderClass", provider },
+            }) orelse return mach.invalid_data;
+            const bytes = mach.iokitPropertyReply(id, properties.len, &reply);
+            if (bytes.len > capacity) return mach.receive_too_large;
+            if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
+            state.iokit_property_data = properties;
+            state.mach_out_of_line = .iokit_property;
             return 0;
         } else return null,
         2862 => if (kind == .framebuffer_service or kind == .gpu_service) blk: {
@@ -381,7 +494,7 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
         } else return null,
         else => return null,
     };
-    if (id == 205) {
+    if (id == 205 or id == registry.get_root_entry_id) {
         if (sent != 24) return mach.invalid_data;
     } else if (id == 2868 or id == 2884) {
         var message: [68 + 128 + 4096 + 8 * 8]u8 = undefined;
@@ -395,13 +508,12 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
         var matching_request: [mach.iokit_matching_request_max]u8 = undefined;
         if (sent > matching_request.len or !readGuest(pid, address, matching_request[0..sent])) return mach.invalid_data;
         const matching = mach.iokitMatchingPayload(matching_request[0..sent]) orelse return mach.invalid_data;
-        const matches_framebuffer = display != null and std.mem.indexOf(u8, matching, "<key>IOProviderClass</key><string>IOFramebuffer</string>") != null;
-        const provider = "<key>IOProviderClass</key><string>";
-        const accelerator: ?mach.GpuMatch = if (std.mem.indexOf(u8, matching, provider ++ "IOAccelerator</string>") != null)
+        const matches_framebuffer = display != null and registry.matchesClass(matching, "IOFramebuffer");
+        const accelerator: ?mach.GpuMatch = if (registry.matchesClass(matching, "IOAccelerator"))
             .all
-        else if (std.mem.indexOf(u8, matching, provider ++ "AGXAccelerator</string>") != null)
+        else if (registry.matchesClass(matching, "AGXAccelerator"))
             .agx
-        else if (std.mem.indexOf(u8, matching, provider ++ "IOGraphicsAccelerator2</string>") != null)
+        else if (registry.matchesClass(matching, "IOGraphicsAccelerator2"))
             .pci
         else
             null;
@@ -409,6 +521,14 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
         if (accelerator) |match| {
             gpu_minor = matchingGpu(gpu_devices, match, 0);
             if (gpu_minor != null) matched = .gpu_service;
+        }
+        var device_match: ?mach.GpuMatch = null;
+        if (matched == null and registry.matchesClass(matching, "IOPCIDevice")) {
+            gpu_minor = matchingGpu(gpu_devices, .pci, 0);
+            if (gpu_minor != null) {
+                matched = .gpu_device;
+                device_match = .pci;
+            }
         }
         if (matched == null) {
             for (gpu_devices) |device| {
@@ -427,12 +547,13 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
         }
         if (id == 2804) {
             iterator_entry = matched;
-            if (matched == .gpu_service) gpu_match = accelerator;
+            if (matched == .gpu_service) gpu_match = accelerator else if (matched == .gpu_device) gpu_match = device_match;
         } else if (matched) |service| {
             new_kind = switch (service) {
                 .framebuffer_service => .framebuffer_service,
                 .gpu_service => .gpu_service,
                 .gpu_device => .gpu_device,
+                .iokit_main => .iokit_main,
             };
         } else {
             const bytes = mach.vmReply(id, null, null, not_found, &reply);

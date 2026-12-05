@@ -25,6 +25,8 @@ const DrmPrimeHandle = trace_gpu.DrmPrimeHandle;
 const nvidiaDescriptor = trace_gpu.nvidiaDescriptor;
 const nvidiaIoctl = trace_gpu.nvidiaIoctl;
 const renderDescriptor = trace_gpu.renderDescriptor;
+const syncFileDescriptor = trace_gpu.syncFileDescriptor;
+const syncFileIoctl = trace_gpu.syncFileIoctl;
 const readGuest = trace_guest_memory.readGuest;
 const writeGuest = trace_guest_memory.writeGuest;
 const copyMachMemoryRight = trace_mach.copyMachMemoryRight;
@@ -50,6 +52,7 @@ const guestFchmod = trace_paths.guestFchmod;
 const guestFstatfs = trace_paths.guestFstatfs;
 const guestFtruncate = trace_paths.guestFtruncate;
 const guestGetattrlist = trace_paths.guestGetattrlist;
+const guestGetattrlistbulk = trace_paths.guestGetattrlistbulk;
 const guestLink = trace_paths.guestLink;
 const guestMounts = trace_paths.guestMounts;
 const guestOpenFlags = trace_paths.guestOpenFlags;
@@ -454,6 +457,21 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 state.restore_args = args;
                 host_number.* = @backingInt(linux.SYS.ioctl);
             },
+            0xc0303e03,
+            0xc0383e04,
+            0x40103e05,
+            0x80103e05,
+            => sync_file: {
+                const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
+                if (!syncFileDescriptor(stopped_pid, fd)) {
+                    state.emulated_result = syscallError(.NOTTY);
+                    break :sync_file;
+                }
+                const command = syncFileIoctl(args[1]) orelse unreachable;
+                setArguments(regs, .{ args[0], command, args[2], 0, 0, 0 });
+                state.restore_args = args;
+                host_number.* = @backingInt(linux.SYS.ioctl);
+            },
             0xc00c642d, 0xc00c642e => prime: { // DRM PRIME handle export and import.
                 const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
                 if (renderDescriptor(stopped_pid, root_fd, fd, gpu_devices) == null) {
@@ -755,6 +773,16 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                             syscallError(.NOENT);
                     }
                 },
+                0x5044 => { // F_PD_SAMEFILE: kcmp order of two descriptors.
+                    const other: linux.fd_t = @bitCast(@as(u32, @truncate(args[2])));
+                    if (other < 0 or other == root_fd) {
+                        state.emulated_result = syscallError(.BADF);
+                    } else {
+                        const owner: usize = @intCast(stopped_pid);
+                        const result = linux.syscall5(.kcmp, owner, owner, 0, @intCast(fd), @intCast(other));
+                        state.emulated_result = @bitCast(result);
+                    }
+                },
                 51, 85 => host_number.* = @backingInt(linux.SYS.fsync), // F_FULLFSYNC and F_BARRIERFSYNC.
                 // F_CHECK_LV. Brackish does not enforce library validation.
                 98 => state.emulated_result = if (guestDescriptorFlags(stopped_pid, fd) != null) 0 else syscallError(.BADF),
@@ -858,6 +886,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             host_number.* = @backingInt(linux.SYS.pipe2);
         },
         bsdNumber(220), bsdNumber(228), bsdNumber(476) => state.emulated_result = guestGetattrlist(stopped_pid, root_fd, task_state.working_directory.path(), number, args, metadata_policy),
+        bsdNumber(461) => state.emulated_result = guestGetattrlistbulk(stopped_pid, state.thread_group orelse stopped_pid, root_fd, args, metadata_policy),
         bsdNumber(188), bsdNumber(189), bsdNumber(190), bsdNumber(338), bsdNumber(339), bsdNumber(340) => state.emulated_result = guestStat(stopped_pid, root_fd, task_state.working_directory.path(), number, args[0], args[1], metadata_policy, kernel_log),
         bsdNumber(191), bsdNumber(192) => state.emulated_result = guestPathconf(stopped_pid, root_fd, task_state.working_directory.path(), number == bsdNumber(192), args[0], args[1], metadata_policy),
         bsdNumber(5), bsdNumber(398), bsdNumber(463), bsdNumber(464) => open_call: {

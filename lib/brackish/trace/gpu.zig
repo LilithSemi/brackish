@@ -72,3 +72,32 @@ pub fn guestRenderDevices(root: linux.fd_t, devices: *[128]filesystem.RenderDevi
 }
 
 pub const DrmPrimeHandle = extern struct { handle: u32, flags: u32, fd: linux.fd_t };
+
+/// sync_file ioctls on a fd from DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD. Read-write commands encode the same on Darwin and Linux.
+/// The write-only SET_DEADLINE has Darwin's bit 31 in place of Linux's bit 30.
+pub fn syncFileIoctl(command: usize) ?usize {
+    return switch (command) {
+        0xc0303e03, // SYNC_IOC_MERGE
+        0xc0383e04, // SYNC_IOC_FILE_INFO
+        0x40103e05,
+        => command,
+        0x80103e05 => 0x40103e05, // SYNC_IOC_SET_DEADLINE
+        else => null,
+    };
+}
+
+test "sync_file ioctls map to the Linux encoding" {
+    try std.testing.expectEqual(@as(?usize, 0xc0303e03), syncFileIoctl(0xc0303e03));
+    try std.testing.expectEqual(@as(?usize, 0x40103e05), syncFileIoctl(0x80103e05));
+    try std.testing.expectEqual(@as(?usize, null), syncFileIoctl(0xc0406400));
+}
+
+/// True when the descriptor is a Linux sync_file.
+pub fn syncFileDescriptor(pid: linux.pid_t, fd: linux.fd_t) bool {
+    var path: [64]u8 = undefined;
+    const name = std.fmt.bufPrintSentinel(&path, "/proc/{d}/fd/{d}", .{ pid, fd }, 0) catch unreachable;
+    var target: [32]u8 = undefined;
+    const length = linux.readlink(name, &target, target.len);
+    if (linux.errno(length) != .SUCCESS) return false;
+    return std.mem.eql(u8, target[0..length], "anon_inode:sync_file");
+}

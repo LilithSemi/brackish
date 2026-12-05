@@ -735,7 +735,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                     for (ports[0..topology.logical], 0..) |*port, index| port.* = mach.processor_port_base + @as(u32, @intCast(index));
                     break :blk std.mem.sliceAsBytes(ports[0..topology.logical]);
                 },
-                .iokit_property => &state.iokit_property_data,
+                .iokit_property => state.iokit_property_data.data(),
                 .port_set_members => std.mem.sliceAsBytes(state.mach_port_set_members.?),
                 .task_threads => blk: {
                     const group = state.thread_group orelse stopped_pid;

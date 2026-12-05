@@ -32,8 +32,15 @@ pub fn bind(path: []const u8) !linux.fd_t {
     return fd;
 }
 
+/// BRACKISH_AUDIO=0 turns audio output off.
+pub fn enabled(env: *const std.process.Environ.Map) bool {
+    const value = env.get("BRACKISH_AUDIO") orelse return true;
+    return !std.mem.eql(u8, value, "0");
+}
+
 /// The socket must be nonblocking and remain open until deinit returns.
 pub fn init(self: *AudioOutput, io: std.Io, env: *const std.process.Environ.Map, fd: linux.fd_t) !void {
+    if (!enabled(env)) return error.AudioDisabled;
     const context = try chorus.Context.init(std.heap.page_allocator, io, .{
         .app_name = "Brackish",
         .environ = env,
@@ -107,6 +114,16 @@ fn fill(self: *AudioOutput, dest: []u8) void {
             self.queued -= 1;
         }
     }
+}
+
+test "BRACKISH_AUDIO=0 disables audio" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expect(enabled(&env));
+    try env.put("BRACKISH_AUDIO", "1");
+    try std.testing.expect(enabled(&env));
+    try env.put("BRACKISH_AUDIO", "0");
+    try std.testing.expect(!enabled(&env));
 }
 
 test "audio periods survive callback boundaries and short delivery gaps" {

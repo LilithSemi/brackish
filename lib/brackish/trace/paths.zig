@@ -7,6 +7,7 @@ const guest_process = @import("../process.zig");
 const terminal = @import("../terminal.zig");
 const sysctl = @import("../sysctl.zig");
 const sandbox_profile = @import("../sandbox_profile.zig");
+const attrlist = @import("../attrlist.zig");
 const trace = @import("../trace.zig");
 const trace_gpu = @import("gpu.zig");
 const trace_guest_memory = @import("guest_memory.zig");
@@ -698,30 +699,78 @@ pub fn descriptorAllows(flags: linux.O, read: bool, write: bool) bool {
     return !flags.PATH and (!read or flags.ACCMODE != .WRONLY) and (!write or flags.ACCMODE != .RDONLY);
 }
 
+fn accessBits(fd: linux.fd_t) u32 {
+    var bits: u32 = 0;
+    for ([_]u32{ 4, 2, 1 }) |mode| {
+        if (linux.errno(linux.faccessat(fd, "", mode, linux.AT.EMPTY_PATH)) == .SUCCESS) bits |= mode;
+    }
+    return bits;
+}
+
+fn countEntries(object: filesystem.PinnedPath) u32 {
+    var host: [64]u8 = undefined;
+    const pinned = object.hostPath(&host) catch return 0;
+    const opened = linux.openat(linux.AT.FDCWD, pinned, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return 0;
+    const directory: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(directory);
+    var buffer: [8192]u8 = undefined;
+    var count: u32 = 0;
+    while (true) {
+        const length = linux.getdents64(directory, &buffer, buffer.len);
+        if (linux.errno(length) != .SUCCESS or length == 0) return count;
+        var at: usize = 0;
+        while (at < length) {
+            const entry: *align(1) linux.dirent64 = @ptrCast(&buffer[at]);
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buffer[at + @offsetOf(linux.dirent64, "name")])), 0);
+            at += entry.reclen;
+            if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) count += 1;
+        }
+    }
+}
+
+fn parentInode(root: linux.fd_t, path: []const u8) ?u64 {
+    var buffer: [linux.PATH_MAX]u8 = undefined;
+    const parent = std.Io.Dir.path.dirname(path) orelse "/";
+    const terminated = std.fmt.bufPrintSentinel(&buffer, "{s}", .{parent}, 0) catch return null;
+    const opened = filesystem.PinnedPath.open(root, terminated, .{});
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const object: filesystem.PinnedPath = .{ .fd = @intCast(opened) };
+    defer object.close();
+    var stat: filesystem.Stat64 = undefined;
+    if (linux.errno(stat.read(object.fd, "", linux.AT.EMPTY_PATH)) != .SUCCESS) return null;
+    return stat.ino;
+}
+
+fn pathAttrExtra(root: linux.fd_t, path: [:0]const u8, nofollow: bool, request: attrlist.Request, stat: *const filesystem.Stat64, policy: ?sandbox_profile.Profile) attrlist.Extra {
+    const leaf = std.Io.Dir.path.basename(path);
+    var extra: attrlist.Extra = .{ .name = if (leaf.len == 0) "/" else leaf };
+    if (request.common & (attrlist.common.parent_id | attrlist.common.parent_object_id) != 0)
+        extra.parent_id = parentInode(root, path) orelse stat.ino;
+    const wants_count = stat.mode & linux.S.IFMT == linux.S.IFDIR and request.dir & 0x2 != 0;
+    if (request.common & attrlist.common.user_access == 0 and !wants_count) return extra;
+    const opened = filesystem.PinnedPath.open(root, path, .{ .NOFOLLOW = nofollow });
+    if (linux.errno(opened) != .SUCCESS) return extra;
+    const object: filesystem.PinnedPath = .{ .fd = @intCast(opened) };
+    defer object.close();
+    if (request.common & attrlist.common.user_access != 0) extra.user_access = accessBits(object.fd);
+    if (wants_count and object.permits(root, sandbox_profile.file_read_data, policy)) extra.entry_count = countEntries(object);
+    return extra;
+}
+
 pub fn guestGetattrlist(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, number: usize, args: [6]usize, policy: ?sandbox_profile.Profile) isize {
-    const name_bit = 0x1;
-    const device_bit = 0x2;
-    const type_bit = 0x8;
-    const object_id_bit = 0x20;
-    const file_id_bit = 0x02000000;
-    const returned_bit = 0x80000000;
-    const common_metadata = 0x00001e00 | 0x00078000;
-    const supported = name_bit | device_bit | type_bit | object_id_bit | common_metadata | file_id_bit | returned_bit;
-    const supported_file: u32 = 0x62f;
     const at = number == bsdNumber(476);
     const arguments = args[@intFromBool(at)..];
     const options = arguments[4];
-    if (arguments[3] < 4 or options & ~@as(usize, 5) != 0) return syscallError(.INVAL);
-    var request_attrs: [6]u32 = undefined;
-    if (!readGuest(pid, arguments[1], std.mem.asBytes(&request_attrs))) return syscallError(.FAULT);
-    const common = request_attrs[1];
-    const file = request_attrs[4];
-    if (@as(u16, @truncate(request_attrs[0])) != 5 or common & ~@as(u32, supported) != 0 or
-        file & ~supported_file != 0 or request_attrs[2] != 0 or request_attrs[3] != 0 or
-        request_attrs[5] != 0) return syscallError(.INVAL);
+    if (arguments[3] < 4 or options & ~@as(usize, 13) != 0) return syscallError(.INVAL);
+    var request_bytes: [24]u8 = undefined;
+    if (!readGuest(pid, arguments[1], &request_bytes)) return syscallError(.FAULT);
+    const request = attrlist.Request.parse(&request_bytes) catch return syscallError(.INVAL);
+    if (!request.supported()) return syscallError(.INVAL);
 
     var path_buffer: [linux.PATH_MAX]u8 = undefined;
     var stat: filesystem.Stat64 = undefined;
+    const nofollow = options & 1 != 0;
     const path = if (number == bsdNumber(228)) blk: {
         const fd: linux.fd_t = @bitCast(@as(u32, @truncate(arguments[0])));
         const opened = filesystem.PinnedPath.openDescriptor(pid, root, fd);
@@ -731,7 +780,9 @@ pub fn guestGetattrlist(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, num
         const result = object.readStat(root, &stat, policy);
         if (linux.errno(result) != .SUCCESS) return @bitCast(result);
         if (stat.mode & linux.S.IFMT == linux.S.IFSOCK) return syscallError(.INVAL);
-        break :blk if (common & name_bit == 0)
+        const needs_path = request.common & (attrlist.common.name | attrlist.common.user_access |
+            attrlist.common.parent_id | attrlist.common.parent_object_id) != 0 or request.dir & 0x2 != 0;
+        break :blk if (!needs_path)
             ""
         else
             object.guestPath(root, &path_buffer) catch return syscallError(.NOENT);
@@ -745,87 +796,109 @@ pub fn guestGetattrlist(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, num
                 return directoryError(err);
         } else cwd;
         const resolved = anchorGuestPath(name, base, &path_buffer) catch return syscallError(.NAMETOOLONG);
-        const result = readGuestPathStat(pid, root, resolved, options & 1 != 0, &stat, policy);
+        const result = readGuestPathStat(pid, root, resolved, nofollow, &stat, policy);
         if (linux.errno(result) != .SUCCESS) return @bitCast(result);
         break :blk resolved;
     };
 
-    const file_attrs = if (stat.mode & linux.S.IFMT == linux.S.IFDIR) 0 else file;
-    var record: [linux.PATH_MAX + 192]u8 = @splat(0);
-    var fixed: usize = 4;
-    if (common & returned_bit != 0) {
-        std.mem.writeInt(u32, record[fixed..][0..4], common, .little);
-        std.mem.writeInt(u32, record[fixed + 12 ..][0..4], file_attrs, .little);
-        fixed += 20;
-    }
-    const name_ref = fixed;
-    if (common & name_bit != 0) fixed += 8;
-    if (common & device_bit != 0) {
-        std.mem.writeInt(u32, record[fixed..][0..4], stat.dev, .little);
-        fixed += 4;
-    }
-    if (common & type_bit != 0) {
-        const kind: u32 = switch (stat.mode & linux.S.IFMT) {
-            linux.S.IFREG => 1,
-            linux.S.IFDIR => 2,
-            linux.S.IFBLK => 3,
-            linux.S.IFCHR => 4,
-            linux.S.IFLNK => 5,
-            linux.S.IFSOCK => 6,
-            linux.S.IFIFO => 7,
-            else => 0,
-        };
-        std.mem.writeInt(u32, record[fixed..][0..4], kind, .little);
-        fixed += 4;
-    }
-    if (common & object_id_bit != 0) {
-        // Legacy fsobj_id_t contains a 32-bit object number and generation.
-        std.mem.writeInt(u32, record[fixed..][0..4], @truncate(stat.ino), .little);
-        fixed += 8;
-    }
-    for ([_]u32{ 0x200, 0x400, 0x800, 0x1000 }, [_]@TypeOf(stat.atime){ stat.btime, stat.mtime, stat.ctime, stat.atime }) |bit, timestamp| {
-        if (common & bit == 0) continue;
-        std.mem.writeInt(i64, record[fixed..][0..8], timestamp.seconds, .little);
-        std.mem.writeInt(i64, record[fixed + 8 ..][0..8], timestamp.nanoseconds, .little);
-        fixed += 16;
-    }
-    for ([_]u32{ 0x8000, 0x10000, 0x20000, 0x40000 }, [_]u32{ stat.uid, stat.gid, stat.mode, stat.flags }) |bit, value| {
-        if (common & bit == 0) continue;
-        std.mem.writeInt(u32, record[fixed..][0..4], value, .little);
-        fixed += 4;
-    }
-    if (common & file_id_bit != 0) {
-        std.mem.writeInt(u64, record[fixed..][0..8], stat.ino, .little);
-        fixed += 8;
-    }
-    const allocation = stat.blocks *| 512;
-    inline for (.{
-        .{ 0x1, @as(u32, stat.nlink) },
-        .{ 0x2, stat.size },
-        .{ 0x4, allocation },
-        .{ 0x8, stat.block_size },
-        .{ 0x20, stat.rdev },
-        .{ 0x200, stat.size },
-        .{ 0x400, allocation },
-    }) |item| {
-        if (file_attrs & item[0] != 0) {
-            const value = item[1];
-            std.mem.writeInt(@TypeOf(value), record[fixed..][0..@sizeOf(@TypeOf(value))], value, .little);
-            fixed += @sizeOf(@TypeOf(value));
-        }
-    }
-    var length = fixed;
-    if (common & name_bit != 0) {
-        const leaf = std.Io.Dir.path.basename(path);
-        const name = if (leaf.len == 0) "/" else leaf;
-        std.mem.writeInt(u32, record[name_ref..][0..4], @intCast(fixed - name_ref), .little);
-        std.mem.writeInt(u32, record[name_ref + 4 ..][0..4], @intCast(name.len + 1), .little);
-        @memcpy(record[fixed..][0..name.len], name);
-        length = std.mem.alignForward(usize, fixed + name.len + 1, 4);
-    }
+    const extra = pathAttrExtra(root, path, nofollow and number != bsdNumber(228), request, &stat, policy);
+    var record: [linux.PATH_MAX + 192]u8 = undefined;
+    const packed_record = attrlist.encode(request, &stat, extra, .{ .pack_invalid = options & 8 != 0 }, &record) catch
+        return syscallError(.RANGE);
+    const length = packed_record.len;
     const copied = @min(arguments[3], length);
     std.mem.writeInt(u32, record[0..4], @intCast(if (options & 4 != 0) length else copied), .little);
     return if (writeGuest(pid, arguments[2], record[0..copied])) 0 else syscallError(.FAULT);
+}
+
+/// getattrlistbulk: pack the next entries of a directory descriptor. Returns the entry count.
+pub fn guestGetattrlistbulk(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, args: [6]usize, policy: ?sandbox_profile.Profile) isize {
+    const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
+    if (fd < 0 or fd == root) return syscallError(.BADF);
+    const options = args[4];
+    if (options & ~@as(usize, 8) != 0) return syscallError(.INVAL);
+    var request_bytes: [24]u8 = undefined;
+    if (!readGuest(pid, args[1], &request_bytes)) return syscallError(.FAULT);
+    const request = attrlist.Request.parse(&request_bytes) catch return syscallError(.INVAL);
+    if (!request.supported() or request.common & attrlist.common.name == 0 or
+        request.common & attrlist.common.returned == 0) return syscallError(.INVAL);
+
+    const copied = duplicateThreadDescriptor(process, pid, fd);
+    if (linux.errno(copied) != .SUCCESS) return @bitCast(copied);
+    const dir: filesystem.PinnedPath = .{ .fd = @intCast(copied) };
+    defer dir.close();
+    var dir_stat: filesystem.Stat64 = undefined;
+    if (linux.errno(dir_stat.read(dir.fd, "", linux.AT.EMPTY_PATH)) != .SUCCESS) return syscallError(.BADF);
+    if (dir_stat.mode & linux.S.IFMT != linux.S.IFDIR) return syscallError(.NOTDIR);
+    if (!dir.permits(root, sandbox_profile.file_read_data, policy)) return syscallError(.PERM);
+
+    const capacity = @min(args[3], 1 << 20);
+    var out: [64 * 1024]u8 = undefined;
+    const limit = @min(capacity, out.len);
+    const parent_ino = dir_stat.ino;
+
+    var position = linux.lseek(dir.fd, 0, linux.SEEK.CUR);
+    if (linux.errno(position) != .SUCCESS) return syscallError(.BADF);
+    var raw: [8192]u8 = undefined;
+    const batch = linux.getdents64(dir.fd, &raw, raw.len);
+    if (linux.errno(batch) != .SUCCESS) return @bitCast(batch);
+
+    var used: usize = 0;
+    var count: isize = 0;
+    var at: usize = 0;
+    while (at < batch) {
+        const entry: *align(1) linux.dirent64 = @ptrCast(&raw[at]);
+        const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&raw[at + @offsetOf(linux.dirent64, "name")])), 0);
+        at += entry.reclen;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+            position = @intCast(entry.off);
+            continue;
+        }
+        var stat: filesystem.Stat64 = std.mem.zeroes(filesystem.Stat64);
+        var extra: attrlist.Extra = .{ .name = name, .parent_id = parent_ino };
+        var name_z: [256]u8 = undefined;
+        const terminated = std.fmt.bufPrintSentinel(&name_z, "{s}", .{name}, 0) catch continue;
+        const status = if (dir.permitsChild(root, name, sandbox_profile.file_read_metadata, policy))
+            stat.read(dir.fd, terminated, linux.AT.SYMLINK_NOFOLLOW)
+        else
+            @as(usize, @bitCast(syscallError(.PERM)));
+        if (linux.errno(status) != .SUCCESS) {
+            stat = std.mem.zeroes(filesystem.Stat64);
+            extra.error_code = @intCast(trace.darwinErrno(linux.errno(status)));
+        } else {
+            if (request.common & attrlist.common.user_access != 0)
+                extra.user_access = childAccess(dir.fd, terminated);
+            if (stat.mode & linux.S.IFMT == linux.S.IFDIR and request.dir & 0x2 != 0)
+                extra.entry_count = childEntryCount(dir.fd, terminated);
+        }
+        const encoded = attrlist.encode(request, &stat, extra, .{ .pack_invalid = options & 8 != 0, .bulk = true }, out[used..limit]) catch {
+            if (count == 0) return syscallError(.RANGE);
+            break;
+        };
+        used += encoded.len;
+        count += 1;
+        position = @intCast(entry.off);
+    }
+    // The next call starts after the last entry that fit.
+    _ = linux.lseek(dir.fd, @intCast(position), linux.SEEK.SET);
+    if (used != 0 and !writeGuest(pid, args[2], out[0..used])) return syscallError(.FAULT);
+    return count;
+}
+
+fn childAccess(directory: linux.fd_t, name: [:0]const u8) u32 {
+    var bits: u32 = 0;
+    for ([_]u32{ 4, 2, 1 }) |mode| {
+        if (linux.errno(linux.faccessat(directory, name, mode, linux.AT.SYMLINK_NOFOLLOW)) == .SUCCESS) bits |= mode;
+    }
+    return bits;
+}
+
+fn childEntryCount(directory: linux.fd_t, name: [:0]const u8) u32 {
+    const opened = linux.openat(directory, name, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return 0;
+    const object: filesystem.PinnedPath = .{ .fd = @intCast(opened) };
+    defer object.close();
+    return countEntries(object);
 }
 
 pub fn openGuestDescriptor(pid: linux.pid_t, root: linux.fd_t, fd: linux.fd_t) usize {

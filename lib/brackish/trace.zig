@@ -803,7 +803,7 @@ pub const TraceState = struct {
     mmap_retry: ?struct { args: [6]usize, alignment: usize, remaining: u8 = 32, allow_kernel_choice: bool = false } = null,
     // The flock stage of a Darwin open with O_SHLOCK or O_EXLOCK.
     open_lock: ?struct { operation: u32, stage: enum { open, lock, close } = .open, descriptor: i32 = -1, failure: isize = 0 } = null,
-    iokit_property_data: mach.IOKitProperty = undefined,
+    iokit_property_data: mach.IOKitProperty = .{},
     jit_write_protect: u64 = 0,
     mach_out_of_line: ?enum { processor_info, processor_ports, task_threads, iokit_property, port_set_members } = null,
     mach_port_set_members: ?[]u32 = null,
