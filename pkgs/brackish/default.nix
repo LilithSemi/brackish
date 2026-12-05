@@ -13,7 +13,7 @@ stdenv.mkDerivation (finalAttrs: {
 
   zigDeps = zig.fetchDeps {
     inherit (finalAttrs) src pname version;
-    hash = "sha256-ymCrYQ9h9ZeukpiYzdnrtWv2pDbGwXkXGDRXmZh3s9M=";
+    hash = "sha256-oWT2tpxP5Y2MnNg0D2Sc8F7PY2wwMSIL+h7ViySAzZ4=";
   };
 
   nativeBuildInputs = [

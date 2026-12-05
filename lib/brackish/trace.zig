@@ -246,6 +246,37 @@ fn guestGetentropy(pid: linux.pid_t, address: usize, length: usize) isize {
     return 0;
 }
 
+/// The host UUID for gethostuuid. CoreFoundation uses it to name ByHost
+/// preferences, thus the value stays the same for each host. The guest gets
+/// a hash of the host machine ID and never the machine ID.
+fn hostUuid() [16]u8 {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    var hash = Sha256.init(.{});
+    hash.update("brackish gethostuuid\x00");
+    var machine_id: [64]u8 = undefined;
+    const opened = linux.open("/etc/machine-id", .{ .CLOEXEC = true }, 0);
+    if (linux.errno(opened) == .SUCCESS) {
+        const fd: linux.fd_t = @intCast(opened);
+        defer _ = linux.close(fd);
+        const count = linux.read(fd, &machine_id, machine_id.len);
+        if (linux.errno(count) == .SUCCESS) hash.update(machine_id[0..count]);
+    }
+    var digest: [Sha256.digest_length]u8 = undefined;
+    hash.final(&digest);
+    var uuid = digest[0..16].*;
+    // Name-based UUID version 5 and the RFC 4122 variant.
+    uuid[6] = (uuid[6] & 0x0f) | 0x50;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    return uuid;
+}
+
+fn guestGethostuuid(pid: linux.pid_t, address: usize) isize {
+    if (address == 0) return -@as(isize, @backingInt(linux.E.FAULT));
+    const uuid = hostUuid();
+    if (!writeGuest(pid, address, &uuid)) return -@as(isize, @backingInt(linux.E.FAULT));
+    return 0;
+}
+
 pub fn setArguments(regs: *Registers, args: [6]usize) void {
     if (arm) {
         regs.x[0..6].* = args;
@@ -2416,6 +2447,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 // issetugid. Guests never run set-user-ID or set-group-ID.
                 if (number == bsdNumber(327)) state.emulated_result = 0;
                 const args = syscallArguments(regs);
+                // gethostuuid. The timeout does not apply because the UUID is always available.
+                if (number == bsdNumber(142)) state.emulated_result = guestGethostuuid(stopped_pid, args[0]);
                 if (number == bsdNumber(74) and
                     MachMapping.denies(task_state.mach_mappings.items, args[0], MachMapping.endOf(args[0], args[1]), args[2]))
                 {
