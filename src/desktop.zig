@@ -5,7 +5,12 @@ const brackish = @import("brackish");
 const framebuffer = brackish.Framebuffer;
 const linux = std.os.linux;
 const HostWayland = lattice.backends.backends_wayland.Wayland;
+const HostX11 = lattice.backends.X11;
 const has_external_dmabuf = @hasDecl(HostWayland, "importExternalDmabuf");
+
+fn hostWayland(context: *lattice.Context) ?*HostWayland {
+    return if (context.kind == .wayland) @ptrCast(@alignCast(context.backend.ptr)) else null;
+}
 
 const Desktop = struct {
     context: *lattice.Context,
@@ -198,7 +203,7 @@ const Desktop = struct {
 
     fn renderFlip(self: *Desktop) !bool {
         const queue = self.flip_queue orelse return false;
-        const wayland: *HostWayland = @ptrCast(@alignCast(self.context.backend.ptr));
+        const wayland = hostWayland(self.context) orelse return false;
         for (0..2) |slot| {
             const index: u1 = @intCast(slot);
             const state = wayland.externalDmabufState(self.surface, slot) orelse continue;
@@ -312,14 +317,25 @@ pub fn run(init: std.process.Init, requested_args: []const [:0]const u8) !u8 {
     defer _ = linux.close(present_fd);
     const devices = try @import("daemon.zig").DesktopClient.openDevices(init, guest_args[0]);
     defer devices.deinit();
-    var context = try lattice.Context.init(init.gpa, io, environment, .{ .backend = .wayland });
+    var context = try lattice.Context.init(init.gpa, io, environment, .{});
     defer context.deinit();
-    const host_wayland: *lattice.backends.backends_wayland.Wayland = @ptrCast(@alignCast(context.backend.ptr));
-    if (@hasField(@TypeOf(host_wayland.*), "hide_host_cursor")) host_wayland.hide_host_cursor = true;
+    const driver_name = switch (context.kind) {
+        .wayland => blk: {
+            const host = hostWayland(&context).?;
+            if (@hasField(HostWayland, "hide_host_cursor")) host.hide_host_cursor = true;
+            break :blk host.driver_name;
+        },
+        .x11 => blk: {
+            const host: *HostX11 = @ptrCast(@alignCast(context.backend.ptr));
+            host.hide_host_cursor = true;
+            break :blk host.driver_name;
+        },
+        else => return error.UnsupportedDesktopBackend,
+    };
     // Lattice builds its quads for NDC +Y at the top. These pinned Prism
     // drivers use a positive viewport scale, so mirror the quad in NDC.
-    const positive_y_viewport = std.mem.eql(u8, host_wayland.driver_name, "apple") or
-        std.mem.eql(u8, host_wayland.driver_name, "vulkan");
+    const positive_y_viewport = std.mem.eql(u8, driver_name, "apple") or
+        std.mem.eql(u8, driver_name, "vulkan");
     const surface = try context.createSurface(.{
         .title = "Brackish",
         .width = framebuffer.default_geometry.width,
@@ -355,7 +371,7 @@ pub fn run(init: std.process.Init, requested_args: []const [:0]const u8) !u8 {
     const target = try context.renderTarget(surface.id);
     const backing = try framebuffer.Backing.map(framebuffer_fd, .{ .width = target.width, .height = target.height });
     defer backing.deinit();
-    const direct_device = if (has_external_dmabuf) environment.get("BRACKISH_SCANOUT_DEVICE") else null;
+    const direct_device = if (has_external_dmabuf and context.kind == .wayland) environment.get("BRACKISH_SCANOUT_DEVICE") else null;
     const direct_queue_fd: ?linux.fd_t = if (direct_device != null) framebuffer.Backing.createDescriptor() catch null else null;
     defer if (direct_queue_fd) |fd| {
         _ = linux.close(fd);
@@ -377,7 +393,7 @@ pub fn run(init: std.process.Init, requested_args: []const [:0]const u8) !u8 {
         if (linux.errno(notification) != .SUCCESS) break :blk null;
         const fd: linux.fd_t = @intCast(notification);
         const device_path = try allocator.dupeSentinel(u8, direct_device.?, 0);
-        const pair = prepareFlipBuffers(&context, host_wayland, surface.id, &window, device_path, backing.session.geometry) catch {
+        const pair = prepareFlipBuffers(&context, hostWayland(&context).?, surface.id, &window, device_path, backing.session.geometry) catch {
             _ = linux.close(fd);
             break :blk null;
         };

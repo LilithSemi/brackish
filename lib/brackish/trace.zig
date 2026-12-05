@@ -115,6 +115,7 @@ const startGuestService = trace_processes.startGuestService;
 const DarwinSocketMessage = trace_sockets.DarwinSocketMessage;
 const SocketSignalOptions = trace_sockets.SocketSignalOptions;
 const UnixBinding = trace_sockets.UnixBinding;
+const X11 = @import("X11.zig");
 
 const ArmRegisters = extern struct {
     x: [31]usize,
@@ -1193,6 +1194,7 @@ pub const SyscallContext = struct {
     semaphore_sequence: *u64,
     socket_signal_options: *SocketSignalOptions,
     unix_bindings: *std.ArrayList(UnixBinding),
+    x11_sockets: *const X11.Sockets,
     services: *[5]?GuestService,
     service: ?GuestService,
     config_pid: *?linux.pid_t,
@@ -1340,6 +1342,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var signal_frames: std.AutoHashMapUnmanaged(linux.pid_t, std.ArrayList(GuestSignalFrame)) = .empty;
     var fatal_child_signals: std.AutoHashMapUnmanaged(linux.pid_t, u8) = .empty;
     var unix_bindings: std.ArrayList(UnixBinding) = .empty;
+    var x11_sockets: X11.Sockets = .{};
+    defer x11_sockets.deinit();
     var socket_signal_options: SocketSignalOptions = .empty;
     var services: [5]?GuestService = @splat(null);
     var config_initial_exec = true;
@@ -1460,7 +1464,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var powering_off = false;
     trace_events: while (true) {
         if (active_job_channel) |fd| {
-            if (!dispatchJob(fd, root_fd, session, memory.wake_fd, main_pid, &joined_job_namespace, &processes, &next_task_generation, &desktop_job))
+            if (!dispatchJob(fd, root_fd, session, memory.wake_fd, main_pid, &joined_job_namespace, &processes, &next_task_generation, &desktop_job, &x11_sockets))
                 active_job_channel = null;
         }
         if (desktop_job) |desktop| {
@@ -2185,6 +2189,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             .semaphore_sequence = &semaphore_sequence,
             .socket_signal_options = &socket_signal_options,
             .unix_bindings = &unix_bindings,
+            .x11_sockets = &x11_sockets,
             .services = &services,
             .service = service,
             .config_pid = &config_pid,

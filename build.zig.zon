@@ -13,8 +13,8 @@
             .hash = "prism-0.1.0-PSE12EHvOwA1nCuYPs_447LTiTAfkMIf3NaN-OhCDUQ6",
         },
         .lattice = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/lattice#dae3d9da3021eba3b11f20b6c74d4c2edeb4783f",
-            .hash = "lattice-0.1.0-TdtxHMtBCwD3i5FvWXWXL9-41JlRB2o4Snp4Swhe2wa0",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/lattice#13ca0169eb2780e78086a9fe1e48244ef7faca77",
+            .hash = "lattice-0.1.0-TdtxHORmCwAt7QKrVl9s9cQsH5L-CvVg4gLIQYhV0dV0",
         },
         .chorus = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/chorus#c3a5035f016539b0a1e6c1c7eb7a53e05425ad70",

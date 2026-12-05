@@ -9,6 +9,7 @@ const sandbox_profile = @import("../sandbox_profile.zig");
 const trace = @import("../trace.zig");
 const trace_guest_memory = @import("guest_memory.zig");
 const trace_paths = @import("paths.zig");
+const X11 = @import("../X11.zig");
 
 const readGuest = trace_guest_memory.readGuest;
 const writeGuest = trace_guest_memory.writeGuest;
@@ -105,7 +106,7 @@ pub const UnixBinding = struct {
 
 pub const darwin_af_inet6 = 30;
 
-pub fn prepareSocketAddress(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, args: [6]usize, binding: bool, scratch: usize, state: *TraceState) isize {
+pub fn prepareSocketAddress(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, args: [6]usize, binding: bool, scratch: usize, state: *TraceState, x11_sockets: *const X11.Sockets) isize {
     var input: [106]u8 = undefined; // Darwin sockaddr_un has two header bytes and a 104-byte path.
     const size: u32 = @truncate(args[2]);
     if (size <= 2 or size > input.len) return syscallError(.INVAL);
@@ -131,7 +132,8 @@ pub fn prepareSocketAddress(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8,
         std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")))
         return syscallError(.INVAL);
     const how: filesystem.OpenHow = .init(.{ .PATH = true, .CLOEXEC = true });
-    const opened = if (binding) openParent(root, path) else how.open(root, path.ptr);
+    const x11_socket = if (binding) null else x11_sockets.find(path);
+    const opened = if (x11_socket) |host| linux.fcntl(host, linux.F.DUPFD_CLOEXEC, 3) else if (binding) openParent(root, path) else how.open(root, path.ptr);
     if (linux.errno(opened) != .SUCCESS) return @bitCast(opened);
     const fd: linux.fd_t = @intCast(opened);
     var success = false;
@@ -154,7 +156,8 @@ pub fn prepareSocketAddress(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8,
             std.fmt.parseInt(u8, socket_name["wayland-".len..], 10) catch null
         else
             null;
-        state.connecting_session_socket = std.mem.eql(u8, socket_name, overlay.guest_wayland_name) or
+        state.connecting_session_socket = x11_socket != null or
+            std.mem.eql(u8, socket_name, overlay.guest_wayland_name) or
             (if (wayland_number) |index| index < 32 else false) or
             std.mem.eql(u8, relative_path, "var/run/mDNSResponder") or
             std.mem.eql(u8, relative_path, "private/var/run/mDNSResponder") or

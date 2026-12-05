@@ -72,18 +72,61 @@ pub fn main(init: std.process.Init) !u8 {
 fn runWindow(init: std.process.Init, guest_args: []const [:0]const u8) !u8 {
     const allocator = init.arena.allocator();
     const host_env = init.environ_map;
+    if (guest_args.len < 2 or !@import("storage.zig").validName(guest_args[0]) or !std.fs.path.isAbsolute(guest_args[1]))
+        return error.InvalidRequest;
+    const args = try allocator.alloc([:0]const u8, guest_args.len + 1);
+    args[0] = "exec";
+    @memcpy(args[1..], guest_args);
+    // Use the same order as Lattice: a Wayland session first, then X11.
+    const wayland_session = host_env.get("WAYLAND_DISPLAY") != null or
+        std.mem.eql(u8, host_env.get("XDG_SESSION_TYPE") orelse "", "wayland");
+    if (!wayland_session) if (host_env.get("DISPLAY")) |display| return runX11Window(init, args, display);
     const display = host_env.get("WAYLAND_DISPLAY") orelse "wayland-0";
     if (display.len == 0) return error.InvalidWaylandDisplayPath;
     const runtime = host_env.get("XDG_RUNTIME_DIR");
     const socket = if (std.fs.path.isAbsolute(display)) display else try std.fs.path.join(allocator, &.{ runtime orelse return error.MissingRuntimeDirectory, display });
-    if (guest_args.len < 2 or !@import("storage.zig").validName(guest_args[0]) or !std.fs.path.isAbsolute(guest_args[1]))
-        return error.InvalidRequest;
     const fd = try @import("daemon.zig").connectWayland(socket);
     defer _ = linux.close(fd);
-    const args = try allocator.alloc([:0]const u8, guest_args.len + 1);
-    args[0] = "exec";
-    @memcpy(args[1..], guest_args);
-    return @import("daemon.zig").runClientWithDisplay(init, args, fd);
+    return @import("daemon.zig").runClientWithDisplay(init, args, .{ .fd = fd });
+}
+
+fn runX11Window(init: std.process.Init, args: []const [:0]const u8, display: []const u8) !u8 {
+    const X11 = brackish.X11;
+    var field: X11.JobField = .{ .number = try X11.displayNumber(display) };
+    var path_buffer: [32]u8 = undefined;
+    const opened = linux.openat(linux.AT.FDCWD, X11.socketPath(&path_buffer, field.number), .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.X11DisplayNotFound;
+    const socket: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(socket);
+    if (hostX11Cookie(init, field.number)) |cookie| field.cookie = cookie;
+    var field_buffer: [X11.field_capacity]u8 = undefined;
+    return @import("daemon.zig").runClientWithDisplay(init, args, .{ .fd = socket, .field = field.encode(&field_buffer) });
+}
+
+/// The host cookie for a display. A server without a cookie can still accept the guest.
+fn hostX11Cookie(init: std.process.Init, number: u8) ?brackish.X11.Cookie {
+    var path_buffer: [linux.PATH_MAX]u8 = undefined;
+    const path = if (init.environ_map.get("XAUTHORITY")) |value|
+        std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{value}, 0) catch return null
+    else
+        std.fmt.bufPrintSentinel(&path_buffer, "{s}/.Xauthority", .{init.environ_map.get("HOME") orelse return null}, 0) catch return null;
+    const opened = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    var contents: [64 * 1024]u8 = undefined;
+    var length: usize = 0;
+    while (length < contents.len) {
+        const count = linux.read(fd, contents[length..].ptr, contents.len - length);
+        if (linux.errno(count) == .INTR) continue;
+        if (linux.errno(count) != .SUCCESS) return null;
+        if (count == 0) break;
+        length += count;
+    }
+    var names: linux.utsname = undefined;
+    if (linux.errno(linux.uname(&names)) != .SUCCESS) return null;
+    const hostname = std.mem.sliceTo(&names.nodename, 0);
+    return brackish.X11.findCookie(contents[0..length], hostname, number);
 }
 
 fn runImageCommand(init: std.process.Init, args: []const [:0]const u8) !u8 {

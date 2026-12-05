@@ -494,7 +494,10 @@ pub fn runClient(init: std.process.Init, args: []const [:0]const u8) !u8 {
     return runClientWithDisplay(init, args, null);
 }
 
-pub fn runClientWithDisplay(init: std.process.Init, args: []const [:0]const u8, display: ?linux.fd_t) !u8 {
+/// A host display connection for an exec job. An X11 display also names its job field.
+pub const Display = struct { fd: linux.fd_t, field: ?[:0]const u8 = null };
+
+pub fn runClientWithDisplay(init: std.process.Init, args: []const [:0]const u8, display: ?Display) !u8 {
     const command = std.meta.stringToEnum(Command, args[0]) orelse return error.InvalidRequest;
     const expected: usize = switch (command) {
         .start => 3,
@@ -513,7 +516,8 @@ pub fn runClientWithDisplay(init: std.process.Init, args: []const [:0]const u8, 
     defer _ = linux.close(fd);
     var terminal = if (command == .exec and display == null) try @import("exec_terminal.zig").open() else null;
     defer if (terminal) |*tty| tty.close();
-    const fields = if (command == .exec and (terminal != null or args.len == 2)) blk: {
+    const display_field = if (display) |value| value.field else null;
+    const fields = if (command == .exec and (terminal != null or args.len == 2 or display_field != null)) blk: {
         const allocator = init.arena.allocator();
         var formatted: std.ArrayList([:0]const u8) = .empty;
         try formatted.appendSlice(allocator, args[0..2]);
@@ -522,6 +526,7 @@ pub fn runClientWithDisplay(init: std.process.Init, args: []const [:0]const u8, 
             const guest_term = if (std.mem.eql(u8, term, "xterm-ghostty")) "xterm" else term;
             try formatted.append(allocator, try std.fmt.allocPrintSentinel(allocator, "TERM={s}", .{guest_term}, 0));
         }
+        if (display_field) |field| try formatted.append(allocator, field);
         try formatted.appendSlice(allocator, if (args.len == 2) &.{"/bin/sh"} else args[2..]);
         break :blk formatted.items;
     } else args;
@@ -543,8 +548,8 @@ pub fn runClientWithDisplay(init: std.process.Init, args: []const [:0]const u8, 
     if (command == .exec) {
         packet[length] = 0;
         const stdio: JobChannel.Descriptors = if (terminal) |tty| .{ tty.slave, tty.slave, tty.slave, fd } else .{ 0, 1, 2, fd };
-        if (display) |socket| {
-            try JobChannel.send(fd, packet[0 .. length + 1], &(stdio ++ .{socket}));
+        if (display) |value| {
+            try JobChannel.send(fd, packet[0 .. length + 1], &(stdio ++ .{value.fd}));
         } else {
             try JobChannel.send(fd, packet[0 .. length + 1], &stdio);
         }

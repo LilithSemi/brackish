@@ -9,6 +9,7 @@ pub const Account = @import("brackish/Account.zig");
 pub const AudioOutput = @import("brackish/AudioOutput.zig");
 pub const Framebuffer = @import("brackish/Framebuffer.zig");
 pub const DesktopInput = @import("brackish/DesktopInput.zig");
+pub const X11 = @import("brackish/X11.zig");
 pub const exec_argv0 = @import("brackish/startup.zig").exec_argv0;
 pub const restoreExecTrace = @import("brackish/ExecHandoff.zig").restore;
 pub const enableTimestampCounter = @import("brackish/commpage.zig").enableTimestampCounter;
@@ -17,6 +18,7 @@ test {
     std.testing.refAllDecls(AudioOutput);
     _ = DesktopInput;
     _ = Framebuffer;
+    _ = X11;
     _ = @import("brackish/tests.zig");
     _ = @import("brackish/startup.zig");
     _ = @import("brackish/trace.zig");

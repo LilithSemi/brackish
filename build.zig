@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
     const lattice = b.dependency("lattice", .{
         .target = target,
         .optimize = optimize,
-        .@"client-backends" = @as([]const []const u8, &.{"wayland"}),
+        .@"client-backends" = @as([]const []const u8, &.{ "wayland", "x11" }),
         .@"compositor-backends" = @as([]const []const u8, &.{"wayland"}),
     });
     const lattice_module = lattice.module("lattice");

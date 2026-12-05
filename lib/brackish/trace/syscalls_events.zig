@@ -825,7 +825,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 state.emulated_result = syscallError(.NOMEM);
                 break :address_socket;
             };
-            const result = prepareSocketAddress(stopped_pid, root_fd, task_state.working_directory.path(), args, binding, scratch_address, state);
+            const result = prepareSocketAddress(stopped_pid, root_fd, task_state.working_directory.path(), args, binding, scratch_address, state, ctx.x11_sockets);
             if (result < 0) {
                 state.emulated_result = result;
                 break :address_socket;
@@ -981,7 +981,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 var name_len: u32 = 0;
                 if (sending) {
                     const address_args: [6]usize = .{ args[0], message.name, message.name_len, 0, 0, 0 };
-                    const length = prepareSocketAddress(stopped_pid, root_fd, task_state.working_directory.path(), address_args, false, scratch_name, state);
+                    const length = prepareSocketAddress(stopped_pid, root_fd, task_state.working_directory.path(), address_args, false, scratch_name, state, ctx.x11_sockets);
                     if (length < 0) {
                         state.emulated_result = length;
                         break :socket_message;
@@ -1037,7 +1037,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             if (args[4] != 0) {
                 if (sending) {
                     const address_args: [6]usize = .{ args[0], args[4], args[5], 0, 0, 0 };
-                    const length = prepareSocketAddress(stopped_pid, root_fd, task_state.working_directory.path(), address_args, false, scratch_address, state);
+                    const length = prepareSocketAddress(stopped_pid, root_fd, task_state.working_directory.path(), address_args, false, scratch_address, state, ctx.x11_sockets);
                     if (length < 0) {
                         state.emulated_result = length;
                         break :socket_io;

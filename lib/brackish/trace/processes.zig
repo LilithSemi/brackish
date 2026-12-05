@@ -16,6 +16,7 @@ const trace_events = @import("events.zig");
 const trace_guest_memory = @import("guest_memory.zig");
 const trace_paths = @import("paths.zig");
 const trace_sockets = @import("sockets.zig");
+const X11 = @import("../X11.zig");
 
 const EventBatch = trace_events.EventBatch;
 const jobSnapshotRoots = trace_events.jobSnapshotRoots;
@@ -974,7 +975,7 @@ pub fn startGuestService(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.
     var log: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&log, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return null;
     defer _ = linux.close(log[1]);
-    const pid = startTracedLoader(root, session, wake_fd, argv[0 .. 1 + arguments.len], .{ null, log[1], log[1] }, null, null, null, false) catch {
+    const pid = startTracedLoader(root, session, wake_fd, argv[0 .. 1 + arguments.len], .{ null, log[1], log[1] }, null, null, &.{}, null, false) catch {
         _ = linux.close(log[0]);
         return null;
     };
@@ -983,7 +984,7 @@ pub fn startGuestService(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.
 
 /// Start a native loader stopped under this tracer. The caller registers the
 /// task before continuing the trace loop, so it shares the Mach registry.
-fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t, arguments: []const [*:0]const u8, stdio: [3]?linux.fd_t, close_in_child: ?linux.fd_t, term_env: ?[*:0]const u8, wayland: ?linux.fd_t, desktop: bool) !linux.pid_t {
+fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t, arguments: []const [*:0]const u8, stdio: [3]?linux.fd_t, close_in_child: ?linux.fd_t, term_env: ?[*:0]const u8, display_env: []const [*:0]const u8, wayland: ?linux.fd_t, desktop: bool) !linux.pid_t {
     var root_buffer: [16]u8 = undefined;
     var session_buffer: [16]u8 = undefined;
     const root_arg = try std.fmt.bufPrintSentinel(&root_buffer, "{d}", .{root}, 0);
@@ -992,7 +993,8 @@ fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t
     const argc = try std.fmt.bufPrintSentinel(&argc_buffer, "{d}", .{arguments.len}, 0);
     const max_arguments = 1024;
     if (arguments.len == 0 or arguments.len > max_arguments) return error.InvalidGuestArguments;
-    var argv: [9 + max_arguments + 6 + 1]?[*:0]const u8 = undefined;
+    std.debug.assert(display_env.len <= 2);
+    var argv: [9 + max_arguments + 8 + 1]?[*:0]const u8 = undefined;
     argv[0..9].* = .{
         @import("../startup.zig").exec_argv0, root_arg.ptr, arguments[0], session_arg.ptr, "/",
         argc.ptr,                             "0",          "",           "",
@@ -1004,6 +1006,11 @@ fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t
     var environment_end = 9 + arguments.len + 4;
     if (term_env) |term| {
         argv[environment_end] = term;
+        environment_end += 1;
+        argv[environment_end] = null;
+    }
+    for (display_env) |entry| {
+        argv[environment_end] = entry;
         environment_end += 1;
         argv[environment_end] = null;
     }
@@ -1085,7 +1092,7 @@ pub const DesktopJob = struct {
     }
 };
 
-pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob) bool {
+pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob, x11_sockets: *X11.Sockets) bool {
     var buffer: [JobChannel.max_payload]u8 = undefined;
     const received = JobChannel.receive(channel, &buffer) catch |err| return err == error.InvalidJobRequest;
     const job = received orelse return true;
@@ -1098,7 +1105,7 @@ pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, 
         if (index != 3) _ = linux.close(fd);
     };
     const client = job.descriptors[3];
-    startJob(job, root, session, wake, main, joined, processes, generation, desktop) catch |err| {
+    startJob(job, root, session, wake, main, joined, processes, generation, desktop, x11_sockets) catch |err| {
         defer _ = linux.close(client);
         var failure: [128]u8 = undefined;
         const message = std.fmt.bufPrint(&failure, "E{s}", .{@errorName(err)}) catch "EGuestJobFailed";
@@ -1109,7 +1116,7 @@ pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, 
     return true;
 }
 
-fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob) !void {
+fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob, x11_sockets: *X11.Sockets) !void {
     var argv: [JobChannel.max_arguments][*:0]const u8 = undefined;
     var payload = job.payload;
     const term_env: ?[*:0]const u8 = if (std.mem.startsWith(u8, payload, "TERM=")) blk: {
@@ -1119,6 +1126,12 @@ fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wak
         payload = payload[end + 1 ..];
         break :blk term;
     } else null;
+    const x11_end = std.mem.indexOfScalar(u8, payload, 0) orelse return error.InvalidJobRequest;
+    const x11 = try X11.JobField.parse(payload[0..x11_end]);
+    if (x11 != null) {
+        if (job.files().len != 5) return error.InvalidJobRequest;
+        payload = payload[x11_end + 1 ..];
+    }
     var display: ?Framebuffer.Session = null;
     errdefer if (display) |value| (DesktopJob{ .pid = 0, .display = value }).deinit();
     if (job.files().len >= 7) {
@@ -1196,7 +1209,23 @@ fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wak
         joined.* = true;
     }
     const fds = job.descriptors;
-    const pid = try startTracedLoader(root, session, wake, arguments, .{ fds[0], fds[1], fds[2] }, fds[3], term_env, if (job.files().len >= 5) fds[4] else null, display != null);
+    var display_buffer: [16]u8 = undefined;
+    var authority_buffer: [48]u8 = undefined;
+    var authority_entry: [64]u8 = undefined;
+    var display_entries: [2][*:0]const u8 = undefined;
+    var display_count: usize = 0;
+    if (x11) |field| {
+        try x11_sockets.attach(field.number, fds[4]);
+        display_entries[0] = (try std.fmt.bufPrintSentinel(&display_buffer, "DISPLAY=:{d}", .{field.number}, 0)).ptr;
+        display_count = 1;
+        if (field.cookie.len != 0) {
+            const path = try X11.writeAuthority(root, field.number, field.cookie.slice(), &authority_buffer);
+            display_entries[1] = (try std.fmt.bufPrintSentinel(&authority_entry, "XAUTHORITY={s}", .{path}, 0)).ptr;
+            display_count = 2;
+        }
+    }
+    const wayland = if (x11 == null and job.files().len >= 5) fds[4] else null;
+    const pid = try startTracedLoader(root, session, wake, arguments, .{ fds[0], fds[1], fds[2] }, fds[3], term_env, display_entries[0..display_count], wayland, display != null);
     if (display) |value| desktop.* = .{ .pid = pid, .display = value };
     generation.* = next_generation;
     processes.putAssumeCapacity(pid, .{

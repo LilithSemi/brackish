@@ -115,6 +115,24 @@
           '';
           armImage = image: image.override { baseSystem = armUserspace; };
           minimal = if arm then armImage images.image-arm64-virt-minimal else images.image-minimal;
+          # The Wayland images leave out X11. Guest X11 clients use the host X server.
+          x11Packages =
+            if arm then
+              with pdArm; [ libX11 libxcb libXau libXdmcp libXext libXrender libXfixes libXcursor xlibLocale xterm xeyes ]
+            else
+              map (name: pdX86.${name}) [
+                "libX11-shared"
+                "libxcb-shared"
+                "libXau-shared"
+                "libXdmcp-shared"
+                "libXext-shared"
+                "libXrender-shared"
+                "libXfixes"
+                "libXcursor"
+                "xlibLocale"
+                "xterm"
+                "xeyes"
+              ];
           cursorTheme = pkgs.runCommand "brackish-cursor-theme" { } ''
             icons="$out/usr/share/icons"
             mkdir -p "$icons/Adwaita" "$icons/default"
@@ -139,11 +157,12 @@
                   ++ [
                     pdArm.gluBuild
                     cursorTheme
-                  ];
+                  ]
+                  ++ x11Packages;
               })
             else
               images.image-wayland-minimal.override (old: {
-                extraPackages = old.extraPackages ++ [ cursorTheme ];
+                extraPackages = old.extraPackages ++ [ cursorTheme ] ++ x11Packages;
               });
           armWaylandWlroots =
             package:
