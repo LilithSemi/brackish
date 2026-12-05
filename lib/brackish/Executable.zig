@@ -23,7 +23,7 @@ allocator: std.mem.Allocator,
 path: [:0]const u8,
 identity: [32]u8,
 image: loader.Image,
-dylinker: loader.Image,
+dylinker: ?loader.Image,
 entry: usize,
 root_fd: linux.fd_t,
 has_runtime_dir: bool,
@@ -90,15 +90,13 @@ fn openDepth(environment: *const Environment, path: [:0]const u8, depth: usize, 
     const image = try loader.load(allocator, bytes, macho.MH_EXECUTE);
     errdefer image.deinit();
 
-    const dylinker_path = image.dylinker_path orelse return error.MissingDylinker;
-    const dyld_bytes = environment.readExecutable(dylinker_path) catch |err| switch (err) {
-        error.GuestExecutableNotFound => return error.GuestDylinkerNotFound,
-        else => return err,
-    };
-    defer allocator.free(dyld_bytes);
-    const dylinker = try loader.load(allocator, dyld_bytes, macho.MH_DYLINKER);
-    errdefer dylinker.deinit();
-    const entry = dylinker.entry orelse return error.MissingDylinkerEntryPoint;
+    // A static program has its own entry point and no dylinker.
+    const dylinker = if (image.dylinker_path) |dylinker_path| try openDylinker(environment, dylinker_path) else null;
+    errdefer if (dylinker) |loaded| loaded.deinit();
+    const entry = if (dylinker) |loaded|
+        loaded.entry orelse return error.MissingDylinkerEntryPoint
+    else
+        image.entry orelse return error.MissingDylinker;
     // Keep the retained root outside the range shells typically use for
     // redirections and process substitution.
     const high_fd = linux.fcntl(environment.root.handle, linux.F.DUPFD_CLOEXEC, 256);
@@ -123,12 +121,21 @@ fn openDepth(environment: *const Environment, path: [:0]const u8, depth: usize, 
     };
 }
 
+fn openDylinker(environment: *const Environment, path: [:0]const u8) !loader.Image {
+    const bytes = environment.readExecutable(path) catch |err| switch (err) {
+        error.GuestExecutableNotFound => return error.GuestDylinkerNotFound,
+        else => return err,
+    };
+    defer environment.allocator.free(bytes);
+    return loader.load(environment.allocator, bytes, macho.MH_DYLINKER);
+}
+
 pub fn deinit(self: Executable) void {
     var script_arguments = self.script_arguments;
     for (script_arguments.items) |argument| self.allocator.free(argument);
     script_arguments.deinit(self.allocator);
     if (self.root_fd >= 0) _ = linux.close(self.root_fd);
-    self.dylinker.deinit();
+    if (self.dylinker) |dylinker| dylinker.deinit();
     self.image.deinit();
     self.allocator.free(self.path);
 }
@@ -282,5 +289,5 @@ fn prepareStack(self: *const Executable, argv0: ?[:0]const u8, arguments: []cons
     const script_args = self.script_arguments.items;
     const combined = if (script_args.len != 0) try std.mem.concat(self.allocator, [:0]const u8, &.{ script_args, arguments }) else null;
     defer if (combined) |items| self.allocator.free(items);
-    return startup.Stack.init(self.image.header_address, self.path, if (combined != null) self.path else argv0 orelse self.path, combined orelse arguments, environment orelse try self.defaultEnvironment(&buffer, false), wayland_socket);
+    return startup.Stack.init(if (self.dylinker != null) self.image.header_address else null, self.path, if (combined != null) self.path else argv0 orelse self.path, combined orelse arguments, environment orelse try self.defaultEnvironment(&buffer, false), wayland_socket);
 }

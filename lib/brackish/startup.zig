@@ -7,7 +7,7 @@ pub const Stack = struct {
     memory: []u8,
     pointer: usize,
 
-    pub fn init(header: usize, executable: [:0]const u8, argv0: [:0]const u8, arguments: []const [:0]const u8, environment: []const [:0]const u8, wayland_socket: ?linux.fd_t) !Stack {
+    pub fn init(header: ?usize, executable: [:0]const u8, argv0: [:0]const u8, arguments: []const [:0]const u8, environment: []const [:0]const u8, wayland_socket: ?linux.fd_t) !Stack {
         const guard = std.heap.pageSize();
         const result = linux.mmap(null, guard + 8 * 1024 * 1024, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .STACK = true }, -1, 0);
         if (linux.errno(result) != .SUCCESS) return error.StackMapFailed;
@@ -33,13 +33,14 @@ pub const Stack = struct {
     }
 };
 
-fn writeFrame(memory: []u8, header: usize, executable: [:0]const u8, argv0: [:0]const u8, arguments: []const [:0]const u8, environment: []const [:0]const u8, wayland_socket: ?linux.fd_t, main_stack: [:0]const u8) !usize {
+fn writeFrame(memory: []u8, header: ?usize, executable: [:0]const u8, argv0: [:0]const u8, arguments: []const [:0]const u8, environment: []const [:0]const u8, wayland_socket: ?linux.fd_t, main_stack: [:0]const u8) !usize {
     const path_prefix = "executable_path=";
     var socket_entry: [32]u8 = undefined;
     const socket = if (wayland_socket) |fd| try std.fmt.bufPrintSentinel(&socket_entry, "WAYLAND_SOCKET={d}", .{fd}, 0) else null;
     const env_count = environment.len + @intFromBool(socket != null);
-    // Header, argc, argv including argv[0], argv terminator, envp, apple, and their terminators.
-    const word_count = try std.math.add(usize, arguments.len, try std.math.add(usize, 8, env_count));
+    // Header when dyld starts the program, argc, argv including argv[0], argv terminator, envp, apple, and their terminators.
+    const header_words: usize = @intFromBool(header != null);
+    const word_count = try std.math.add(usize, arguments.len, try std.math.add(usize, 7 + header_words, env_count));
     const table_size = try std.math.mul(usize, word_count, @sizeOf(usize));
     var strings_size = path_prefix.len + 1 + main_stack.len + 1;
     for (environment) |entry| strings_size = try std.math.add(usize, strings_size, entry.len + 1);
@@ -52,13 +53,14 @@ fn writeFrame(memory: []u8, header: usize, executable: [:0]const u8, argv0: [:0]
     const start = std.mem.alignBackward(usize, @intFromPtr(memory.ptr) + memory.len - frame_size, 16);
     if (start < @intFromPtr(memory.ptr)) return error.GuestArgumentsTooLarge;
 
-    const words: [*]usize = @ptrFromInt(start);
+    const base: [*]usize = @ptrFromInt(start);
+    if (header) |value| base[0] = value;
+    const words = base + header_words;
     var strings: [*]u8 = @ptrFromInt(start + table_size);
-    words[0] = header;
-    words[1] = 1 + arguments.len;
-    words[2] = putString(&strings, argv0);
-    for (arguments, 3..) |arg, i| words[i] = putString(&strings, arg);
-    const end = 3 + arguments.len;
+    words[0] = 1 + arguments.len;
+    words[1] = putString(&strings, argv0);
+    for (arguments, 2..) |arg, i| words[i] = putString(&strings, arg);
+    const end = 2 + arguments.len;
     words[end] = 0;
     for (environment, end + 1..) |entry, i| words[i] = putString(&strings, entry);
     if (socket) |entry| words[end + 1 + environment.len] = putString(&strings, entry);

@@ -2884,6 +2884,8 @@ fn patchGuestTsd(pid: linux.pid_t, address: usize, length: usize) !void {
     }
 }
 
+const authenticated_mask: u64 = 0x0000ffffffffffff;
+
 /// The x86_64 guest runs with rdtsc disabled. Complete a faulting rdtsc or
 /// rdtscp with a counter that the commpage converts to CLOCK_MONOTONIC.
 fn emulatePointerAuthentication(pid: linux.pid_t) !bool {
@@ -2902,13 +2904,17 @@ fn emulatePointerAuthentication(pid: linux.pid_t) !bool {
             if (target != 31) regs.x[target] = 0;
             regs.pc = next;
         },
+        .strip => |target| {
+            regs.x[target] &= authenticated_mask;
+            regs.pc = next;
+        },
         .branch => |branch| {
-            const target = if (branch.target == 31) 0 else regs.x[branch.target];
+            const target = if (branch.target == 31) 0 else regs.x[branch.target] & authenticated_mask;
             if (branch.link) regs.x[30] = next;
             regs.pc = target;
         },
         .load => |load| {
-            const base = if (load.base == 31) regs.sp else regs.x[load.base];
+            const base = (if (load.base == 31) regs.sp else regs.x[load.base]) & authenticated_mask;
             const address = base +% @as(u64, @bitCast(load.offset));
             var value: u64 = undefined;
             if (!readGuest(pid, address, std.mem.asBytes(&value))) return false;

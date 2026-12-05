@@ -9,12 +9,24 @@ const guest_cpu = switch (builtin.cpu.arch) {
 };
 const guest_page = @import("GuestPages.zig").darwin_page;
 const guest_subtype: i32 = if (builtin.cpu.arch == .aarch64) 0 else macho.CPU_SUBTYPE_X86_64_ALL;
+// arm64e runs on any host: authentication instructions are lowered or emulated.
+const arm64e_subtype: i32 = 2;
+
+fn isArm64e(subtype: i32) bool {
+    return builtin.cpu.arch == .aarch64 and subtype & 0x00ffffff == arm64e_subtype;
+}
+
+fn acceptedSubtype(subtype: i32) bool {
+    return subtype & 0x00ffffff == guest_subtype or isArm64e(subtype);
+}
 
 pub const Image = struct {
     memory: []u8,
     header_address: usize,
     dylinker_path: ?[:0]const u8,
     entry: ?usize,
+    /// True when the file is not position independent and sits at its own addresses.
+    fixed: bool = false,
 
     pub fn deinit(self: Image) void {
         _ = linux.munmap(self.memory.ptr, self.memory.len);
@@ -51,20 +63,24 @@ fn nativeSlice(bytes: []const u8) ![]const u8 {
     if (count == 0 or count > (bytes.len - 8) / entry_size) return error.InvalidUniversalMachO;
     const table_end = 8 + @as(usize, count) * entry_size;
     var matching_cpu = false;
+    var fallback: ?[]const u8 = null;
     var cursor: usize = 8;
     while (cursor < table_end) : (cursor += entry_size) {
         const entry = bytes[cursor..][0..entry_size];
         if (std.mem.readInt(i32, entry[0..4], endian) != guest_cpu) continue;
         matching_cpu = true;
-        if (std.mem.readInt(i32, entry[4..8], endian) & 0x00ffffff != guest_subtype) continue;
+        const subtype = std.mem.readInt(i32, entry[4..8], endian);
+        if (!acceptedSubtype(subtype)) continue;
         const offset: u64 = if (wide) std.mem.readInt(u64, entry[8..16], endian) else std.mem.readInt(u32, entry[8..12], endian);
         const size: u64 = if (wide) std.mem.readInt(u64, entry[16..24], endian) else std.mem.readInt(u32, entry[12..16], endian);
         const align_offset: usize = if (wide) 24 else 16;
         const shift = std.mem.readInt(u32, entry[align_offset..][0..4], endian);
         if (offset < table_end or offset > bytes.len or size < @sizeOf(macho.mach_header_64) or size > bytes.len - offset or
             shift >= 63 or offset & ((@as(u64, 1) << @intCast(shift)) - 1) != 0) return error.InvalidUniversalMachO;
-        return bytes[offset..][0..size];
+        if (subtype & 0x00ffffff == guest_subtype) return bytes[offset..][0..size];
+        if (fallback == null) fallback = bytes[offset..][0..size];
     }
+    if (fallback) |slice| return slice;
     return if (matching_cpu) error.UnsupportedCpuSubtype else error.GuestArchitectureMismatch;
 }
 
@@ -73,9 +89,8 @@ pub fn load(allocator: std.mem.Allocator, file: []const u8, filetype: u32) !Imag
     const header = try read(macho.mach_header_64, bytes);
     if (header.magic != macho.MH_MAGIC_64 or header.filetype != filetype) return error.UnsupportedMachO;
     if (header.cputype != guest_cpu) return error.GuestArchitectureMismatch;
-    if (header.cpusubtype & 0x00ffffff != guest_subtype)
-        return error.UnsupportedCpuSubtype;
-    if (filetype == macho.MH_EXECUTE and header.flags & macho.MH_PIE == 0) return error.PositionIndependentGuestRequired;
+    if (!acceptedSubtype(header.cpusubtype)) return error.UnsupportedCpuSubtype;
+    const fixed = filetype == macho.MH_EXECUTE and header.flags & macho.MH_PIE == 0;
 
     const payload = bytes[@sizeOf(macho.mach_header_64)..];
     if (header.sizeofcmds > payload.len) return error.TruncatedMachO;
@@ -137,7 +152,7 @@ pub fn load(allocator: std.mem.Allocator, file: []const u8, filetype: u32) !Imag
                 if (end == 0 or name[0] != '/') return error.InvalidDylinkerCommand;
                 dylinker_path = name[0..end :0];
             },
-            .UNIXTHREAD => if (filetype == macho.MH_DYLINKER) {
+            .UNIXTHREAD => if (filetype != macho.MH_DYLIB) {
                 if (thread_pc != null) return error.DuplicateEntryPoint;
                 thread_pc = try threadEntry(command);
             },
@@ -147,25 +162,30 @@ pub fn load(allocator: std.mem.Allocator, file: []const u8, filetype: u32) !Imag
     if (commands.len != 0 or high <= low) return error.InvalidImageLayout;
     if (high - low > 1024 * 1024 * 1024) return error.GuestImageTooLarge;
     const header_bytes = @sizeOf(macho.mach_header_64) + @as(usize, header.sizeofcmds);
+    const host_page = std.heap.pageSize();
+    const origin = std.mem.alignBackward(usize, low, host_page);
     const header_offset = for (segments.items) |seg| {
         if (seg.is_text and seg.protection.READ and seg.file_offset == 0 and seg.file_size >= header_bytes)
-            break seg.address - low;
+            break seg.address - origin;
     } else return error.MissingMachHeaderSegment;
     const entry_offset = if (thread_pc) |pc| for (segments.items) |seg| {
         if (seg.protection.EXEC and pc >= seg.address and pc - seg.address < seg.file_size)
-            break pc - low;
+            break pc - origin;
     } else return error.InvalidEntryPoint else null;
 
-    const host_page = std.heap.pageSize();
-    const length = std.mem.alignForward(usize, high - low, host_page);
-    const result = mapImage(length);
-    if (linux.errno(result) != .SUCCESS) return error.MapFailed;
+    const length = std.mem.alignForward(usize, high - origin, host_page);
+    const result = if (fixed) mapFixed(origin, length) else mapImage(length);
+    switch (linux.errno(result)) {
+        .SUCCESS => {},
+        .EXIST => return error.GuestAddressRangeInUse,
+        else => return error.MapFailed,
+    }
     const memory = @as([*]u8, @ptrFromInt(result))[0..length];
     errdefer _ = linux.munmap(memory.ptr, memory.len);
     if (linux.errno(linux.mprotect(memory.ptr, memory.len, .{ .READ = true, .WRITE = true })) != .SUCCESS)
         return error.ProtectFailed;
     for (segments.items) |seg| {
-        const mapped = memory[seg.address - low .. seg.end - low];
+        const mapped = memory[seg.address - origin .. seg.end - origin];
         @memcpy(mapped[0..seg.file_size], bytes[seg.file_offset..][0..seg.file_size]);
         if (builtin.cpu.arch == .aarch64 and seg.protection.EXEC)
             try translateArmTsdReads(seg, mapped[0..seg.file_size]);
@@ -175,7 +195,7 @@ pub fn load(allocator: std.mem.Allocator, file: []const u8, filetype: u32) !Imag
     while (page < length) : (page += host_page) {
         var protection: u32 = 0;
         for (segments.items) |seg| {
-            if (seg.address - low < page + host_page and seg.end - low > page) protection |= @bitCast(seg.protection);
+            if (seg.address - origin < page + host_page and seg.end - origin > page) protection |= @bitCast(seg.protection);
         }
         if (linux.errno(linux.mprotect(memory[page..].ptr, host_page, @bitCast(protection))) != .SUCCESS)
             return error.ProtectFailed;
@@ -188,7 +208,19 @@ pub fn load(allocator: std.mem.Allocator, file: []const u8, filetype: u32) !Imag
             break :blk memory[offset..][0..path.len :0];
         } else null,
         .entry = if (entry_offset) |offset| result + offset else null,
+        .fixed = fixed,
     };
+}
+
+fn mapFixed(address: usize, length: usize) usize {
+    const flags: linux.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED_NOREPLACE = true };
+    const result = linux.mmap(@ptrFromInt(address), length, .{}, flags, -1, 0);
+    // A kernel without FIXED_NOREPLACE treats the address as a hint.
+    if (linux.errno(result) == .SUCCESS and result != address) {
+        _ = linux.munmap(@ptrFromInt(result), length);
+        return @bitCast(-@as(isize, @backingInt(linux.E.EXIST)));
+    }
+    return result;
 }
 
 fn mapImage(length: usize) usize {
@@ -263,8 +295,13 @@ pub fn hostHasPointerAuthentication() bool {
 /// authentication succeeds and every authenticated branch is a plain branch.
 pub fn loweredPointerAuthentication(instruction: u32) ?u32 {
     const nop = 0xd503201f;
-    // PACxx, AUTxx and XPACx with a register operand.
-    if (instruction & 0xffff0000 == 0xdac10000 and (instruction >> 10) & 0x3f <= 0x11) return nop;
+    // PACxx, AUTxx and XPACx with a register operand. Nothing signs, so authentication and XPAC only clear the top 16 bits.
+    if (instruction & 0xffff0000 == 0xdac10000 and (instruction >> 10) & 0x3f <= 0x11) {
+        const op = (instruction >> 10) & 0x3f;
+        const strips = op >= 0x10 or op & 4 != 0;
+        const target = instruction & 31;
+        return if (strips and target != 31) 0xb3503fe0 | target else nop;
+    }
     // RETAA and RETAB.
     if (instruction == 0xd65f0bff or instruction == 0xd65f0fff) return 0xd65f03c0;
     // BRAA, BRAB, BRAAZ and BRABZ become BR with the same target register.
@@ -298,6 +335,8 @@ pub fn loweredPointerAuthentication(instruction: u32) ?u32 {
 pub const ArmEmulation = union(enum) {
     next,
     zero: u5,
+    /// AUTxx or XPACx. Clears bits 48 to 63.
+    strip: u5,
     /// BR, BLR or RET. Register 31 reads as zero.
     branch: struct { target: u5, link: bool },
     /// LDRAA or LDRAB. Base register 31 is SP and target register 31 is XZR.
@@ -318,6 +357,7 @@ pub fn emulatedPointerAuthentication(instruction: u32) ?ArmEmulation {
     const plain = loweredPointerAuthentication(instruction) orelse return null;
     if (plain == 0xd503201f) return .next;
     if (plain & 0xffffffe0 == 0xaa1f03e0) return .{ .zero = @truncate(plain) };
+    if (plain & 0xffffffe0 == 0xb3503fe0) return .{ .strip = @truncate(plain) };
     return .{ .branch = .{ .target = @truncate(plain >> 5), .link = plain >> 21 & 3 == 1 } };
 }
 
@@ -333,7 +373,9 @@ test "trapped pointer authentication becomes an emulation" {
 
 test "pointer authentication lowers to plain instructions" {
     try std.testing.expectEqual(@as(?u32, 0xd503201f), loweredPointerAuthentication(0xdac1016a)); // pacia x10, x11
-    try std.testing.expectEqual(@as(?u32, 0xd503201f), loweredPointerAuthentication(0xdac143e1)); // xpaci x1
+    try std.testing.expectEqual(@as(?u32, 0xb3503fe1), loweredPointerAuthentication(0xdac143e1)); // xpaci x1 clears the top 16 bits
+    try std.testing.expectEqual(@as(?u32, 0xb3503fe0), loweredPointerAuthentication(0xdac11020)); // autia x0, x1
+    try std.testing.expectEqual(ArmEmulation{ .strip = 0 }, emulatedPointerAuthentication(0xdac133e0).?); // autiza x0
     try std.testing.expectEqual(@as(?u32, 0xd65f03c0), loweredPointerAuthentication(0xd65f0bff)); // retaa
     try std.testing.expectEqual(@as(?u32, 0xd61f0100), loweredPointerAuthentication(0xd71f0909)); // braa x8, x9
     try std.testing.expectEqual(@as(?u32, 0xd63f0100), loweredPointerAuthentication(0xd63f091f)); // blraaz x8
