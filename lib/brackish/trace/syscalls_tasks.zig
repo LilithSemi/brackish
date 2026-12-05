@@ -569,7 +569,14 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 state.emulated_result = syscallError(.SRCH);
                 break :pthread_signal;
             };
-            setArguments(regs, .{ @intCast(group), @intCast(target), @backingInt(host_signal), 0, 0, 0 });
+            // The call runs inside the guest PID namespace, so it needs the ids seen there.
+            const nested = task_state.namespace_pid != null;
+            const group_id = if (nested) task_state.namespace_pid.? else group;
+            const target_id = if (nested) guest_process.nestedPid(target) orelse {
+                state.emulated_result = syscallError(.SRCH);
+                break :pthread_signal;
+            } else target;
+            setArguments(regs, .{ @intCast(group_id), @intCast(target_id), @backingInt(host_signal), 0, 0, 0 });
             state.restore_args = args;
             host_number.* = @backingInt(linux.SYS.tgkill);
         },

@@ -1093,7 +1093,10 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         },
         bsdNumber(197) => {
             const flags = args[3];
-            if (flags & 3 == 0 or flags & 3 == 3 or args[2] & ~@as(usize, 7) != 0) {
+            const guest_page: usize = if (arm) 0x4000 else 0x1000;
+            if (flags & 3 == 0 or flags & 3 == 3 or args[2] & ~@as(usize, 7) != 0 or args[1] == 0 or
+                (flags & 0x1000 == 0 and args[5] % guest_page != 0))
+            {
                 state.emulated_result = syscallError(.INVAL);
             } else {
                 const host_flags: linux.MAP = .{

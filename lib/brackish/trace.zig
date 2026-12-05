@@ -2090,6 +2090,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                             var removed = signal_frames.fetchRemove(stopped_pid).?;
                             removed.value.deinit(allocator);
                         }
+                        frame.applyMachineContext(stopped_pid);
                         frame.restore(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         state.event_batch = frame.event_batch;
                         request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;

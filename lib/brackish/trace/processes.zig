@@ -681,9 +681,13 @@ pub const GuestSignalFrame = struct {
     floating_point_len: usize,
     mask: linux.sigset_t,
     event_batch: ?EventBatch = null,
+    /// Guest address of the machine context a SA_SIGINFO handler may change.
+    machine_address: usize = 0,
 
     pub fn capture(pid: linux.pid_t, signal: GuestSignal, action: GuestSignalAction, suspend_mask: ?linux.sigset_t) !GuestSignalFrame {
         var frame: GuestSignalFrame = undefined;
+        frame.event_batch = null;
+        frame.machine_address = 0;
         try readRegisters(pid, &frame.regs);
         var iov: std.posix.iovec = .{ .base = &frame.floating_point, .len = frame.floating_point.len };
         try request(ptrace.GETREGSET, pid, floating_point_regset, @intFromPtr(&iov));
@@ -696,6 +700,32 @@ pub const GuestSignalFrame = struct {
         for (&mask, suspend_mask orelse frame.mask) |*word, old| word.* |= old;
         try request(ptrace.SETSIGMASK, pid, @sizeOf(linux.sigset_t), @intFromPtr(&mask));
         return frame;
+    }
+
+    /// Copy the registers a handler changed in its ucontext back into the
+    /// frame, so the return resumes where the handler said.
+    pub fn applyMachineContext(frame: *GuestSignalFrame, pid: linux.pid_t) void {
+        if (frame.machine_address == 0) return;
+        var machine: DarwinFaultMachineContext = undefined;
+        if (!readGuest(pid, frame.machine_address, std.mem.asBytes(&machine))) return;
+        const regs = &frame.regs;
+        if (arm) {
+            regs.x = machine.x;
+            regs.sp = machine.sp;
+            regs.pc = machine.pc;
+            const user_flags: usize = 0xf0000000;
+            regs.pstate = (regs.pstate & ~user_flags) | (machine.cpsr & user_flags);
+            frame.floating_point = machine.neon;
+        } else {
+            regs.rax, regs.rbx, regs.rcx, regs.rdx = .{ machine.rax, machine.rbx, machine.rcx, machine.rdx };
+            regs.rdi, regs.rsi, regs.rbp, regs.rsp = .{ machine.rdi, machine.rsi, machine.rbp, machine.rsp };
+            regs.r8, regs.r9, regs.r10, regs.r11 = .{ machine.r8, machine.r9, machine.r10, machine.r11 };
+            regs.r12, regs.r13, regs.r14, regs.r15 = .{ machine.r12, machine.r13, machine.r14, machine.r15 };
+            regs.rip = machine.rip;
+            const user_flags: usize = 0xcd5;
+            regs.eflags = (regs.eflags & ~user_flags) | (machine.rflags & user_flags);
+            frame.floating_point[0..fxsave_size].* = machine.fxsave;
+        }
     }
 
     pub fn restore(frame: *GuestSignalFrame, pid: linux.pid_t) !void {
@@ -894,10 +924,11 @@ const DarwinFaultContext = extern struct {
     machine_address: usize,
 
     /// Write the siginfo and ucontext arguments of a SA_SIGINFO handler.
-    fn place(pid: linux.pid_t, kind: GuestSignal, stack: GuestSignalStack, frame: *const GuestSignalFrame, handler: *Registers) !void {
+    fn place(pid: linux.pid_t, kind: GuestSignal, stack: GuestSignalStack, frame: *GuestSignalFrame, handler: *Registers) !void {
         const info = try DarwinFaultInfo.read(pid, kind);
         const machine = DarwinFaultMachineContext.init(frame, info.address);
         const machine_address = try push(pid, handler, std.mem.asBytes(&machine));
+        frame.machine_address = machine_address;
         var saved_stack = stack;
         const on_stack = stack.contains(stackPointer(frame.regs));
         if (on_stack) saved_stack.flags = GuestSignalStack.on_stack;
@@ -928,7 +959,7 @@ const DarwinFaultContext = extern struct {
 /// Write the handler arguments and its return to the restorer. AArch64
 /// returns through x30. x86_64 returns through a stack word, and the
 /// handler starts with the stack 8 bytes below a 16-byte boundary.
-pub fn prepareSignalHandler(pid: linux.pid_t, kind: GuestSignal, stack: GuestSignalStack, frame: *const GuestSignalFrame, handler: *Registers, siginfo: bool, restorer: usize) !void {
+pub fn prepareSignalHandler(pid: linux.pid_t, kind: GuestSignal, stack: GuestSignalStack, frame: *GuestSignalFrame, handler: *Registers, siginfo: bool, restorer: usize) !void {
     if (siginfo) try DarwinFaultContext.place(pid, kind, stack, frame, handler);
     if (arm) return;
     const return_address = std.math.sub(usize, handler.rsp, @sizeOf(usize)) catch return error.GuestSignalStackUnavailable;
