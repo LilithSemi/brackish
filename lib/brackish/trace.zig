@@ -116,6 +116,8 @@ const DarwinSocketMessage = trace_sockets.DarwinSocketMessage;
 const SocketSignalOptions = trace_sockets.SocketSignalOptions;
 const UnixBinding = trace_sockets.UnixBinding;
 const X11 = @import("X11.zig");
+const ArmEmulation = @import("ArmEmulation.zig");
+const nt_prfpreg = 2;
 
 const ArmRegisters = extern struct {
     x: [31]usize,
@@ -707,6 +709,7 @@ pub const TraceState = struct {
     // The flock stage of a Darwin open with O_SHLOCK or O_EXLOCK.
     open_lock: ?struct { operation: u32, stage: enum { open, lock, close } = .open, descriptor: i32 = -1, failure: isize = 0 } = null,
     iokit_property_data: mach.IOKitProperty = undefined,
+    jit_write_protect: u64 = 0,
     mach_out_of_line: ?enum { processor_info, processor_ports, task_threads, iokit_property, port_set_members } = null,
     mach_port_set_members: ?[]u32 = null,
     memory_entries: std.ArrayList(MachMemoryEntry) = .empty,
@@ -1969,6 +1972,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     continue;
                 }
             }
+            if (arm and stop_signal == @backingInt(linux.SIG.ILL) and status >> 16 == 0) {
+                const emulated = emulateMissingInstruction(stopped_pid, &state.jit_write_protect) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                if (emulated) {
+                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    continue;
+                }
+            }
             if (!arm and stop_signal == @backingInt(linux.SIG.SEGV) and status >> 16 == 0) {
                 const emulated = emulateTimestampCounter(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 if (emulated) {
@@ -2925,6 +2935,60 @@ fn emulatePointerAuthentication(pid: linux.pid_t) !bool {
             regs.pc = next;
         },
     }
+    try writeRegisters(pid, &regs);
+    return true;
+}
+
+fn emulateMissingInstruction(pid: linux.pid_t, jit_write_protect: *u64) !bool {
+    const enabled = ArmEmulation.Features.missingOnHost();
+    var info: linux.siginfo_t = undefined;
+    try request(ptrace.GETSIGINFO, pid, 0, @intFromPtr(&info));
+    if (info.code <= 0) return false; // Sent by a process, not raised by an instruction.
+    var regs: Registers = undefined;
+    try readRegisters(pid, &regs);
+    var instruction: u32 = undefined;
+    if (!readGuest(pid, regs.pc, std.mem.asBytes(&instruction))) return false;
+    if (!ArmEmulation.recognizes(instruction, enabled)) return false;
+
+    var fp: ArmEmulation.FpState = undefined;
+    var iov: std.posix.iovec = .{ .base = @ptrCast(&fp), .len = @sizeOf(ArmEmulation.FpState) };
+    try request(ptrace.GETREGSET, pid, nt_prfpreg, @intFromPtr(&iov));
+    if (iov.len != @sizeOf(ArmEmulation.FpState)) return error.UnexpectedRegisters;
+    var state: ArmEmulation.State = .{
+        .x = regs.x,
+        .sp = regs.sp,
+        .pc = regs.pc,
+        .pstate = regs.pstate,
+        .v = fp.v,
+        .fpsr = fp.fpsr,
+        .jit_write_protect = jit_write_protect.*,
+    };
+    const Guest = struct {
+        pid: linux.pid_t,
+
+        fn read(context: *anyopaque, address: u64, bytes: []u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return readGuest(self.pid, address, bytes);
+        }
+
+        fn write(context: *anyopaque, address: u64, bytes: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return writeGuest(self.pid, address, bytes);
+        }
+    };
+    var guest: Guest = .{ .pid = pid };
+    const memory: ArmEmulation.Memory = .{ .context = &guest, .read = Guest.read, .write = Guest.write };
+    if (ArmEmulation.emulate(&state, instruction, memory, enabled) != .done) return false;
+
+    regs.x = state.x;
+    regs.sp = state.sp;
+    regs.pc = state.pc;
+    regs.pstate = state.pstate;
+    fp.v = state.v;
+    fp.fpsr = state.fpsr;
+    jit_write_protect.* = state.jit_write_protect;
+    iov.len = @sizeOf(ArmEmulation.FpState);
+    try request(ptrace.SETREGSET, pid, nt_prfpreg, @intFromPtr(&iov));
     try writeRegisters(pid, &regs);
     return true;
 }

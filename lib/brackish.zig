@@ -21,6 +21,7 @@ test {
     _ = X11;
     _ = @import("brackish/tests.zig");
     _ = @import("brackish/startup.zig");
+    _ = @import("brackish/ArmEmulation.zig");
     _ = @import("brackish/trace.zig");
     _ = @import("brackish/trace/events.zig");
     _ = @import("brackish/trace/gpu.zig");
