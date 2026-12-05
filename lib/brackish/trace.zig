@@ -45,6 +45,7 @@ const trace_gpu = @import("trace/gpu.zig");
 const trace_guest_memory = @import("trace/guest_memory.zig");
 const trace_mach_traps = @import("trace/mach_traps.zig");
 const trace_mach = @import("trace/mach.zig");
+const trace_foreign_task = @import("trace/foreign_task.zig");
 const trace_pages = @import("trace/pages.zig");
 const GuestPages = @import("GuestPages.zig");
 const trace_paths = @import("trace/paths.zig");
@@ -531,7 +532,9 @@ pub fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, tracer_session: linux
         const components = mib[0..args[1]];
         if (!readGuest(pid, args[0], std.mem.sliceAsBytes(components))) return syscallError(.FAULT);
         if (std.mem.eql(u32, components[0..2], &sysctl.proc_cputype_oid)) {
-            if (components.len != 3 or !guest_process.contains(session, resolveGuestPid(processes, task, mib[2]) orelse return syscallError(.INVAL))) return syscallError(.INVAL);
+            if (components.len != 3) return syscallError(.INVAL);
+            const known = if (resolveGuestPid(processes, task, mib[2])) |host| guest_process.contains(session, host) or trace_foreign_task.knownTask(processes, host) else trace_foreign_task.zombieHostPid(processes, mib[2]) != null;
+            if (!known) return syscallError(.INVAL);
             const value = sysctl.numeric(sysctl.proc_cputype_oid, topology, &storage).?;
             return copySysctlValue(pid, args[2], args[3], value);
         }
@@ -819,6 +822,7 @@ pub const TraceState = struct {
     thread_port_name: u32 = mach.thread_port,
     bootstrap_port: union(enum) { builtin, none, endpoint: mach.Endpoint } = .builtin,
     registered_ports: [3]RegisteredPort = @splat(.none),
+    special_ports: [mach.special_port_slots]?mach.Endpoint = @splat(null),
     port_memberships: std.ArrayList(struct { port: u32, set: u32 }) = .empty,
     timer_wait: ?MachReceive = null,
     mach_send_wait: ?MachSendWait = null,
@@ -1861,6 +1865,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.replaced_registers = null;
             child_state.thread_stop_wait = null;
             child_state.bootstrap_port = task_state.bootstrap_port;
+            child_state.special_ports = task_state.special_ports;
             child_state.exception_port_metadata = task_state.exception_port_metadata;
             child_state.registered_ports = @splat(.none);
             errdefer RegisteredPort.release(child_state.registered_ports);
@@ -2043,6 +2048,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     .scratch_slot = state.scratch_slot,
                     .next_local_port = state.next_local_port,
                     .bootstrap_port = state.bootstrap_port,
+                    .special_ports = state.special_ports,
                     .exception_port_metadata = state.exception_port_metadata,
                     .registered_ports = state.registered_ports,
                     .next_memory_port = state.next_memory_port,

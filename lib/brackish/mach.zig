@@ -45,6 +45,19 @@ pub const local_port_limit: u32 = 0x10000000;
 pub const local_port_stride: u32 = 0x100;
 pub const bootstrap_port = 0x903;
 
+pub const special_port_slots = 4;
+
+/// Slot in the task's extra special port table. Selectors 7, 9, 10 and 11 hold a port.
+pub fn extraSpecialPort(selector: u32) ?usize {
+    return switch (selector) {
+        7 => 0,
+        9 => 1,
+        10 => 2,
+        11 => 3,
+        else => null,
+    };
+}
+
 pub const Endpoint = struct { task: std.os.linux.pid_t, name: u32 };
 
 pub const Sender = struct {

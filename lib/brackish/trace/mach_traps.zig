@@ -11,6 +11,7 @@ const mach = @import("../mach.zig");
 const trace = @import("../trace.zig");
 const trace_events = @import("events.zig");
 const trace_guest_memory = @import("guest_memory.zig");
+const trace_foreign_task = @import("foreign_task.zig");
 const trace_mach = @import("mach.zig");
 const trace_pages = @import("pages.zig");
 
@@ -93,6 +94,23 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             else => state.emulated_result = 4, // KERN_INVALID_ARGUMENT
         }
     }
+    if (number == machNumber(59) or number == machNumber(60)) {
+        // Nothing else waits in the tracee's own run queue, so a switch is a yield.
+        host_number.* = @backingInt(linux.SYS.sched_yield);
+    }
+    if (number == machNumber(11)) {
+        // Only memory made purgable can change state, and no allocation is purgable.
+        const control: u32 = @truncate(args[2]);
+        var probe: [1]u8 = undefined;
+        state.emulated_result = if (@as(u32, @truncate(args[0])) != mach.task_port or control > 3)
+            4 // KERN_INVALID_ARGUMENT
+        else if (control == 2)
+            0
+        else if (!readGuest(stopped_pid, args[1], &probe))
+            1 // KERN_INVALID_ADDRESS
+        else
+            4;
+    }
     if (number == machNumber(28)) {
         task_state.task_port_refs +|= 1;
         state.emulated_result = mach.task_port;
@@ -125,19 +143,31 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         if (!granted) _ = writeGuest(stopped_pid, args[2], &.{ 0, 0, 0, 0 });
         state.emulated_result = if (granted) 0 else 5;
     }
+    if (number == machNumber(45)) {
+        const target = resolveGuestPid(processes, task_state, @as(u32, @truncate(args[1]))) orelse 0;
+        const own = state.thread_group orelse stopped_pid;
+        const live = trace_foreign_task.liveTask(processes, target);
+        const allowed = args[0] == mach.task_port and task_state.task_port_refs != 0 and live;
+        const name: u32 = if (!allowed) 0 else if (target == own) mach.task_port else mach.task_read_prefix | @as(u32, @intCast(target));
+        if (allowed and target == own) task_state.task_port_refs +|= 1;
+        _ = writeGuest(stopped_pid, args[2], std.mem.asBytes(&name));
+        state.emulated_result = if (allowed) 0 else 5; // KERN_SUCCESS / KERN_FAILURE
+    }
     if (number == machNumber(46)) {
         const name: u32 = @truncate(args[0]);
         const group = state.thread_group orelse stopped_pid;
         const host_target = if (name == mach.task_port and task_state.task_port_refs != 0)
             group
+        else if (trace_foreign_task.isTaskName(name))
+            (if (trace_foreign_task.knownTask(processes, trace_foreign_task.taskPid(name))) trace_foreign_task.taskPid(name) else -1)
         else if (task_state.local_ports.getPtr(name)) |right| target: {
             if (right.kind != .task) break :target -1;
             const identity = right.target orelse break :target -1;
             const owner = processes.getPtr(identity.task) orelse break :target -1;
             break :target if (owner.task_generation == identity.name and owner.exit_status == null) identity.task else -1;
         } else -1;
-        const target = if (host_target >= 0 and task_state.namespace_pid != null)
-            if (processes.getPtr(host_target)) |owner| owner.namespace_pid orelse -1 else -1
+        const target = if (host_target >= 0)
+            trace_foreign_task.guestPid(processes, host_target, task_state.namespace_pid != null) orelse -1
         else
             host_target;
         // XNU reports the lookup result even when PID copyout fails.
@@ -253,7 +283,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         state.mach_deadline_wait = true;
         host_number.* = @backingInt(linux.SYS.clock_nanosleep);
     }
-    if (arm and (number == machNumber(3) or number == machNumber(4))) {
+    if (number == machNumber(3) or number == machNumber(4)) {
         // The same count the commpage gives. Continuous time equals absolute time.
         state.emulated_result = @bitCast(commpage.machNow());
     }

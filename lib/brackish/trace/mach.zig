@@ -15,6 +15,7 @@ const cpu = @import("../cpu.zig");
 const sysctl = @import("../sysctl.zig");
 const trace = @import("../trace.zig");
 const trace_events = @import("events.zig");
+const trace_foreign_task = @import("foreign_task.zig");
 const trace_guest_memory = @import("guest_memory.zig");
 const trace_iokit = @import("iokit.zig");
 const trace_paths = @import("paths.zig");
@@ -765,10 +766,11 @@ pub fn localMachPort(pid: linux.pid_t, group: linux.pid_t, number: usize, args: 
     const refs = @as(i64, port.refs) + delta;
     const maximum: i64 = std.math.maxInt(u16);
     if (delta < -maximum or delta > maximum or refs < 0) return invalid_value;
-    if (refs == 0 and port.kind == .send) {
+    if (refs == 0 and (port.kind == .send or port.kind == .receive)) {
         if (port.dead_name_notify) |target| {
             if (queuePortNotification(processes, words, target, mach.port_deleted_notification, name) == .retry)
                 return 6; // KERN_RESOURCE_SHORTAGE.
+            if (port.kind == .receive) port.dead_name_notify = null;
         }
     }
     if (port.refs != maximum or refs == 0) port.refs = @intCast(@min(maximum, refs));
@@ -978,6 +980,9 @@ fn hasMachSendRights(processes: *TraceProcesses, endpoint: mach.Endpoint) bool {
     while (tasks.next()) |task| {
         if (task.bootstrap_port == .endpoint and sameEndpoint(task.bootstrap_port.endpoint, endpoint))
             return true;
+        for (task.special_ports) |special| {
+            if (special != null and sameEndpoint(special.?, endpoint)) return true;
+        }
         for (task.registered_ports) |registered| {
             if (registered == .endpoint and sameEndpoint(registered.endpoint, endpoint)) return true;
         }
@@ -1877,6 +1882,17 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if ((destination >= thread_port_base and destination < thread_port_limit) or destination == mach.thread_port) {
             if (threadMessage(pid, state, processes, task_pid, destination, id, address, sent_size, receive_size)) |result| return result;
         }
+        if (trace_foreign_task.message(.{
+            .pid = pid,
+            .session = session,
+            .state = state,
+            .processes = processes,
+            .destination = destination,
+            .id = id,
+            .address = address,
+            .sent_size = sent_size,
+            .receive_size = receive_size,
+        })) |result| return result;
         if (framebuffer_session) |display| {
             if (task_state.local_ports.get(destination)) |port| {
                 if (port.kind == .framebuffer_connection) switch (id) {
@@ -2253,6 +2269,19 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
     } else if (destination == mach.task_port and message_id == 3409) blk: { // task_get_special_port
         if (sent_size != 36 or !readGuest(pid, address, request_bytes[0..36])) return mach.invalid_data;
         const selector = std.mem.readInt(u32, request_bytes[32..36], .little);
+        if (mach.extraSpecialPort(selector)) |index| {
+            const target = task_state.special_ports[index] orelse break :blk mach.portReply(3409, 0, &reply);
+            if (machReceiveOwner(processes, target) == null and machReceiveInTransit(processes, target) == null)
+                break :blk mach.portReply(3409, 0, &reply);
+            const port_name = allocateLocalPort(pid, null, .{ .kind = .send, .refs = 1, .target = target }, task_state) orelse
+                break :blk mach.vmReply(3409, null, null, 6, &reply);
+            const message = mach.portReply(3409, port_name, &reply);
+            if (message.len > receive_size or !writeGuest(pid, address, message)) {
+                removeLocalPort(task_state, port_name);
+                return if (message.len > receive_size) mach.receive_too_large else mach.invalid_data;
+            }
+            return 0;
+        }
         const name: u32 = switch (selector) {
             1 => mach.task_port,
             2 => mach.host_port,
@@ -2287,8 +2316,24 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if (std.mem.readInt(u32, request_body[24..28], .little) != 1 or request_body[38] != 19 or request_body[39] != 0)
             return mach.invalid_data;
         const selector = std.mem.readInt(u32, request_body[48..52], .little);
-        if (selector != 4) break :blk mach.vmReply(3410, null, null, 4, &reply);
+        const extra = mach.extraSpecialPort(selector);
+        if (selector != 4 and extra == null) break :blk mach.vmReply(3410, null, null, 4, &reply);
         const name = std.mem.readInt(u32, request_body[28..32], .little);
+        if (extra) |index| {
+            var target: ?mach.Endpoint = null;
+            if (name != 0) {
+                const port = task_state.local_ports.getPtr(name) orelse break :blk mach.vmReply(3410, null, null, 17, &reply);
+                if ((port.kind != .receive and port.kind != .send) or port.refs == 0 or port.semaphore_count != null)
+                    break :blk mach.vmReply(3410, null, null, 17, &reply);
+                target = port.target orelse port.receiveIdentity(.{ .task = task_pid, .name = name });
+            }
+            const message = mach.vmReply(3410, null, null, 0, &reply);
+            if (message.len > receive_size) return mach.receive_too_large;
+            if (!writeGuest(pid, address, message)) return mach.invalid_data;
+            task_state.special_ports[index] = target;
+            deliverPortNotifications(processes, wake_words);
+            return 0;
+        }
         const replacement: @FieldType(TraceState, "bootstrap_port") = if (name == 0) .none else replacement: {
             const port = task_state.local_ports.getPtr(name) orelse break :blk mach.vmReply(3410, null, null, 17, &reply); // KERN_INVALID_RIGHT
             if ((port.kind != .receive and port.kind != .send) or port.refs == 0 or port.semaphore_count != null)
@@ -2636,7 +2681,9 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if (sent_size != memory_request.len or !readGuest(pid, address, &memory_request)) return mach.invalid_data;
         const size = std.mem.readInt(u64, memory_request[48..56], .little);
         const offset = std.mem.readInt(u64, memory_request[56..64], .little);
-        const permission = std.mem.readInt(u32, memory_request[64..68], .little);
+        const raw_permission = std.mem.readInt(u32, memory_request[64..68], .little);
+        // MAP_MEM_VM_SHARE on a read-only request shares the mapping the same way a plain one does.
+        const permission = if (raw_permission == (1 | 0x400000)) 1 else raw_permission;
         const parent = std.mem.readInt(u32, memory_request[28..32], .little);
         const page = GuestPages.darwin_page;
         if (parent != 0 or size == 0 or size > 0x10000000000 or offset % page != 0 or
