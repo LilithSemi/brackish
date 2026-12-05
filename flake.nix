@@ -133,6 +133,20 @@
                 "xterm"
                 "xeyes"
               ];
+          pdTools = if arm then pdArm else puredarwin.legacyPackages.${system}.pd.x86_64;
+          guestTests = pkgs.callPackage ./nix/guest-tests.nix (
+            {
+              src = ./tests/guest;
+              inherit (pdTools)
+                darwinCrossToolchain
+                nativeLd
+                appleSdk
+                libSystem
+                corefoundation
+                ;
+            }
+            // lib.optionalAttrs arm { inherit (pdTools) targetTriple; }
+          );
           cursorTheme = pkgs.runCommand "brackish-cursor-theme" { } ''
             icons="$out/usr/share/icons"
             mkdir -p "$icons/Adwaita" "$icons/default"
@@ -429,10 +443,16 @@
         in
         {
           default = pkgs.brackish;
+          guest-tests = guestTests;
 
           puredarwin-rootfs = withDarwinPaths minimal.systemTree;
           puredarwin-graphical-rootfs = withDarwinPaths graphical.systemTree;
           puredarwin-cocoa-rootfs = withDarwinPaths cocoaTree;
+          puredarwin-test-rootfs = withDarwinPaths (
+            minimal.override (old: {
+              extraPackages = old.extraPackages ++ [ guestTests ];
+            })
+          ).systemTree;
         }
         # NVK for NVIDIA GPUs on the open kernel module, when the PureDarwin input has it.
         // lib.optionalAttrs (arm && pdArm ? nvk-vulkan) {
