@@ -178,6 +178,24 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             }
         }
     }
+    if (state.psynch_rw_wait) |waiting| {
+        // A wake or a changed word means the ticket must be checked again at entry.
+        if (result == 0 or result == syscallError(.AGAIN)) {
+            setArguments(regs, state.restore_args.?);
+            if (arm) {
+                regs.x[8] = std.math.maxInt(usize);
+                regs.x[16] = waiting.number;
+                regs.pc -= 4;
+            } else {
+                regs.rax = waiting.number;
+                regs.rip -= 2;
+            }
+            writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+            state.pending = false;
+            request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+            return .next_event;
+        }
+    }
     if (state.writing_kernel_log) {
         state.writing_kernel_log = false;
         if (service) |daemon| drainKernelLog(daemon.log, kernel_log);
@@ -985,7 +1003,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         },
     };
     if (result != syscallError(.INTR)) state.suspend_mask = null;
-    const failed = result < 0 and result >= -4095;
+    const failed = !state.return_plain_value and result < 0 and result >= -4095;
     const errno_value = if (failed)
         state.darwin_errno_override orelse darwinErrno(linux.errno(@as(usize, @bitCast(result))))
     else

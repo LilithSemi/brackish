@@ -274,6 +274,33 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 host_number.* = @backingInt(linux.SYS.fchmod);
             }
         },
+        // No file system here keeps BSD file flags, so the flags are accepted and dropped.
+        bsdNumber(34), bsdNumber(35) => state.emulated_result = 0,
+        bsdNumber(242), bsdNumber(245) => state.emulated_result = syscallError(.NOTTY),
+        bsdNumber(341), bsdNumber(342), bsdNumber(343) => {
+            const plain = switch (number) {
+                bsdNumber(341) => bsdNumber(338),
+                bsdNumber(342) => bsdNumber(340),
+                else => bsdNumber(339),
+            };
+            const result = guestStat(stopped_pid, root_fd, task_state.working_directory.path(), plain, args[0], args[1], metadata_policy, kernel_log);
+            // No file carries an ACL, so the security size is zero.
+            const empty: u64 = 0;
+            state.emulated_result = if (result == 0 and args[3] != 0 and !writeGuest(stopped_pid, args[3], std.mem.asBytes(&empty)))
+                syscallError(.FAULT)
+            else
+                result;
+        },
+        // No volume here supports copy-on-write clones, and callers copy the bytes instead.
+        bsdNumber(462), bsdNumber(517) => {
+            state.darwin_errno_override = 45; // ENOTSUP
+            state.emulated_result = syscallError(.OPNOTSUPP);
+        },
+        // fsgetpath and map_with_linking_np have no host equivalent.
+        bsdNumber(427), bsdNumber(550) => {
+            state.darwin_errno_override = 45; // ENOTSUP
+            state.emulated_result = syscallError(.OPNOTSUPP);
+        },
         bsdNumber(444) => descriptor_guard: {
             const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
             const old = task_state.guarded_descriptors.get(fd);
@@ -570,7 +597,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         bsdNumber(138), bsdNumber(139) => state.emulated_result = guestUtimes(stopped_pid, root_fd, task_state.working_directory.path(), number == bsdNumber(139), args[0], args[1], filesystem_policy),
         bsdNumber(345) => state.emulated_result = guestStatfs(stopped_pid, root_fd, task_state.working_directory.path(), args[0], args[1]),
         bsdNumber(346) => state.emulated_result = guestFstatfs(stopped_pid, root_fd, args[0], args[1]),
-        bsdNumber(347) => state.emulated_result = guestMounts(stopped_pid, root_fd, args[0], args[1]),
+        bsdNumber(347), bsdNumber(426) => state.emulated_result = guestMounts(stopped_pid, root_fd, args[0], args[1]),
         bsdNumber(12) => state.emulated_result = changeGuestDirectory(stopped_pid, root_fd, &task_state.working_directory, args[0]),
         bsdNumber(13) => fchdir: {
             var buffer: [linux.PATH_MAX]u8 = undefined;

@@ -296,7 +296,61 @@ pub fn machNumber(comptime ordinal: usize) usize {
 }
 
 pub fn bsdNumber(comptime ordinal: usize) usize {
+    return bsdOrdinal(ordinal);
+}
+
+fn bsdOrdinal(ordinal: usize) usize {
     return if (arm) ordinal else 0x02000000 | ordinal;
+}
+
+pub const Redirect = struct {
+    number: usize,
+    args: [6]usize,
+};
+
+/// Rewrite a call that names another call. Indirect syscall 0 takes the
+/// target number first. The guarded descriptor calls take a guard second and
+/// then the arguments of the plain call. Argument `seventh` follows the
+/// sixth argument register.
+pub fn redirectCall(number: usize, args: [6]usize, seventh: usize) ?Redirect {
+    switch (number) {
+        bsdNumber(0) => {
+            const target = args[0];
+            // Targets that need the seventh and eighth registers cannot be shifted.
+            if (target == 0 or target > 0x1fff or target == 305 or target == 374 or target == 375) return null;
+            return .{ .number = bsdOrdinal(target), .args = .{ args[1], args[2], args[3], args[4], args[5], seventh } };
+        },
+        bsdNumber(441) => return .{ .number = bsdNumber(5), .args = .{ args[0], args[3], args[4], 0, 0, 0 } },
+        bsdNumber(484) => return .{ .number = bsdNumber(5), .args = .{ args[0], args[3], seventh, 0, 0, 0 } },
+        bsdNumber(485) => return .{ .number = bsdNumber(4), .args = .{ args[0], args[2], args[3], 0, 0, 0 } },
+        bsdNumber(486) => return .{ .number = bsdNumber(154), .args = .{ args[0], args[2], args[3], args[4], 0, 0 } },
+        bsdNumber(487) => return .{ .number = bsdNumber(121), .args = .{ args[0], args[2], args[3], 0, 0, 0 } },
+        else => return null,
+    }
+}
+
+/// Read the argument after the sixth register. Arm64 passes it in x6. On
+/// x86_64 it is the first stack word above the return address.
+pub fn seventhArgument(pid: linux.pid_t, regs: Registers) usize {
+    if (arm) return regs.x[6];
+    var word: usize = 0;
+    _ = readGuest(pid, regs.rsp +% @sizeOf(usize), std.mem.asBytes(&word));
+    return word;
+}
+
+test "redirectCall shifts indirect and guarded arguments" {
+    const indirect = redirectCall(bsdNumber(0), .{ 4, 1, 2, 3, 4, 5 }, 6).?;
+    try std.testing.expectEqual(bsdNumber(4), indirect.number);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3, 4, 5, 6 }, &indirect.args);
+    try std.testing.expectEqual(null, redirectCall(bsdNumber(0), .{ 0, 1, 2, 3, 4, 5 }, 0));
+    try std.testing.expectEqual(null, redirectCall(bsdNumber(0), .{ 305, 1, 2, 3, 4, 5 }, 0));
+    const open = redirectCall(bsdNumber(484), .{ 10, 11, 12, 13, 14, 15 }, 16).?;
+    try std.testing.expectEqual(bsdNumber(5), open.number);
+    try std.testing.expectEqualSlices(usize, &.{ 10, 13, 16, 0, 0, 0 }, &open.args);
+    const write = redirectCall(bsdNumber(486), .{ 3, 0, 0x1000, 8, 64, 0 }, 0).?;
+    try std.testing.expectEqual(bsdNumber(154), write.number);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 0x1000, 8, 64, 0, 0 }, &write.args);
+    try std.testing.expectEqual(null, redirectCall(bsdNumber(3), .{ 0, 0, 0, 0, 0, 0 }, 0));
 }
 
 /// The arm64 platform call, 0x80000000 read as a 32-bit int.
@@ -540,6 +594,44 @@ pub const PsynchMutexTicket = struct {
         return @as(i32, @bitCast(available -% self.number)) >= 0;
     }
 };
+
+/// A reader or writer that waits for its ticket in a Darwin rwlock.
+pub const PsynchRwTicket = struct {
+    number: usize,
+    ticket: u32,
+    exclusive: bool,
+
+    pub const count_mask: u32 = 0xffffff00;
+    pub const increment: u32 = 0x100;
+    pub const kernel_bit: u32 = 0x01;
+    pub const exclusive_bit: u32 = 0x02;
+    pub const handoff_bit: u32 = 0x02;
+
+    /// Return the grant word when the S and U words let this ticket run.
+    pub fn grant(self: PsynchRwTicket, granted: u32, released: u32) ?u32 {
+        if (granted & handoff_bit == 0 or granted & count_mask != released or released +% increment != self.ticket) return null;
+        return increment | kernel_bit | if (self.exclusive) exclusive_bit else 0;
+    }
+};
+
+/// Return the guest address of the S word of a pthread rwlock. The L, S and U
+/// words start at the first 16-byte boundary at or after offset 32.
+pub fn rwlockSequenceAddress(rwlock: usize) ?usize {
+    const start = std.math.add(usize, rwlock, 32 + 15) catch return null;
+    return std.math.add(usize, start & ~@as(usize, 15), 4) catch null;
+}
+
+test "rwlock tickets are granted in order" {
+    const writer: PsynchRwTicket = .{ .number = 307, .ticket = 0x300, .exclusive = true };
+    try std.testing.expectEqual(@as(?u32, 0x103), writer.grant(0x202, 0x200));
+    try std.testing.expectEqual(@as(?u32, null), writer.grant(0x202, 0x100));
+    try std.testing.expectEqual(@as(?u32, null), writer.grant(0x200, 0x200));
+    const reader: PsynchRwTicket = .{ .number = 306, .ticket = 0x300, .exclusive = false };
+    try std.testing.expectEqual(@as(?u32, 0x101), reader.grant(0x202, 0x200));
+    try std.testing.expectEqual(@as(?usize, 0x1024), rwlockSequenceAddress(0x1000));
+    try std.testing.expectEqual(@as(?usize, 0x1034), rwlockSequenceAddress(0x1001));
+    try std.testing.expectEqual(@as(?usize, null), rwlockSequenceAddress(std.math.maxInt(usize)));
+}
 
 pub fn psynchMutexWakeArguments(address: usize, flags: u32, generation: u32) [6]usize {
     const owner: u32 = if ((flags >> 6) & 7 == 1) 0x100 else 0;
@@ -791,6 +883,8 @@ pub const TraceState = struct {
     ulock: ?enum { wait, wake } = null,
     ulock_no_errno: bool = false,
     psynch_mutex_wait: ?PsynchMutexTicket = null,
+    psynch_rw_wait: ?PsynchRwTicket = null,
+    return_plain_value: bool = false,
     psynch_cond: ?union(enum) { signal, wait, unlock: [6]usize } = null,
     private_cond_wait: ?struct { address: usize, slot: usize } = null,
     workloop_wait: ?struct { id: u64, event: DarwinEventQos, receipt: usize } = null,
@@ -2363,7 +2457,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (restore_entry_x0) regs.x[0] = info.data[1];
                 // XNU reads the arm64 trap number as a 32-bit int. libSystem uses w16 and
                 // raw callers may use x16, so both forms must give the same number.
-                const number: usize = if (arm) @bitCast(@as(isize, @as(i32, @bitCast(@as(u32, @truncate(regs.x[16])))))) else regs.orig_rax;
+                const trap_number: usize = if (arm) @bitCast(@as(isize, @as(i32, @bitCast(@as(u32, @truncate(regs.x[16])))))) else regs.orig_rax;
+                const redirect = redirectCall(trap_number, syscallArguments(regs), if (trap_number == bsdNumber(0) or trap_number == bsdNumber(484)) seventhArgument(stopped_pid, regs) else 0);
+                const number = if (redirect) |call| call.number else trap_number;
                 if (arm and (number == machNumber(47) or number == bsdNumber(305) or number == bsdNumber(374) or number == bsdNumber(375)) and !argument_stop) {
                     // The normal entry stop hides x7. A seccomp event after
                     // entry exposes the original register before dispatch.
@@ -2413,6 +2509,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 state.ulock = null;
                 state.ulock_no_errno = false;
                 state.psynch_mutex_wait = null;
+                state.psynch_rw_wait = null;
+                state.return_plain_value = false;
                 state.darwin_errno_override = null;
                 state.suspend_mask = null;
                 state.return_socket_address = null;
@@ -2424,6 +2522,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 state.return_event_queue = false;
                 state.duplicate_descriptor = null;
                 state.translate_mapping = false;
+                if (redirect) |call| setArguments(&regs, call.args);
                 if (arm and number == platform_syscall and regs.x[3] == 2) {
                     var base = regs.x[0];
                     var iov: std.posix.iovec = .{ .base = @ptrCast(&base), .len = @sizeOf(usize) };
@@ -2519,7 +2618,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     state.emulated_result = if (isMachTrap(number)) 4 else syscallError(.NOSYS); // KERN_INVALID_ARGUMENT
                 }
                 if (arm) {
-                    if (restore_entry_x0 or state.restore_args != null or state.vm_allocate != null) writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    if (restore_entry_x0 or redirect != null or state.restore_args != null or state.vm_allocate != null) writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     // AArch64 snapshots the syscall number separately from x8.
                     var nr = host_number;
                     var iov: std.posix.iovec = .{ .base = @ptrCast(&nr), .len = @sizeOf(i32) };

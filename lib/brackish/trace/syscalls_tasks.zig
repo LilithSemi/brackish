@@ -322,6 +322,111 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             host_number.* = @backingInt(linux.SYS.futex);
         },
         bsdNumber(312) => state.emulated_result = 0, // No separately queued preposts.
+        bsdNumber(306), bsdNumber(307) => psynch_rw_wait: {
+            const sequence = trace.rwlockSequenceAddress(args[0]);
+            var words: [2]u32 = undefined;
+            if (args[0] == 0 or sequence == null or !readGuest(stopped_pid, sequence.?, std.mem.asBytes(&words))) {
+                state.emulated_result = syscallError(.FAULT);
+                break :psynch_rw_wait;
+            }
+            const waiting: trace.PsynchRwTicket = .{
+                .number = number,
+                .ticket = @as(u32, @truncate(args[1])) & trace.PsynchRwTicket.count_mask,
+                .exclusive = number == bsdNumber(307),
+            };
+            if (waiting.grant(words[0], words[1])) |value| {
+                state.emulated_result = value;
+                break :psynch_rw_wait;
+            }
+            const shared = @as(u32, @truncate(args[4])) & 0x10 != 0;
+            const op: u32 = @bitCast(linux.FUTEX_OP{ .cmd = .WAIT, .private = !shared });
+            state.psynch_rw_wait = waiting;
+            setArguments(regs, .{ sequence.?, op, words[0], 0, 0, 0 });
+            state.restore_args = args;
+            host_number.* = @backingInt(linux.SYS.futex);
+        },
+        bsdNumber(308) => psynch_rw_unlock: {
+            const sequence = trace.rwlockSequenceAddress(args[0]);
+            if (args[0] == 0 or sequence == null) {
+                state.emulated_result = syscallError(.FAULT);
+                break :psynch_rw_unlock;
+            }
+            const shared = @as(u32, @truncate(args[4])) & 0x10 != 0;
+            const op: u32 = @bitCast(linux.FUTEX_OP{ .cmd = .WAKE, .private = !shared });
+            setArguments(regs, .{ sequence.?, op, std.math.maxInt(i32), 0, 0, 0 });
+            state.psynch_cond = .signal; // The woken count is not a Darwin result.
+            state.restore_args = args;
+            host_number.* = @backingInt(linux.SYS.futex);
+        },
+        bsdNumber(50), bsdNumber(177), bsdNumber(179), bsdNumber(322), bsdNumber(332) => state.emulated_result = 0,
+        // The groups of the process stay as they are.
+        bsdNumber(80), bsdNumber(243), bsdNumber(167), bsdNumber(440), bsdNumber(483) => state.emulated_result = syscallError(.PERM),
+        bsdNumber(126), bsdNumber(127) => host_number.* = if (number == bsdNumber(126)) @backingInt(linux.SYS.setreuid) else @backingInt(linux.SYS.setregid),
+        bsdNumber(89) => {
+            var limit: linux.rlimit = undefined;
+            const result = linux.prlimit(stopped_pid, .NOFILE, null, &limit);
+            state.emulated_result = if (linux.errno(result) == .SUCCESS)
+                @intCast(@min(limit.cur, std.math.maxInt(i32)))
+            else
+                @bitCast(result);
+        },
+        bsdNumber(96), bsdNumber(100) => priority: {
+            const which: u32 = @truncate(args[0]);
+            if (which > 2) {
+                state.emulated_result = 0; // The background policies are hints.
+                break :priority;
+            }
+            const target = priorityTarget(processes, task_state, stopped_pid, which, @truncate(args[1])) orelse {
+                state.emulated_result = syscallError(.SRCH);
+                break :priority;
+            };
+            if (number == bsdNumber(96)) {
+                const value: i32 = @bitCast(@as(u32, @truncate(args[2])));
+                const result = linux.syscall3(.setpriority, which, target, @bitCast(@as(isize, value)));
+                state.emulated_result = if (linux.errno(result) == .SUCCESS) 0 else @bitCast(result);
+                break :priority;
+            }
+            // The Linux call answers 20 minus the nice value.
+            const result = linux.syscall2(.getpriority, which, target);
+            if (linux.errno(result) == .SUCCESS) {
+                state.emulated_result = 20 - @as(isize, @intCast(result));
+                state.return_plain_value = true;
+            } else state.emulated_result = @bitCast(result);
+        },
+        bsdNumber(142) => {
+            const uuid = hostUuid();
+            state.emulated_result = if (writeGuest(stopped_pid, args[0], &uuid)) 0 else syscallError(.FAULT);
+        },
+        // No code signing state exists, so a status buffer reads back as zeros.
+        bsdNumber(169), bsdNumber(170) => {
+            const zeros: [256]u8 = @splat(0);
+            state.emulated_result = if (args[2] == 0 or args[3] == 0 or writeGuest(stopped_pid, args[2], zeros[0..@min(args[3], zeros.len)]))
+                0
+            else
+                syscallError(.FAULT);
+        },
+        // A sigreturn without a context only changes the alternate stack mark.
+        bsdNumber(184) => state.emulated_result = if (args[0] == 0) 0 else syscallError(.INVAL),
+        bsdNumber(520), bsdNumber(521) => abort_payload: {
+            const terminate = number == bsdNumber(520);
+            const first: usize = @intFromBool(terminate);
+            const caller = state.thread_group orelse stopped_pid;
+            if (terminate) {
+                const target: linux.pid_t = @bitCast(@as(u32, @truncate(args[0])));
+                if (target != (task_state.namespace_pid orelse caller)) {
+                    state.emulated_result = if (resolveGuestPid(processes, task_state, @intCast(@max(target, 0)))) |host_target|
+                        guestKillProcess(processes, if (starts_launchd) main_pid else session, caller, host_target, 9, task_state.guest_sandbox)
+                    else
+                        syscallError(.SRCH);
+                    break :abort_payload;
+                }
+            }
+            var reason_buffer: [200:0]u8 = undefined;
+            const reason = readGuestPath(stopped_pid, args[4 + first], &reason_buffer) catch "";
+            kernel_log.print("brackish: the program aborted (namespace {d}, code 0x{x}): {s}\n", .{ args[first], args[1 + first], reason });
+            setArguments(regs, .{ 134, 0, 0, 0, 0, 0 });
+            host_number.* = @backingInt(linux.SYS.exit_group);
+        },
         bsdNumber(515), bsdNumber(516), bsdNumber(544) => ulock_call: {
             const waking = number == bsdNumber(516);
             const operation: u32 = @truncate(args[0]);
@@ -543,7 +648,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             else
                 syscallError(.FAULT);
         },
-        bsdNumber(539) => {
+        bsdNumber(538), bsdNumber(539) => {
             const target = resolveGuestPid(processes, task_state, @as(u32, @truncate(args[1]))) orelse 0;
             const valid = args[0] == mach.task_port and guest_process.contains(session, target);
             const port = if (valid) mach.task_read_prefix | @as(u32, @intCast(target)) else 0;
@@ -1092,4 +1197,52 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         else => return null,
     }
     return .proceed;
+}
+
+fn priorityTarget(processes: *const trace.TraceProcesses, task_state: *const trace.TraceState, pid: linux.pid_t, which: u32, who: u32) ?usize {
+    if (who != 0) {
+        if (which != 0) return who;
+        return @intCast(resolveGuestPid(processes, task_state, who) orelse return null);
+    }
+    return switch (which) {
+        0 => @intCast(pid),
+        1 => blk: {
+            const group = linux.getpgid(pid);
+            break :blk if (linux.errno(group) == .SUCCESS) group else null;
+        },
+        else => linux.geteuid(),
+    };
+}
+
+/// Return the machine identifier as 16 bytes. A missing or short identifier
+/// keeps a fixed filler for the bytes that are not present.
+pub fn hostUuid() [16]u8 {
+    var text: [64]u8 = @splat(0);
+    const opened = linux.open("/etc/machine-id", .{}, 0);
+    var length: usize = 0;
+    if (linux.errno(opened) == .SUCCESS) {
+        const fd: linux.fd_t = @intCast(opened);
+        const count = linux.read(fd, &text, text.len - 1);
+        if (linux.errno(count) == .SUCCESS) length = count;
+        _ = linux.close(fd);
+    }
+    return uuidFromMachineId(text[0..length]);
+}
+
+fn uuidFromMachineId(text: []const u8) [16]u8 {
+    var uuid: [16]u8 = undefined;
+    for (&uuid, 0..) |*byte, index| {
+        byte.* = if (text.len >= 2 * index + 2)
+            std.fmt.parseInt(u8, text[2 * index ..][0..2], 16) catch @intCast(0x10 + index)
+        else
+            @intCast(0x10 + index);
+    }
+    return uuid;
+}
+
+test "machine identifier maps to uuid bytes" {
+    const uuid = uuidFromMachineId("00ff7a1c");
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0xff, 0x7a, 0x1c, 0x14, 0x15 }, uuid[0..6]);
+    try std.testing.expectEqual(@as(u8, 0x1f), uuid[15]);
+    try std.testing.expectEqual(@as(u8, 0x10), uuidFromMachineId("zz")[0]);
 }
