@@ -740,7 +740,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             if (std.mem.eql(u8, name, "Sandbox")) {
                 state.emulated_result = switch (args[1]) {
                     0 => installGuestSandbox(stopped_pid, state.thread_group orelse stopped_pid, args[2], next_sandbox_id, &task_state.guest_sandbox, profiles.allocator(), kernel_log),
-                    2 => checkGuestSandbox(processes, stopped_pid, state.thread_group orelse stopped_pid, args[2]),
+                    2 => checkGuestSandbox(processes, stopped_pid, state.thread_group orelse stopped_pid, task_state, args[2]),
                     else => syscallError(.NOSYS),
                 };
                 break :mac_syscall;

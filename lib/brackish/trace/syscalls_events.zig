@@ -830,6 +830,23 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 state.emulated_result = result;
                 break :address_socket;
             }
+            if (binding and filesystem_policy != null) if (state.pending_socket_bind) |pending| {
+                const leaf = std.Io.Dir.path.basename(std.mem.sliceTo(&pending.alias, 0));
+                const parent: filesystem.PinnedPath = .{ .fd = pending.directory };
+                if (!parent.permitsChild(root_fd, leaf, sandbox_profile.file_write_create, filesystem_policy)) {
+                    state.emulated_result = syscallError(.PERM);
+                    break :address_socket;
+                }
+            };
+            // A profile without a network rule for the path leaves the file policy to decide.
+            if (!binding and network_policy == null and filesystem_policy != null) if (state.socket_path_fd) |target| {
+                const pinned: filesystem.PinnedPath = .{ .fd = target };
+                if (!pinned.permits(root_fd, sandbox_profile.file_read_metadata, filesystem_policy)) {
+                    state.emulated_result = syscallError(.PERM);
+                    kernel_log.print("Seatbelt: pid {d} connect denied by file policy\n", .{state.thread_group orelse stopped_pid});
+                    break :address_socket;
+                }
+            };
             if (network_policy) |profile| {
                 state.emulated_result = syscallError(.PERM);
                 const target = state.socket_path_fd orelse break :address_socket;

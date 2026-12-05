@@ -55,6 +55,8 @@ pub const Subject = union(enum) {
     signal: struct { self: bool, same_sandbox: bool },
     mach_service: struct { name: []const u8, local: bool },
     xpc_service: []const u8,
+    // A Mach lookup made by libxpc. The service is null when the name is another process's instance.
+    xpc_lookup: struct { name: []const u8, service: ?[]const u8 },
     iokit_connection: []const u8,
 
     fn pathName(self: Subject) ?[]const u8 {
@@ -154,6 +156,14 @@ pub const Profile = struct {
         return false;
     }
 
+    pub fn hasXpcRules(self: Profile) bool {
+        for (0..self.ruleCount()) |index| {
+            const filter = self.rule(index).filter;
+            if (filter == .xpc_service_name or filter == .xpc_service_regex) return true;
+        }
+        return false;
+    }
+
     fn decodeRule(self: Profile, index: usize) error{InvalidProfile}!Rule {
         const bytes = self.rules[index * rule_size ..][0..rule_size];
         const operations = word(bytes, 0);
@@ -215,11 +225,9 @@ fn matches(rule_entry: Rule, subject: Subject) RegexError!bool {
         .udp_localhost => subject == .ip and subject.ip.protocol == 17 and subject.ip.loopback,
         .signal_self => subject == .signal and subject.signal.self,
         .signal_same_sandbox => subject == .signal and subject.signal.same_sandbox,
-        .mach_global_name, .mach_local_name => subject == .mach_service and
-            subject.mach_service.local == (rule_entry.filter == .mach_local_name) and
-            std.mem.eql(u8, subject.mach_service.name, pattern),
-        .xpc_service_name => subject == .xpc_service and std.mem.eql(u8, subject.xpc_service, pattern),
-        .xpc_service_regex => subject == .xpc_service and try regexMatches(pattern, subject.xpc_service),
+        .mach_global_name, .mach_local_name => machName(subject, rule_entry.filter == .mach_local_name, pattern),
+        .xpc_service_name => if (xpcService(subject)) |service| std.mem.eql(u8, service, pattern) else false,
+        .xpc_service_regex => if (xpcService(subject)) |service| try regexMatches(pattern, service) else false,
         .iokit_connection => subject == .iokit_connection and std.mem.eql(u8, subject.iokit_connection, pattern),
         .regex => if (subject.pathName()) |path| try regexMatches(pattern, path) else false,
     };
@@ -384,6 +392,31 @@ fn regexClassMatches(class: []const u8, byte: u8, budget: *usize) error{RegexBud
         }
     }
     return negated;
+}
+
+fn machName(subject: Subject, local: bool, pattern: []const u8) bool {
+    return switch (subject) {
+        .mach_service => |service| service.local == local and std.mem.eql(u8, service.name, pattern),
+        .xpc_lookup => |lookup| !local and std.mem.eql(u8, lookup.name, pattern),
+        else => false,
+    };
+}
+
+fn xpcService(subject: Subject) ?[]const u8 {
+    return switch (subject) {
+        .xpc_service => |service| service,
+        .xpc_lookup => |lookup| lookup.service,
+        else => null,
+    };
+}
+
+/// The XPC service a Mach name stands for. The instance of a bundle service is named
+/// `<service>.xpc.<pid>` and belongs to its own process only. Returns null for another process's instance.
+pub fn xpcServiceOf(name: []const u8, own_pid: i64) ?[]const u8 {
+    const marker = std.mem.indexOf(u8, name, ".xpc.") orelse return name;
+    if (marker == 0) return name;
+    const pid = std.fmt.parseInt(i64, name[marker + 5 ..], 10) catch return null;
+    return if (pid == own_pid) name[0..marker] else null;
 }
 
 fn withinSubpath(path: []const u8, parent: []const u8) bool {
@@ -579,4 +612,30 @@ test "compiled exec profiles retain default action and path rules" {
     try std.testing.expect(try profile.permits(file_read_data, .{ .path = literal }));
     try std.testing.expect(!try profile.permits(file_read_data, .{ .path = "/denied" }));
     try std.testing.expectError(error.InvalidProfile, ExecProfile.decode(encoded[1..], &storage));
+}
+
+test "an XPC lookup matches service rules and global name rules, and only its own bundle instance" {
+    try std.testing.expectEqualStrings("org.example.svc", xpcServiceOf("org.example.svc", 7).?);
+    try std.testing.expectEqualStrings("org.example.svc", xpcServiceOf("org.example.svc.xpc.7", 7).?);
+    try std.testing.expect(xpcServiceOf("org.example.svc.xpc.8", 7) == null);
+    try std.testing.expect(xpcServiceOf("org.example.svc.xpc.x", 7) == null);
+    const name = "org.example.svc";
+    var bytes: [header_size + rule_size + name.len + 1]u8 = @splat(0);
+    std.mem.writeInt(u32, bytes[0..4], magic, .little);
+    bytes[4] = mach_lookup_version;
+    bytes[8] = @backingInt(Action.deny);
+    bytes[12] = 1;
+    bytes[16] = name.len + 1;
+    std.mem.writeInt(u32, bytes[24..28], mach_lookup_operation, .little);
+    bytes[29] = @backingInt(Filter.xpc_service_name);
+    bytes[36] = name.len;
+    @memcpy(bytes[40..][0..name.len], name);
+    const profile = try Profile.parse(&bytes);
+    try std.testing.expect(try profile.permits(mach_lookup_operation, .{ .xpc_lookup = .{ .name = name, .service = name } }));
+    try std.testing.expect(!try profile.permits(mach_lookup_operation, .{ .xpc_lookup = .{ .name = name, .service = null } }));
+    try std.testing.expect(!try profile.permits(mach_lookup_operation, .{ .mach_service = .{ .name = name, .local = false } }));
+    bytes[29] = @backingInt(Filter.mach_global_name);
+    const global = try Profile.parse(&bytes);
+    try std.testing.expect(try global.permits(mach_lookup_operation, .{ .xpc_lookup = .{ .name = name, .service = name } }));
+    try std.testing.expect(!try global.permits(mach_lookup_operation, .{ .xpc_lookup = .{ .name = "other", .service = "other" } }));
 }

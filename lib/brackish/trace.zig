@@ -933,6 +933,8 @@ pub const TraceState = struct {
     host_exec: bool = false,
     writing_kernel_log: bool = false,
     job_client: ?linux.fd_t = null,
+    /// The descriptor listener of a task that a job started. Other tasks use the main one.
+    descriptor_listener: ?linux.fd_t = null,
     loader_exec: ?union(enum) {
         starting,
         waiting: memory_backing.Rendezvous,
@@ -1692,7 +1694,17 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             }
             if (state.thread_group == null) removeBootstrapServices(&bootstrap, allocator, stopped_pid);
             const job_client = state.job_client;
+            const exiting_listener = state.descriptor_listener;
             _ = processes.remove(stopped_pid);
+            if (exiting_listener) |listener| {
+                // Forked children share the listener until the last one exits.
+                var shared = false;
+                var others = processes.valueIterator();
+                while (others.next()) |other| {
+                    if (other.descriptor_listener == listener) shared = true;
+                }
+                if (!shared) _ = linux.close(listener);
+            }
             deliverPortNotifications(&processes, mach_wake_words);
             if (job_client) |fd| {
                 defer _ = linux.close(fd);
@@ -2045,6 +2057,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     .working_directory = entry.cwd,
                     .executable_identity = entry.identity,
                     .guest_sandbox = state.guest_sandbox,
+                    .descriptor_listener = state.descriptor_listener,
                     .scratch_slot = state.scratch_slot,
                     .next_local_port = state.next_local_port,
                     .bootstrap_port = state.bootstrap_port,
@@ -2337,7 +2350,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             .config_pid = &config_pid,
             .notify_pid = &notify_pid,
             .configd_identity = configd_identity,
-            .descriptor_listener = descriptor_listener,
+            .descriptor_listener = task_state.descriptor_listener orelse descriptor_listener,
             .gpu_devices = gpu_devices,
             .kernel_identity = &kernel_identity,
             .wake_words = wake_words,
@@ -2648,7 +2661,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             else => return error.UnexpectedSyscallStop,
         }
         request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-        if (descriptor_listener) |listener| {
+        if (task_state.descriptor_listener orelse descriptor_listener) |listener| {
             if (open_descriptor) |fd| try descriptor_notification.complete(listener, stopped_pid, open_cookie, fd, open_cloexec, &kernel_log);
         }
     }

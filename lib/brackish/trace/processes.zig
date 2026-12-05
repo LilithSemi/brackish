@@ -6,6 +6,7 @@ const linux = std.os.linux;
 const JobChannel = @import("../JobChannel.zig");
 const ptrace = linux.PTRACE;
 const arm = builtin.cpu.arch == .aarch64;
+const descriptor_notification = @import("../descriptor_notification.zig");
 const filesystem = @import("../filesystem.zig");
 const Framebuffer = @import("../Framebuffer.zig");
 const guest_process = @import("../process.zig");
@@ -58,6 +59,7 @@ pub const GuestSandbox = struct {
     exec_path_policy: ?sandbox_profile.Profile = null,
     socket_policy: ?sandbox_profile.Profile = null,
     iokit_policy: ?sandbox_profile.Profile = null,
+    mach_policy: ?sandbox_profile.Profile = null,
 
     pub fn execMask(self: GuestSandbox) u8 {
         return 4 | self.network_denials | (@as(u8, @intFromBool(self.mach_lookup_denied)) << 5) | @as(u8, @intFromBool(self.allowed[0])) |
@@ -72,7 +74,6 @@ pub const GuestSandbox = struct {
             var buffer: [sandbox_profile.ExecProfile.max_bytes]u8 = undefined;
             const bytes = try sandbox_profile.ExecProfile.decode(profile_wire, &buffer);
             const profile = try sandbox_profile.Profile.parse(bytes);
-            if (!needsOnlyMetadataChecks(profile) and mask & 24 != 24) return error.InvalidProfile;
             if (profile.hasFilteredRules(sandbox_profile.network_outbound) and mask & 8 == 0) return error.InvalidProfile;
             if (profile.hasFilteredRules(sandbox_profile.network_inbound) and mask & 16 == 0) return error.InvalidProfile;
             break :blk try sandbox_profile.Profile.parse(try storage.dupe(u8, bytes));
@@ -88,6 +89,7 @@ pub const GuestSandbox = struct {
             .filesystem_policy = if (retained) |profile| if (profile.allowsUnconditionally(sandbox_profile.file_operations)) null else profile else null,
             .exec_path_policy = if (retained) |profile| if (profile.hasFilteredRules(sandbox_profile.process_exec)) profile else null else null,
             .iokit_policy = retained,
+            .mach_policy = if (retained) |profile| if (profile.hasXpcRules()) profile else null else null,
             .socket_policy = if (retained) |profile| if (profile.hasFilteredRules(sandbox_profile.network_outbound | sandbox_profile.network_inbound)) profile else null else null,
         };
     }
@@ -167,7 +169,7 @@ pub fn installGuestSandbox(pid: linux.pid_t, process_pid: linux.pid_t, args_addr
                 (entry.filter == .unix_literal or entry.filter == .literal);
             const filtered_ip = switch (entry.filter) {
                 .tcp, .tcp_localhost, .udp, .udp_localhost => true,
-                .ip, .ip_localhost => profile.version >= sandbox_profile.transport_version,
+                .ip, .ip_localhost => true,
                 else => false,
             };
             if (entry.filter != .any and !exact_outbound and !filtered_ip) {
@@ -194,10 +196,9 @@ pub fn installGuestSandbox(pid: linux.pid_t, process_pid: linux.pid_t, args_addr
             if (!filtered_exec) exec_allowed = entry.action == .allow;
         }
     }
-    if (filtered_outbound and network_denials & 8 == 0)
-        return rejectGuestSandbox(log, .NOSYS, "filtered outbound rules require a default outbound denial");
-    if (filtered_inbound and network_denials & 16 == 0)
-        return rejectGuestSandbox(log, .NOSYS, "filtered inbound rules require a default inbound denial");
+    // Address rules are evaluated only for sockets that the denial flags cover.
+    if (filtered_outbound) network_denials |= 8;
+    if (filtered_inbound) network_denials |= 16;
     if (filtered_exec) exec_allowed = true;
     var policy: GuestSandbox = .{ .id = next_id.*, .allowed = undefined, .exec_allowed = exec_allowed, .network_denials = network_denials, .mach_lookup_denied = mach_lookup_denied, .named_mach = named_mach };
     for ([_]bool{ false, true }) |self_target| {
@@ -210,11 +211,8 @@ pub fn installGuestSandbox(pid: linux.pid_t, process_pid: linux.pid_t, args_addr
     // Allow this only when it cannot turn a denial into permission.
     if (exec_allowed and policy.allowed[0] and !policy.allowed[2])
         return rejectGuestSandbox(log, .NOSYS, "signal rules cannot be preserved across guest exec");
-    // A content profile uses the descriptor listener in the next launcher.
-    // Require network denial while Unix socket paths lack filesystem checks.
-    if (!needsOnlyMetadataChecks(profile) and (!exec_allowed or network_denials != 24))
-        return rejectGuestSandbox(log, .NOSYS, "filesystem rules require exec support and full network denial");
-    if (restricted_files or filtered_exec or filtered_outbound or filtered_inbound or profile.version >= sandbox_profile.iokit_open_version) {
+    const xpc_rules = profile.hasXpcRules();
+    if (restricted_files or filtered_exec or filtered_outbound or filtered_inbound or xpc_rules or profile.version >= sandbox_profile.iokit_open_version) {
         if (exec_allowed and bytes.len > sandbox_profile.ExecProfile.max_bytes)
             return rejectGuestSandbox(log, .NOSYS, "profile exceeds the guest exec handoff limit");
         const retained = profile_storage.dupe(u8, bytes) catch
@@ -224,6 +222,7 @@ pub fn installGuestSandbox(pid: linux.pid_t, process_pid: linux.pid_t, args_addr
         if (restricted_files) policy.filesystem_policy = stored_profile;
         if (filtered_exec) policy.exec_path_policy = stored_profile;
         if (filtered_outbound or filtered_inbound) policy.socket_policy = stored_profile;
+        if (xpc_rules) policy.mach_policy = stored_profile;
     }
     const following_id = std.math.add(u64, next_id.*, 1) catch
         return rejectGuestSandbox(log, .NOSPC, "sandbox IDs exhausted");
@@ -242,11 +241,12 @@ pub fn installGuestSandbox(pid: linux.pid_t, process_pid: linux.pid_t, args_addr
     return 0;
 }
 
-pub fn checkGuestSandbox(processes: *const TraceProcesses, tid: linux.pid_t, caller: linux.pid_t, address: usize) isize {
+pub fn checkGuestSandbox(processes: *const TraceProcesses, tid: linux.pid_t, caller: linux.pid_t, asker: *const TraceState, address: usize) isize {
     var args: [6]usize = undefined;
     if (!readGuest(tid, address, std.mem.asBytes(&args))) return syscallError(.FAULT);
     const pid = std.math.cast(linux.pid_t, args[1]) orelse return syscallError(.INVAL);
-    const target = processes.getPtr(if (pid == 0) caller else pid);
+    const host_pid = if (pid == 0) caller else resolveGuestPid(processes, asker, args[1]);
+    const target = if (host_pid) |host| processes.getPtr(host) else null;
     const policy = if (target) |task| task.guest_sandbox else null;
     var answer: u64 = 0;
     if (args[5] & 0x80000000 == 0) {
@@ -255,16 +255,26 @@ pub fn checkGuestSandbox(processes: *const TraceProcesses, tid: linux.pid_t, cal
         } else {
             var operation_buffer: [64]u8 = undefined;
             const operation = readGuestPath(tid, args[2], &operation_buffer) catch return syscallError(.INVAL);
-            if (std.mem.eql(u8, operation, "mach-lookup") and (args[3] == 2 or args[3] == 3)) {
+            const xpc_lookup = args[3] == xpc_check_type;
+            if (std.mem.eql(u8, operation, "mach-lookup") and (args[3] == 2 or args[3] == 3 or xpc_lookup)) {
                 var name_buffer: [128]u8 = undefined;
                 const name = readGuestPath(tid, args[4], &name_buffer) catch return syscallError(.INVAL);
-                if (policy) |*sandbox| {
-                    answer = @intFromBool(sandbox.named_mach.denies(name, args[3] == 3, sandbox.mach_lookup_denied));
-                }
+                if (policy) |*sandbox| answer = @intFromBool(machLookupDenied(sandbox, name, args[3] == 3, xpc_lookup, asker.namespace_pid orelse caller));
             }
         }
     }
     return if (writeGuest(tid, args[0], std.mem.asBytes(&answer))) 0 else syscallError(.FAULT);
+}
+
+const xpc_check_type = 12;
+
+fn machLookupDenied(sandbox: *const GuestSandbox, name: []const u8, local: bool, xpc_lookup: bool, asker_pid: linux.pid_t) bool {
+    const profile = sandbox.mach_policy orelse return sandbox.named_mach.denies(name, local, sandbox.mach_lookup_denied);
+    const subject: sandbox_profile.Subject = if (xpc_lookup)
+        .{ .xpc_lookup = .{ .name = name, .service = sandbox_profile.xpcServiceOf(name, asker_pid) } }
+    else
+        .{ .mach_service = .{ .name = name, .local = local } };
+    return !(profile.permits(sandbox_profile.mach_lookup_operation, subject) catch false);
 }
 
 pub fn sandboxAllowsSignal(processes: *const TraceProcesses, policy: ?GuestSandbox, caller: linux.pid_t, target: linux.pid_t) bool {
@@ -1006,16 +1016,19 @@ pub fn startGuestService(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.
     var log: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&log, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return null;
     defer _ = linux.close(log[1]);
-    const pid = startTracedLoader(root, session, wake_fd, argv[0 .. 1 + arguments.len], .{ null, log[1], log[1] }, null, null, &.{}, null, false) catch {
+    const loader = startTracedLoader(root, session, wake_fd, argv[0 .. 1 + arguments.len], .{ null, log[1], log[1] }, null, null, &.{}, null, false) catch {
         _ = linux.close(log[0]);
         return null;
     };
-    return .{ .pid = pid, .log = log[0], .name = name };
+    if (loader.listener) |fd| _ = linux.close(fd);
+    return .{ .pid = loader.pid, .log = log[0], .name = name };
 }
 
 /// Start a native loader stopped under this tracer. The caller registers the
 /// task before continuing the trace loop, so it shares the Mach registry.
-fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t, arguments: []const [*:0]const u8, stdio: [3]?linux.fd_t, close_in_child: ?linux.fd_t, term_env: ?[*:0]const u8, display_env: []const [*:0]const u8, wayland: ?linux.fd_t, desktop: bool) !linux.pid_t {
+const TracedLoader = struct { pid: linux.pid_t, listener: ?linux.fd_t };
+
+fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t, arguments: []const [*:0]const u8, stdio: [3]?linux.fd_t, close_in_child: ?linux.fd_t, term_env: ?[*:0]const u8, display_env: []const [*:0]const u8, wayland: ?linux.fd_t, desktop: bool) !TracedLoader {
     var root_buffer: [16]u8 = undefined;
     var session_buffer: [16]u8 = undefined;
     const root_arg = try std.fmt.bufPrintSentinel(&root_buffer, "{d}", .{root}, 0);
@@ -1047,6 +1060,10 @@ fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t
     }
     var gate: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&gate, .{ .CLOEXEC = true })) != .SUCCESS) return error.GuestStartupFailed;
+    var listener_channel: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &listener_channel)) != .SUCCESS) return error.GuestStartupFailed;
+    defer _ = linux.close(listener_channel[0]);
+    defer _ = linux.close(listener_channel[1]);
     const child = linux.fork();
     if (child == 0) {
         _ = linux.close(gate[1]);
@@ -1092,6 +1109,8 @@ fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t
         _ = linux.close(gate[0]);
         if (ready != 0 or linux.errno(linux.fcntl(root, linux.F.SETFD, 0)) != .SUCCESS) linux.exit(125);
         if (arm and !installArmArgumentFilter()) linux.exit(125);
+        _ = linux.close(listener_channel[0]);
+        if (!descriptor_notification.announceListener(listener_channel[1])) linux.exit(125);
         _ = linux.execve("/proc/self/exe", @ptrCast(&argv), &.{null});
         linux.exit(125);
     }
@@ -1107,7 +1126,13 @@ fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t
         killAndReap(pid);
         return err;
     };
-    return pid;
+    _ = linux.close(listener_channel[1]);
+    listener_channel[1] = -1;
+    const listener = descriptor_notification.takeListener(listener_channel[0]) catch |err| {
+        killAndReap(pid);
+        return err;
+    };
+    return .{ .pid = pid, .listener = listener };
 }
 
 pub const DesktopJob = struct {
@@ -1256,7 +1281,8 @@ fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wak
         }
     }
     const wayland = if (x11 == null and job.files().len >= 5) fds[4] else null;
-    const pid = try startTracedLoader(root, session, wake, arguments, .{ fds[0], fds[1], fds[2] }, fds[3], term_env, display_entries[0..display_count], wayland, display != null);
+    const loader = try startTracedLoader(root, session, wake, arguments, .{ fds[0], fds[1], fds[2] }, fds[3], term_env, display_entries[0..display_count], wayland, display != null);
+    const pid = loader.pid;
     if (display) |value| desktop.* = .{ .pid = pid, .display = value };
     generation.* = next_generation;
     processes.putAssumeCapacity(pid, .{
@@ -1265,6 +1291,7 @@ fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wak
         .task_generation = next_generation,
         .namespace_pid = guest_process.nestedPid(pid),
         .job_client = fds[3],
+        .descriptor_listener = loader.listener,
     });
 }
 

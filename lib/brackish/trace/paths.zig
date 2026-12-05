@@ -379,8 +379,6 @@ pub fn mutateGuestPathAt(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, di
 }
 
 pub fn mutateGuestPath(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, source: usize, mutation: PathMutation, profile: ?sandbox_profile.Profile) isize {
-    // Moving an ancestor can change the names of protected descendants.
-    if (profile != null and mutation == .rename) return syscallError(.OPNOTSUPP);
     var from_buffer: [linux.PATH_MAX]u8 = undefined;
     const from = resolveGuestPath(pid, source, cwd, &from_buffer) catch |err|
         return syscallError(if (err == error.Fault) .FAULT else .NAMETOOLONG);
@@ -410,6 +408,14 @@ pub fn mutateGuestPath(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, sour
     if (!from_dir.permitsChild(root, from_file, from_operations, profile))
         return syscallError(.PERM);
     const from_name: [*:0]const u8 = from.ptr + (@intFromPtr(from_file.ptr) - @intFromPtr(from.ptr));
+    if (profile != null and mutation == .rename) {
+        // Moving a directory can change the names of protected descendants.
+        var info: filesystem.Stat64 = undefined;
+        const status = info.read(from_fd, from_name, linux.AT.SYMLINK_NOFOLLOW);
+        if (linux.errno(status) != .SUCCESS) return @bitCast(status);
+        if (info.mode & linux.S.IFMT == linux.S.IFDIR or mutation.rename.flags.EXCHANGE)
+            return syscallError(.OPNOTSUPP);
+    }
     switch (mutation) {
         .mkdir => |mode| return @bitCast(linux.mkdirat(from_fd, from_name, mode)),
         .mkfifo => |mode| return @bitCast(linux.mknodat(from_fd, from_name, linux.S.IFIFO | mode, 0)),
