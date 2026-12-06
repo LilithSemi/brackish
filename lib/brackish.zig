@@ -20,6 +20,8 @@ test {
     _ = Framebuffer;
     _ = X11;
     _ = @import("brackish/tests.zig");
+    _ = @import("brackish/ArmSha256.zig");
+    _ = @import("brackish/CodeSignature.zig");
     _ = @import("brackish/startup.zig");
     _ = @import("brackish/ArmEmulation.zig");
     _ = @import("brackish/trace.zig");

@@ -286,9 +286,21 @@ pub fn translatedArmInstruction(instruction: u32) ?u32 {
     return loweredPointerAuthentication(instruction);
 }
 
+/// 0 when not known yet, 1 without pointer authentication, 2 with it.
+var pointer_authentication = std.atomic.Value(u8).init(0);
+
+/// The tracer asks this for each guest instruction it translates. The
+/// auxiliary vector does not change, thus read it one time.
 pub fn hostHasPointerAuthentication() bool {
+    switch (pointer_authentication.load(.monotonic)) {
+        1 => return false,
+        2 => return true,
+        else => {},
+    }
     const paca = 1 << 30; // HWCAP_PACA
-    return linux.getauxval(std.elf.AT.HWCAP) & paca != 0;
+    const present = linux.getauxval(std.elf.AT.HWCAP) & paca != 0;
+    pointer_authentication.store(if (present) 2 else 1, .monotonic);
+    return present;
 }
 
 /// Lower pointer authentication on a CPU without it. Nothing signs, so every

@@ -61,8 +61,7 @@ fn openDepth(environment: *const Environment, path: [:0]const u8, depth: usize, 
     const bytes = try environment.readExecutableWithPolicy(path, policy);
     defer allocator.free(bytes);
     const Sha256 = std.crypto.hash.sha2.Sha256;
-    var identity: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(bytes, &identity, .{});
+    const identity: [Sha256.digest_length]u8 = @import("ArmSha256.zig").hashAny(bytes);
     if (std.mem.startsWith(u8, bytes, "#!")) {
         if (depth == 4) return error.GuestInterpreterLoop;
         const end = std.mem.indexOfScalar(u8, bytes, '\n') orelse bytes.len;

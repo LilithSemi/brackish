@@ -799,7 +799,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     }
                     const host_fd: linux.fd_t = @intCast(opened);
                     defer _ = linux.close(host_fd);
-                    const covered = code_signature.coveredLength(host_fd, signature_args[0], signature_args[1], signature_args[2]) orelse {
+                    const covered = code_signature.coveredLengthCached(host_fd, signature_args[0], signature_args[1], signature_args[2]) orelse {
                         state.emulated_result = syscallError(.PERM);
                         break :signature;
                     };
