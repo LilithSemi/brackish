@@ -48,6 +48,8 @@ pub const Request = struct {
                 std.mem.eql(u8, pair.name, "r_Data")) continue;
             if (self.operation == .copy_matching and std.mem.eql(u8, pair.name, "m_Limit")) continue;
             if (self.operation == .copy_matching and std.mem.eql(u8, pair.name, "r_Attributes")) continue;
+            // A reference to a generic password is its attribute dictionary.
+            if (self.operation == .copy_matching and std.mem.eql(u8, pair.name, "r_Ref")) continue;
             return error.UnsupportedQuery;
         }
         // PureDarwin's legacy wrapper uses this marker for its default keychain.
@@ -62,7 +64,7 @@ pub const Request = struct {
             if (!std.mem.eql(u8, try label.string(), service)) return error.UnsupportedQuery;
         }
         const return_data = try returnFlag(self.query, "r_Data");
-        const return_attributes = try returnFlag(self.query, "r_Attributes");
+        const return_attributes = try returnFlag(self.query, "r_Attributes") or try returnFlag(self.query, "r_Ref");
         const data = switch (self.operation) {
             .add => try self.query.find("v_Data") orelse return error.UnsupportedQuery,
             .update => update: {
@@ -224,4 +226,21 @@ test "generic password lookup requires one exact service and account" {
     try std.testing.expectError(error.UnsupportedQuery, request.genericPassword());
     request.query.entries = class ++ account ++ service ++ "\x30\x23\x0c\x04agrp\x0c\x1bcom.apple.puredarwin.shared" ++ data_flag;
     try std.testing.expect((try request.genericPassword()).return_data);
+}
+
+test "a reference request returns the attributes of one item" {
+    const class = "\x30\x0d\x0c\x05class\x0c\x04genp";
+    const account = "\x30\x09\x0c\x04acct\x0c\x01a";
+    const service = "\x30\x09\x0c\x04svce\x0c\x01s";
+    const reference = "\x30\x0a\x0c\x05r_Ref\x01\x01\xff";
+    const limit = "\x30\x15\x0c\x07m_Limit\x0c\x0am_LimitOne";
+    var request: Request = .{
+        .operation = .copy_matching,
+        .query = .{ .entries = class ++ account ++ service ++ reference ++ limit },
+    };
+    const query = try request.genericPassword();
+    try std.testing.expect(query.return_attributes);
+    try std.testing.expect(!query.return_data);
+    request.operation = .delete;
+    try std.testing.expectError(error.UnsupportedQuery, request.genericPassword());
 }
