@@ -546,6 +546,18 @@ pub const Statfs64 = extern struct {
         out.flags |= 0x4000; // MNT_ROOTFS
     }
 
+    /// Report a host mount below /Users or /Volumes as its own local volume.
+    pub fn setGuestVolume(out: *Statfs64, mount_point: []const u8) void {
+        out.fs_name = @splat(0);
+        out.mounted_on = @splat(0);
+        out.mounted_from = @splat(0);
+        @memcpy(out.fs_name[0.."brackish".len], "brackish");
+        const length = @min(mount_point.len, out.mounted_on.len - 1);
+        @memcpy(out.mounted_on[0..length], mount_point[0..length]);
+        @memcpy(out.mounted_from[0..length], mount_point[0..length]);
+        out.flags = (out.flags & ~@as(u32, 0x4000)) | 0x1000; // not MNT_ROOTFS, MNT_LOCAL
+    }
+
     /// Report the guest /dev directory as the devfs mount that XNU makes at boot.
     pub fn setGuestDevices(out: *Statfs64, root: linux.fd_t, fd: linux.fd_t) void {
         var devices: Stat64 = undefined;
@@ -589,6 +601,16 @@ pub const Statfs64 = extern struct {
         return 0;
     }
 };
+
+test "a guest volume keeps its own mount point" {
+    var stat: Statfs64 = std.mem.zeroes(Statfs64);
+    stat.flags = 0x4000 | 0x1000;
+    stat.setGuestVolume("/Users/ross");
+    try std.testing.expectEqualStrings("/Users/ross", std.mem.sliceTo(&stat.mounted_on, 0));
+    try std.testing.expectEqualStrings("/Users/ross", std.mem.sliceTo(&stat.mounted_from, 0));
+    try std.testing.expectEqualStrings("brackish", std.mem.sliceTo(&stat.fs_name, 0));
+    try std.testing.expectEqual(@as(u32, 0x1000), stat.flags);
+}
 
 test "nvidia node paths cover the control and GPU nodes but not modeset" {
     var stat = std.mem.zeroes(Stat64);

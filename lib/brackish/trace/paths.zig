@@ -8,6 +8,7 @@ const terminal = @import("../terminal.zig");
 const sysctl = @import("../sysctl.zig");
 const sandbox_profile = @import("../sandbox_profile.zig");
 const attrlist = @import("../attrlist.zig");
+const mounts = @import("../mounts.zig");
 const trace = @import("../trace.zig");
 const trace_gpu = @import("gpu.zig");
 const trace_guest_memory = @import("guest_memory.zig");
@@ -772,7 +773,7 @@ pub fn guestGetattrlist(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, num
         if (linux.errno(result) != .SUCCESS) return @bitCast(result);
         if (stat.mode & linux.S.IFMT == linux.S.IFSOCK) return syscallError(.INVAL);
         const needs_path = request.common & (attrlist.common.name | attrlist.common.user_access |
-            attrlist.common.parent_id | attrlist.common.parent_object_id) != 0 or request.dir & 0x2 != 0;
+            attrlist.common.parent_id | attrlist.common.parent_object_id) != 0 or request.dir & 0x2 != 0 or request.volume != 0;
         break :blk if (!needs_path)
             ""
         else
@@ -792,7 +793,28 @@ pub fn guestGetattrlist(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, num
         break :blk resolved;
     };
 
-    const extra = pathAttrExtra(root, path, nofollow and number != bsdNumber(228), request, &stat, policy);
+    var extra = pathAttrExtra(root, path, nofollow and number != bsdNumber(228), request, &stat, policy);
+    if (request.volume != 0) {
+        const opened = filesystem.PinnedPath.open(root, path, .{ .NOFOLLOW = nofollow and number != bsdNumber(228) });
+        if (linux.errno(opened) != .SUCCESS) return @bitCast(opened);
+        const object: filesystem.PinnedPath = .{ .fd = @intCast(opened) };
+        defer object.close();
+        var volume_stat: filesystem.Statfs64 = undefined;
+        if (linux.errno(volume_stat.read(object.fd)) != .SUCCESS) return syscallError(.IO);
+        nameVolume(&volume_stat, root, object.fd, path);
+        const mount_point = std.mem.sliceTo(&volume_stat.mounted_on, 0);
+        const leaf = std.Io.Dir.path.basename(mount_point);
+        const block: u64 = volume_stat.block_size;
+        extra.volume = .{
+            .size = volume_stat.blocks * block,
+            .free = volume_stat.blocks_free * block,
+            .available = volume_stat.blocks_available * block,
+            .io_block_size = @intCast(volume_stat.io_size),
+            .mount_point = mount_point,
+            .name = if (leaf.len == 0) "Macintosh HD" else leaf,
+            .mount_flags = volume_stat.flags,
+        };
+    }
     var record: [linux.PATH_MAX + 192]u8 = undefined;
     const packed_record = attrlist.encode(request, &stat, extra, .{ .pack_invalid = options & 8 != 0 }, &record) catch
         return syscallError(.RANGE);
@@ -1045,6 +1067,18 @@ pub fn guestPathconf(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, by_fd:
     };
 }
 
+/// Name the guest volume of an open file: a host mount below /Users or /Volumes, else the root.
+fn nameVolume(stat: *filesystem.Statfs64, root: linux.fd_t, fd: linux.fd_t, guest_path: []const u8) void {
+    stat.setGuestRoot();
+    const prefix = mounts.volumePrefix(guest_path) orelse return;
+    var root_stat: filesystem.Stat64 = undefined;
+    var target: filesystem.Stat64 = undefined;
+    if (linux.errno(root_stat.read(root, "", linux.AT.EMPTY_PATH)) != .SUCCESS) return;
+    if (linux.errno(target.read(fd, "", linux.AT.EMPTY_PATH)) != .SUCCESS) return;
+    if (root_stat.dev == target.dev) return;
+    stat.setGuestVolume(prefix);
+}
+
 pub fn guestFstatfs(pid: linux.pid_t, root: linux.fd_t, input: usize, out: usize) isize {
     const fd: linux.fd_t = @bitCast(@as(u32, @truncate(input)));
     const opened = openGuestDescriptor(pid, root, fd);
@@ -1054,8 +1088,8 @@ pub fn guestFstatfs(pid: linux.pid_t, root: linux.fd_t, input: usize, out: usize
     const result = stat.read(@intCast(opened));
     if (linux.errno(result) != .SUCCESS) return @bitCast(result);
     var guest_path: [linux.PATH_MAX]u8 = undefined;
-    if (filesystem.descriptorPath(pid, fd, root, &guest_path)) |_| {
-        stat.setGuestRoot();
+    if (filesystem.descriptorPath(pid, fd, root, &guest_path)) |path| {
+        nameVolume(&stat, root, @intCast(opened), path);
     } else |_| {}
     stat.setGuestDevices(root, @intCast(opened));
     return if (writeGuest(pid, out, std.mem.asBytes(&stat))) 0 else syscallError(.FAULT);
@@ -1069,7 +1103,9 @@ pub fn guestStatfs(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, input: u
     var stat: filesystem.Statfs64 = undefined;
     const result = stat.read(fd);
     if (linux.errno(result) != .SUCCESS) return @bitCast(result);
-    stat.setGuestRoot();
+    var guest_buffer: [linux.PATH_MAX]u8 = undefined;
+    const object: filesystem.PinnedPath = .{ .fd = fd };
+    if (object.guestPath(root, &guest_buffer)) |path| nameVolume(&stat, root, fd, path) else |_| stat.setGuestRoot();
     stat.setGuestDevices(root, fd);
     return if (writeGuest(pid, out, std.mem.asBytes(&stat))) 0 else syscallError(.FAULT);
 }
@@ -1217,16 +1253,60 @@ pub fn writeDirents(pid: linux.pid_t, root: linux.fd_t, source: DirentSource, co
     return @intCast(produced);
 }
 
+/// Open a guest directory for statfs without following links.
+fn openVolume(root: linux.fd_t, mount_point: []const u8) usize {
+    var buffer: [linux.PATH_MAX]u8 = undefined;
+    if (mount_point.len >= buffer.len) return @bitCast(syscallError(.NAMETOOLONG));
+    @memcpy(buffer[0..mount_point.len], mount_point);
+    buffer[mount_point.len] = 0;
+    const how: filesystem.OpenHow = .init(.{ .PATH = true, .CLOEXEC = true });
+    return how.open(root, @ptrCast(&buffer));
+}
+
 pub fn guestMounts(pid: linux.pid_t, root: linux.fd_t, out: usize, length: usize) isize {
     const capacity: i32 = @bitCast(@as(u32, @truncate(length)));
     if (capacity < 0) return syscallError(.INVAL);
-    if (out == 0) return 1;
-    if (capacity < @sizeOf(filesystem.Statfs64)) return 0;
-    var stat: filesystem.Statfs64 = undefined;
-    const result = stat.read(root);
-    if (linux.errno(result) != .SUCCESS) return @bitCast(result);
-    stat.setGuestRoot();
-    return if (writeGuest(pid, out, std.mem.asBytes(&stat))) 1 else syscallError(.FAULT);
+    var root_buffer: [64]u8 = undefined;
+    var root_path: [linux.PATH_MAX]u8 = undefined;
+    const link = std.fmt.bufPrintSentinel(&root_buffer, "/proc/self/fd/{d}", .{root}, 0) catch unreachable;
+    const root_length = linux.readlink(link, &root_path, root_path.len);
+    var info: [64 * 1024]u8 = undefined;
+    var entries: [32]mounts.Entry = undefined;
+    const volumes = volumes: {
+        if (linux.errno(root_length) != .SUCCESS) break :volumes entries[0..0];
+        const opened = linux.open("/proc/self/mountinfo", .{ .CLOEXEC = true }, 0);
+        if (linux.errno(opened) != .SUCCESS) break :volumes entries[0..0];
+        defer _ = linux.close(@intCast(opened));
+        var used: usize = 0;
+        while (used < info.len) {
+            const got = linux.read(@intCast(opened), info[used..].ptr, info.len - used);
+            if (linux.errno(got) != .SUCCESS or got == 0) break;
+            used += got;
+        }
+        break :volumes mounts.guestVolumes(info[0..used], root_path[0..root_length], &entries);
+    };
+    // The root and each volume after it. A devfs entry would match the root in df, because /dev shares its host device.
+    const total: usize = @max(volumes.len, 1);
+    if (out == 0) return @intCast(total);
+    const fit = @min(total, @as(usize, @intCast(capacity)) / @sizeOf(filesystem.Statfs64));
+    var written: usize = 0;
+    while (written < fit) : (written += 1) {
+        var stat: filesystem.Statfs64 = undefined;
+        const fd: linux.fd_t = if (written == 0) root else opened: {
+            const result = openVolume(root, volumes[written].mount_point);
+            if (linux.errno(result) != .SUCCESS) return @bitCast(result);
+            break :opened @intCast(result);
+        };
+        defer if (written != 0) {
+            _ = linux.close(fd);
+        };
+        const result = stat.read(fd);
+        if (linux.errno(result) != .SUCCESS) return @bitCast(result);
+        stat.setGuestRoot();
+        if (written != 0) stat.setGuestVolume(volumes[written].mount_point);
+        if (!writeGuest(pid, out + written * @sizeOf(filesystem.Statfs64), std.mem.asBytes(&stat))) return syscallError(.FAULT);
+    }
+    return @intCast(fit);
 }
 
 pub fn guestDeviceType(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, fd: linux.fd_t, address: usize) isize {

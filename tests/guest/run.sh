@@ -7,7 +7,7 @@ B=$1 ROOTFS=$2 OUT=$3
 export BRACKISH_DAEMON_DIR=${4:-$(mktemp -d)}
 tests="hello_a64 hello_jit_a64 hello_page_a64 hello_pac_a64 memobj_test memobj_stress kqueue_race notifytest
 ipcedge syscalledge taskports attrbulk sandbox_test sigaltnest hello_restart hello_spawn_session rwstress lockstress tsdstress hello_dyld
-hello_threads hello_cond hello_dispatch hello_timer hello_ipc hello_pthread_exit hello_ucontext hello_mach_exception hello_mach_exception_identity hello_exception_handler hello_bootstrap_root condstress"
+hello_threads hello_cond hello_dispatch hello_timer hello_ipc hello_pthread_exit hello_ucontext hello_mach_exception hello_mach_exception_identity hello_exception_handler hello_bootstrap_root hello_volume_space condstress"
 mkdir -p "$OUT" "$BRACKISH_DAEMON_DIR"
 "$B" daemon > "$OUT/daemon.log" 2>&1 &
 daemon=$!
