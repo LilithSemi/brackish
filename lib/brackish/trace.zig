@@ -1401,7 +1401,7 @@ pub const SyscallEntry = struct {
 /// A handler returns next_event when run() must go to the next trace event.
 pub const SyscallOutcome = enum { proceed, next_event };
 
-pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, session: linux.pid_t, executable: []const u8, initial_identity: [32]u8, cwd: []const u8, wayland_socket: ?linux.fd_t, close_after_fork: *?linux.fd_t, startup_pid_pipe: ?linux.fd_t, exec_policy_mask: u8, exec_mach_wire: []const u8, exec_profile_wire: []const u8, has_audio: bool, start_services: bool, start_resolver: bool, dedicated_tracer: bool, framebuffer_session: ?Framebuffer.Session, private_ipc: bool, keychain_host: ?SecretService.Host, job_channel: ?linux.fd_t) !Exit {
+pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, session: linux.pid_t, executable: []const u8, initial_identity: [32]u8, cwd: []const u8, wayland_socket: ?linux.fd_t, close_after_fork: *?linux.fd_t, startup_pid_pipe: ?linux.fd_t, exec_policy_mask: u8, exec_mach_wire: []const u8, exec_profile_wire: []const u8, has_audio: bool, start_services: bool, start_resolver: bool, dedicated_tracer: bool, framebuffer_session: ?Framebuffer.Session, private_ipc: bool, configured_keychain_host: ?SecretService.Host, job_channel: ?linux.fd_t) !Exit {
     var profiles = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer profiles.deinit();
     const initial_policy = try GuestSandbox.restore(exec_policy_mask, exec_mach_wire, exec_profile_wire, profiles.allocator());
@@ -1529,7 +1529,6 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var usb_host: trace_usb.Host = .{};
     defer usb_host.deinit();
     usb_host.start();
-    defer if (keychain_host) |host| keychain_job.cancel(host.io);
     defer processes.deinit(allocator);
     defer {
         var names = bootstrap.keyIterator();
@@ -1547,7 +1546,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         for (unix_bindings.items) |binding| _ = linux.close(binding.directory);
         unix_bindings.deinit(allocator);
     }
-    defer {
+    defer cleanup: {
         var states = processes.valueIterator();
         while (states.next()) |state| {
             state.named_semaphore_handles.deinit(allocator);
@@ -1572,7 +1571,31 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         }
         var children = processes.keyIterator();
         while (children.next()) |child_pid| {
-            if (child_pid.* != main_pid) _ = linux.kill(child_pid.*, .KILL);
+            if (child_pid.* != main_pid) {
+                _ = linux.kill(child_pid.*, .KILL);
+                // A namespace init cannot exit while another tracee is held
+                // at a reported exit stop.
+                request(ptrace.CONT, child_pid.*, 0, 0) catch {};
+            }
+        }
+        if (starts_launchd and dedicated_tracer) {
+            if (child_alive) _ = linux.kill(main_pid, .KILL);
+            // PID 1 waits for the whole namespace to exit. Process ptrace
+            // exits in arrival order so no child can block that shutdown.
+            while (true) {
+                var raw_status: i32 = undefined;
+                const waited = linux.waitpid(-1, &raw_status, 0x60000000);
+                switch (linux.errno(waited)) {
+                    .SUCCESS => {},
+                    .INTR => continue,
+                    else => break,
+                }
+                const status: u32 = @bitCast(raw_status);
+                if (status & 0xff == 0x7f)
+                    request(ptrace.CONT, @intCast(waited), 0, 0) catch {};
+            }
+            child_alive = false;
+            break :cleanup;
         }
         for (services) |item| {
             const daemon = (item orelse continue).pid;
@@ -1631,6 +1654,14 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     // SIGCHLD can be delivered to a sibling host thread in embedded callers.
     const notification = if (dedicated_tracer) TraceStopNotification.init() else null;
     defer if (notification) |stop| stop.deinit();
+    const keychain_host = if (configured_keychain_host) |host| host: {
+        KeychainJob.prepare(host.io) catch |err| {
+            kernel_log.print("Keychain: host worker unavailable ({s})\n", .{@errorName(err)});
+            break :host null;
+        };
+        break :host host;
+    } else null;
+    defer if (keychain_host) |host| keychain_job.cancel(host.io);
     var parked_stops: usize = 0;
     var stops_since_workqueue_scan: u8 = 0;
     var active_job_channel = if (starts_launchd) job_channel else null;
@@ -1765,7 +1796,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             deliverPortNotifications(&processes, mach_wake_words);
             if (job_client) |fd| {
                 defer _ = linux.close(fd);
-                const code: u8 = if (signal == 0) @truncate(status >> 8) else 128 + (signal & 0x7f);
+                const code: u8 = if (fatal_child_signals.get(stopped_pid)) |fatal|
+                    128 + (fatal & 0x7f)
+                else if (signal == 0)
+                    @truncate(status >> 8)
+                else
+                    128 + (signal & 0x7f);
                 JobChannel.reply(fd, &.{ 'X', code });
             }
             if (stopped_pid == main_pid) {
@@ -1818,7 +1854,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     }
                     for (watcher.workqueue.workloops.items) |*slot| {
                         const source = if (slot.*) |*entry| entry else continue;
-                        if (source.process_fd != null and source.event.ident == @as(usize, @intCast(stopped_pid)))
+                        if (source.process_fd != null and source.process_target == stopped_pid)
                             source.exit_status = exit_status;
                     }
                 }
@@ -1878,6 +1914,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.spawn_parent = if (state.spawn != null) stopped_pid else null;
             child_state.spawn = null;
             child_state.job_client = null;
+            child_state.descriptor_listener = task_state.descriptor_listener;
             child_state.socket_path_fd = null;
             child_state.unix_socket_retry = null;
             child_state.pending_socket_bind = null;
@@ -2034,7 +2071,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     if (policy.filesystem_policy) |profile| !needsOnlyMetadataChecks(profile) else false
                 else
                     false;
-                if (former_tid == @as(usize, @intCast(stopped_pid)) and (!needs_new_listener or descriptor_listener != null)) {
+                if (former_tid == @as(usize, @intCast(stopped_pid)) and
+                    (!needs_new_listener or task_state.descriptor_listener != null or descriptor_listener != null))
+                {
                     state.loader_exec = .starting;
                     try request(ptrace.SYSCALL, stopped_pid, 0, 0);
                     continue;

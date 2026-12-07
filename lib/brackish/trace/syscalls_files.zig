@@ -50,7 +50,6 @@ const guestDirectoryPath = trace_paths.guestDirectoryPath;
 const guestExtendedAttributes = trace_paths.guestExtendedAttributes;
 const guestFchmod = trace_paths.guestFchmod;
 const guestFstatfs = trace_paths.guestFstatfs;
-const guestFtruncate = trace_paths.guestFtruncate;
 const guestGetattrlist = trace_paths.guestGetattrlist;
 const guestGetattrlistbulk = trace_paths.guestGetattrlistbulk;
 const guestLink = trace_paths.guestLink;
@@ -377,11 +376,11 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
             if (fd < 0 or fd == root_fd) {
                 state.emulated_result = syscallError(.BADF);
-            } else if (number == bsdNumber(201) and filesystem_policy != null) {
-                state.emulated_result = guestFtruncate(state.thread_group orelse stopped_pid, stopped_pid, root_fd, fd, @bitCast(args[1]), filesystem_policy.?);
             } else {
                 const host_call: linux.SYS = switch (number) {
                     bsdNumber(187) => .fdatasync,
+                    // Darwin honors an already-open writable descriptor here,
+                    // including one passed into a sandbox.
                     bsdNumber(201) => .ftruncate,
                     else => .fsync,
                 };
@@ -778,6 +777,14 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     state.restore_args = args;
                     state.return_file_lock = args[1] == 7;
                     host_number.* = @backingInt(linux.SYS.fcntl);
+                },
+                48 => { // F_NOCACHE.
+                    // NOREUSE approximates Darwin's one-pass I/O without
+                    // imposing the alignment requirements of Linux O_DIRECT.
+                    const advice: usize = if (@as(u32, @truncate(args[2])) == 0) 0 else 5; // NORMAL or NOREUSE.
+                    setArguments(regs, .{ args[0], 0, 0, advice, 0, 0 });
+                    state.restore_args = args;
+                    host_number.* = @backingInt(linux.SYS.fadvise64);
                 },
                 50, 102 => { // F_GETPATH and F_GETPATH_NOFIRMLINK.
                     var output: [linux.PATH_MAX]u8 = undefined;

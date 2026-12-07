@@ -252,7 +252,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 else if ((event.filter == -1 or event.filter == -2) and (flags & 0x60000 == 0 or polling))
                     task_state.workqueue.changeDescriptor(allocator, state.thread_group orelse stopped_pid, stopped_pid, root_fd, args[0], event)
                 else
-                    task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, args[0], flags, event, port, if (event.filter == -5) processes.getPtr(std.math.cast(linux.pid_t, event.ident) orelse 0) else null);
+                    task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, args[0], flags, event, port, if (event.filter == -5) trace_events.resolveProcessEventTarget(processes, task_state, event.ident) else null);
                 var receipt_args = args;
                 receipt_args[3] = std.math.add(usize, args[3], receipts * @sizeOf(DarwinEventQos)) catch {
                     state.emulated_result = syscallError(.FAULT);
@@ -336,7 +336,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     const ident = std.math.cast(u32, change.ident) orelse 0;
                     const result = switch (change.filter) {
                         -1, -2 => task_state.workqueue.changeDescriptor(allocator, state.thread_group orelse stopped_pid, stopped_pid, root_fd, null, change),
-                        -5 => task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, null, 0, change, null, processes.getPtr(std.math.cast(linux.pid_t, change.ident) orelse 0)),
+                        -5 => task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, null, 0, change, null, trace_events.resolveProcessEventTarget(processes, task_state, change.ident)),
                         -8 => task_state.workqueue.changeMach(allocator, change, task_state.local_ports.getPtr(ident)),
                         else => unreachable,
                     };

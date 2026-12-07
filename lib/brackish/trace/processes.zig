@@ -271,7 +271,7 @@ pub fn checkGuestSandbox(processes: *const TraceProcesses, tid: linux.pid_t, cal
 
 const xpc_check_type = 12;
 
-fn machLookupDenied(sandbox: *const GuestSandbox, name: []const u8, local: bool, xpc_lookup: bool, asker_pid: linux.pid_t) bool {
+pub fn machLookupDenied(sandbox: *const GuestSandbox, name: []const u8, local: bool, xpc_lookup: bool, asker_pid: linux.pid_t) bool {
     const profile = sandbox.mach_policy orelse return sandbox.named_mach.denies(name, local, sandbox.mach_lookup_denied);
     const subject: sandbox_profile.Subject = if (xpc_lookup)
         .{ .xpc_lookup = .{ .name = name, .service = sandbox_profile.xpcServiceOf(name, asker_pid) } }

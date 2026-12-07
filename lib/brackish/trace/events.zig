@@ -40,6 +40,7 @@ pub const Workqueue = struct {
         event: DarwinEventQos,
         enabled: bool,
         process_fd: ?linux.fd_t = null,
+        process_target: ?linux.pid_t = null,
         exit_status: ?u32 = null,
 
         fn takeExit(self: *const WorkloopSource) ?DarwinEventQos {
@@ -174,7 +175,7 @@ pub const Workqueue = struct {
         return syscallError(.NOENT);
     }
 
-    pub fn changeWorkloop(self: *Workqueue, allocator: std.mem.Allocator, pid: linux.pid_t, session: linux.pid_t, id: ?u64, flags: u32, change: DarwinEventQos, port: ?*const mach.LocalPort, target: ?*const TraceState) isize {
+    pub fn changeWorkloop(self: *Workqueue, allocator: std.mem.Allocator, pid: linux.pid_t, session: linux.pid_t, id: ?u64, flags: u32, change: DarwinEventQos, port: ?*const mach.LocalPort, target: ?ProcessEventTarget) isize {
         if (id == 0 or id == std.math.maxInt(u64)) return syscallError(.INVAL);
         if (id == null and change.filter != -5) return syscallError(.NOSYS);
         const sync_wake = change.filter == -17 and change.fflags & 0x8000000f == 8;
@@ -246,11 +247,15 @@ pub const Workqueue = struct {
         if (adding) {
             var source: WorkloopSource = .{ .id = id, .event = change, .enabled = !(sync_wake or sync_wait) };
             if (change.filter == -5) {
-                if (change.fflags & EventSource.note_exit_status != 0 and target == null) return syscallError(.SRCH);
-                const opened = openProcessEvent(session, change.event(), target);
+                const process = target orelse return syscallError(.SRCH);
+                if (change.fflags & EventSource.note_exit_status != 0 and process.state == null) return syscallError(.SRCH);
+                var host_change = change.event();
+                host_change.ident = @intCast(process.pid);
+                const opened = openProcessEvent(session, host_change, process.state);
                 if (opened < 0) return opened;
                 source.process_fd = @intCast(opened);
-                source.exit_status = if (target) |entry| entry.exit_status else null;
+                source.process_target = process.pid;
+                source.exit_status = if (process.state) |entry| entry.exit_status else null;
                 if (self.workloops.items[index]) |old| if (old.process_fd) |fd| {
                     _ = linux.close(fd);
                 };
@@ -896,6 +901,44 @@ pub fn resolveGuestPid(processes: *const TraceProcesses, caller: *const TraceSta
         if (entry.value_ptr.namespace_pid == requested) return entry.key_ptr.*;
     }
     return null;
+}
+
+const ProcessEventTarget = struct {
+    pid: linux.pid_t,
+    state: ?*const TraceState,
+};
+
+pub fn resolveProcessEventTarget(processes: *const TraceProcesses, caller: *const TraceState, ident: usize) ?ProcessEventTarget {
+    const pid = resolveGuestPid(processes, caller, ident) orelse return null;
+    return .{ .pid = pid, .state = processes.getPtr(pid) };
+}
+
+test "workloop process watch keeps the guest PID and opens the host PID" {
+    const allocator = std.testing.allocator;
+    const host_pid = linux.getpid();
+    const guest_pid: linux.pid_t = if (host_pid == 1) 2 else 1;
+    var processes: TraceProcesses = .empty;
+    defer processes.deinit(allocator);
+    try processes.put(allocator, host_pid, .{
+        .working_directory = try WorkingDirectory.init("/"),
+        .namespace_pid = guest_pid,
+    });
+    const caller = processes.getPtr(host_pid).?;
+    const change: DarwinEventQos = .{
+        .ident = @intCast(guest_pid),
+        .filter = -5,
+        .flags = 1,
+        .fflags = EventSource.note_exit,
+        .user_data = 0,
+        .data = 0,
+    };
+    var queue: Workqueue = .{};
+    defer queue.closeSources(allocator);
+    const target = resolveProcessEventTarget(&processes, caller, change.ident);
+    try std.testing.expectEqual(@as(isize, 0), queue.changeWorkloop(allocator, host_pid, 0, null, 0, change, null, target));
+    const source = queue.workloops.items[0].?;
+    try std.testing.expectEqual(@as(?linux.pid_t, host_pid), source.process_target);
+    try std.testing.expectEqual(change.ident, source.event.ident);
 }
 
 pub fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, session: linux.pid_t, queue_fd: linux.fd_t, queue: u64, change: DarwinEvent, mach_buffer: [2]u64, task: *TraceState, target: ?linux.pid_t, target_state: ?*const TraceState, allocator: std.mem.Allocator, pool: *InotifyPool) isize {

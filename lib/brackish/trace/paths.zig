@@ -222,17 +222,6 @@ pub fn duplicateThreadDescriptor(process: linux.pid_t, thread: linux.pid_t, desc
     return linux.pidfd_getfd(@intCast(owner), descriptor, 0);
 }
 
-pub fn guestFtruncate(process: linux.pid_t, thread: linux.pid_t, root: linux.fd_t, descriptor: linux.fd_t, length: isize, profile: sandbox_profile.Profile) isize {
-    if (length < 0) return syscallError(.INVAL);
-    const duplicated = duplicateThreadDescriptor(process, thread, descriptor);
-    if (linux.errno(duplicated) != .SUCCESS) return @bitCast(duplicated);
-    const object: filesystem.PinnedPath = .{ .fd = @intCast(duplicated) };
-    defer object.close();
-    if (!object.permits(root, sandbox_profile.file_write_data, profile))
-        return syscallError(.PERM);
-    return @bitCast(linux.ftruncate(object.fd, length));
-}
-
 pub fn prepareSharedMemory(pid: linux.pid_t, root: linux.fd_t, unlink: bool, scratch: usize, args: [6]usize, opened_args: *[6]usize) isize {
     const directory = filesystem.shared_memory_directory;
     var buffer: [linux.PATH_MAX]u8 = undefined;
@@ -651,13 +640,9 @@ pub fn guestStat(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, kind: usiz
         if (linux.errno(opened) != .SUCCESS) return @bitCast(opened);
         const object: filesystem.PinnedPath = .{ .fd = @intCast(opened) };
         defer object.close();
-        result = object.readStat(root, &stat, policy);
-        if (linux.errno(result) == .PERM) {
-            var path_buffer: [linux.PATH_MAX]u8 = undefined;
-            if (object.guestPath(root, &path_buffer)) |path| {
-                logRenderMetadataDenial(log, pid, path);
-            } else |_| {}
-        }
+        // Darwin allows metadata reads through an already-open descriptor.
+        // The pathname policy still applies when the guest opens a new one.
+        result = object.readStat(root, &stat, null);
     } else {
         var path_buffer: [linux.PATH_MAX]u8 = undefined;
         const path = resolveGuestPath(pid, input, cwd, &path_buffer) catch |err|

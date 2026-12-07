@@ -21,6 +21,7 @@ const trace_iokit = @import("iokit.zig");
 const trace_usb = @import("usb.zig");
 const trace_paths = @import("paths.zig");
 const trace_pages = @import("pages.zig");
+const machLookupDenied = @import("processes.zig").machLookupDenied;
 const guestThreadId = @import("processes.zig").guestThreadId;
 const GuestPages = @import("../GuestPages.zig");
 
@@ -1253,7 +1254,8 @@ fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, 
     if (sent_size != expected or !readGuest(pid, address, input[0..expected])) return mach.invalid_data;
     const flags = std.mem.readInt(u64, input[expected - 8 ..][0..8], .little);
     const privileged_server: u64 = 1 << 3; // BOOTSTRAP_PRIVILEGED_SERVER
-    if (flags & ~(if (id == 404) privileged_server else 0) != 0) return mach.invalid_data;
+    const xpc_service: u64 = 1 << 8; // BOOTSTRAP_XPC_SERVICE
+    if (flags & ~(if (id == 404) privileged_server | xpc_service else 0) != 0) return mach.invalid_data;
     if (id == 404 and std.mem.readInt(u32, input[160..164], .little) != 0) return mach.invalid_data;
     const end = std.mem.indexOfScalar(u8, input[32..160], 0) orelse return mach.invalid_data;
     if (end == 0) return mach.invalid_data;
@@ -1264,12 +1266,16 @@ fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, 
         notify_pid
     else
         null;
-    if (id == 404 and task.guest_sandbox != null and
-        task.guest_sandbox.?.named_mach.denies(service, false, task.guest_sandbox.?.mach_lookup_denied))
-    {
-        const result = mach.vmReply(id, null, null, 1100, &reply); // BOOTSTRAP_NOT_PRIVILEGED.
-        if (result.len > capacity) return mach.receive_too_large;
-        return if (writeGuest(pid, address, result)) 0 else mach.invalid_data;
+    if (id == 404) {
+        if (task.guest_sandbox) |*policy| {
+            const asker = task.namespace_pid orelse task_pid;
+            const denied = machLookupDenied(policy, service, false, false, asker);
+            if (denied and (flags & xpc_service == 0 or machLookupDenied(policy, service, false, true, asker))) {
+                const result = mach.vmReply(id, null, null, 1100, &reply); // BOOTSTRAP_NOT_PRIVILEGED.
+                if (result.len > capacity) return mach.receive_too_large;
+                return if (writeGuest(pid, address, result)) 0 else mach.invalid_data;
+            }
+        }
     }
     const existing = registry.get(service);
     const registered = if (existing) |candidate| endpoint: {
@@ -1539,6 +1545,17 @@ pub const KeychainJob = struct {
     recipient: mach.Endpoint = undefined,
     identity: mach.Endpoint = undefined,
     generation: u32 = 0,
+
+    pub fn prepare(io: std.Io) !void {
+        // The tracer selects the guest PID namespace for future children
+        // when dispatching its first job. Linux rejects new threads after
+        // that, so create the worker before then. Only one keychain request
+        // can be in flight per tracer.
+        var future = try io.concurrent(warmWorker, .{});
+        future.await(io);
+    }
+
+    fn warmWorker() void {}
 
     fn work(ready: *std.atomic.Value(bool), host: SecretService.Host, call: KeychainCall, regions: []mach.LocalMessage.OutOfLine, executable: [32]u8) Result {
         defer ready.store(true, .release);

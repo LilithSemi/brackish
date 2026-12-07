@@ -287,6 +287,11 @@ fn prepareWritableGuestPath(lower: [:0]const u8, upper: [:0]const u8, target: []
         if (linux.errno(next) != .SUCCESS) return error.RuntimeDirectoryUnavailable;
         _ = linux.close(directory);
         directory = @intCast(next);
+        // The daemon's umask must not strip write access from shared sticky
+        // directories. Repair existing upper layers on startup as well.
+        if (parts.peek() == null and leaf_mode == 0o1777 and
+            linux.errno(linux.fchmodat(directory, ".", leaf_mode)) != .SUCCESS)
+            return error.RuntimeDirectoryUnavailable;
     }
 }
 

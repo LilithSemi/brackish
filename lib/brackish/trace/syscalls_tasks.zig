@@ -1014,9 +1014,9 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     const result = if (change.filter == -1 or change.filter == -2)
                         task_state.workqueue.changeDescriptor(allocator, state.thread_group orelse stopped_pid, stopped_pid, root_fd, if (named) state.bound_workloop else null, change)
                     else if (named)
-                        task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, state.bound_workloop.?, 0, change, port, if (change.filter == -5) processes.getPtr(std.math.cast(linux.pid_t, change.ident) orelse 0) else null)
+                        task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, state.bound_workloop.?, 0, change, port, if (change.filter == -5) trace_events.resolveProcessEventTarget(processes, task_state, change.ident) else null)
                     else switch (change.filter) {
-                        -5 => task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, null, 0, change, null, processes.getPtr(std.math.cast(linux.pid_t, change.ident) orelse 0)),
+                        -5 => task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, null, 0, change, null, trace_events.resolveProcessEventTarget(processes, task_state, change.ident)),
                         -7 => task_state.workqueue.changeTimer(allocator, change),
                         -8 => task_state.workqueue.changeMach(allocator, change, port),
                         -10 => if (state.workqueue_worker.?.worker_flags.? & 0x100000 != 0)
