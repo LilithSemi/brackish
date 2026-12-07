@@ -2174,6 +2174,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     .audit_pid_version = next_task_generation,
                     .task_category = state.task_category,
                 };
+                // A configd that launchd starts is the trusted configuration service.
+                if (configd_identity) |identity| {
+                    if (std.mem.eql(u8, &identity, &entry.identity)) config_pid = state.thread_group orelse stopped_pid;
+                }
                 deliverPortNotifications(&processes, mach_wake_words);
             }
             try request(ptrace.SYSCALL, stopped_pid, 0, 0);
