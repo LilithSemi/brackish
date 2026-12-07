@@ -562,7 +562,8 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             }
         }
     }
-    if (state.unix_connect_retry) |*retry| {
+    const retried_unix_socket = state.unix_socket_retry != null;
+    if (state.unix_socket_retry) |*retry| {
         const call: ?SpawnPlan.HostCall = switch (retry.stage) {
             .open => if (result >= 0) call: {
                 retry.target = @intCast(result);
@@ -578,17 +579,25 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                     break :call close;
                 }
                 var address: linux.sockaddr.un = .{ .path = @splat(0) };
-                const path = std.fmt.bufPrintSentinel(&address.path, "/proc/self/fd/{d}", .{retry.target}, 0) catch unreachable;
+                const path = if (state.pending_socket_bind) |*binding| path: {
+                    const leaf = std.Io.Dir.path.basename(std.mem.sliceTo(&binding.alias, 0));
+                    break :path std.fmt.bufPrintSentinel(&address.path, "/proc/{d}/fd/{d}/{s}", .{ stopped_pid, retry.target, leaf }, 0) catch {
+                        retry.stage = .close;
+                        retry.result = syscallError(.NAMETOOLONG);
+                        break :call close;
+                    };
+                } else std.fmt.bufPrintSentinel(&address.path, "/proc/self/fd/{d}", .{retry.target}, 0) catch unreachable;
                 const length = @offsetOf(linux.sockaddr.un, "path") + path.len + 1;
                 if (!writeGuest(stopped_pid, scratch_address, std.mem.asBytes(&address)[0..length])) {
                     retry.stage = .close;
                     retry.result = syscallError(.FAULT);
                     break :call close;
                 }
-                retry.stage = .connect;
-                break :call .{ .number = .connect, .args = .{ retry.socket, scratch_address, length, 0, 0, 0 } };
+                if (state.pending_socket_bind) |*binding| binding.alias = address.path;
+                retry.stage = .socket_call;
+                break :call .{ .number = retry.operation, .args = .{ retry.socket, scratch_address, length, 0, 0, 0 } };
             } else null,
-            .connect => call: {
+            .socket_call => call: {
                 retry.stage = .close;
                 retry.result = result;
                 break :call .{ .number = .close, .args = .{ retry.target, 0, 0, 0, 0, 0 } };
@@ -603,14 +612,12 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         }
         if (retry.stage == .close) result = retry.result;
         if (arm) regs.x[8] = retry.syscall_register;
-        _ = linux.close(state.socket_path_fd.?);
-        state.socket_path_fd = null;
-        state.unix_connect_retry = null;
+        state.unix_socket_retry = null;
     }
     if (state.socket_path_fd) |fd| {
-        if (result == syscallError(.ACCES) and state.pending_socket_bind == null and task_state.guest_sandbox == null) retry: {
+        if (!retried_unix_socket and result == syscallError(.ACCES) and task_state.guest_sandbox == null) retry: {
             // A guest exec may lose access to the tracer's procfs links.
-            // The guest-owned descriptor must pin the same socket.
+            // Reopen the same socket or bind parent under the guest credentials.
             const args = state.restore_args orelse break :retry;
             const pinned: filesystem.PinnedPath = .{ .fd = fd };
             var buffer: [linux.PATH_MAX]u8 = undefined;
@@ -619,7 +626,11 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             const path_address = scratch_address + @sizeOf(filesystem.OpenHow);
             if (!writeGuest(stopped_pid, scratch_address, std.mem.asBytes(&how)) or
                 !writeGuest(stopped_pid, path_address, path[0 .. path.len + 1])) break :retry;
-            state.unix_connect_retry = .{ .socket = args[0], .syscall_register = if (arm) regs.x[8] else 0 };
+            state.unix_socket_retry = .{
+                .operation = if (state.pending_socket_bind != null) .bind else .connect,
+                .socket = args[0],
+                .syscall_register = if (arm) regs.x[8] else 0,
+            };
             rewindForHostCall(regs, .openat2, .{ @intCast(root_fd), path_address, scratch_address, @sizeOf(filesystem.OpenHow), 0, 0 });
             try writeRegisters(stopped_pid, regs);
             try request(ptrace.SYSCALL, stopped_pid, 0, 0);

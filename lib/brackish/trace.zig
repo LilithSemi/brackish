@@ -887,8 +887,9 @@ pub const TraceState = struct {
     return_file_lock: bool = false,
     return_socket_message: ?DarwinSocketMessage = null,
     socket_path_fd: ?linux.fd_t = null,
-    unix_connect_retry: ?struct {
-        stage: enum { open, connect, close } = .open,
+    unix_socket_retry: ?struct {
+        stage: enum { open, socket_call, close } = .open,
+        operation: linux.SYS,
         socket: usize,
         target: usize = 0,
         result: isize = 0,
@@ -1878,7 +1879,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.spawn = null;
             child_state.job_client = null;
             child_state.socket_path_fd = null;
-            child_state.unix_connect_retry = null;
+            child_state.unix_socket_retry = null;
             child_state.pending_socket_bind = null;
             child_state.event_queues = .empty;
             child_state.guarded_descriptors = .empty;
@@ -2558,10 +2559,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
-                if (state.unix_connect_retry) |retry| {
+                if (state.unix_socket_retry) |retry| {
                     const expected: linux.SYS = switch (retry.stage) {
                         .open => .openat2,
-                        .connect => .connect,
+                        .socket_call => retry.operation,
                         .close => .close,
                     };
                     if (info.data[0] != @backingInt(expected)) return error.UnexpectedSyscallStop;
