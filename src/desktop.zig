@@ -17,6 +17,7 @@ const Desktop = struct {
     compositor: *lattice.Compositor,
     surface: lattice.SurfaceId,
     positive_y_viewport: bool,
+    cpu_blit: bool,
     framebuffer_pixels: []const u8,
     framebuffer_geometry: framebuffer.Geometry,
     window_geometry: framebuffer.Geometry,
@@ -45,11 +46,44 @@ const Desktop = struct {
         // Clients that only map and write the aperture can still be displayed.
         const hash = if (self.framebuffer_explicit_present or self.direct_active) self.framebuffer_hash else std.hash.Wyhash.hash(0, self.framebuffer_pixels);
         if (presented or hash != self.framebuffer_hash) {
-            try lattice.compositor_types.uploadToTexture(self.compositor.device, &self.framebuffer_texture, self.framebuffer_pixels, self.framebuffer_geometry.width, self.framebuffer_geometry.height, self.framebuffer_geometry.stride(), 0x34325258);
+            if (!self.cpu_blit) try lattice.compositor_types.uploadToTexture(self.compositor.device, &self.framebuffer_texture, self.framebuffer_pixels, self.framebuffer_geometry.width, self.framebuffer_geometry.height, self.framebuffer_geometry.stride(), 0x34325258);
             self.framebuffer_hash = hash;
             self.direct_active = false;
             self.redraw = true;
         }
+    }
+
+    // The NVIDIA driver faults (Xid 31, texture unit) on every sampled
+    // texture draw, so the framebuffer is scaled into the target on the CPU.
+    fn blitFramebuffer(self: *Desktop, target: lattice.RenderTarget) !void {
+        const device = self.compositor.device;
+        const pixels = try device.mapResource(target.target);
+        defer device.unmapResource(target.target);
+        const image = fitFramebuffer(self.framebuffer_geometry, target.width, target.height);
+        const left: usize = @intFromFloat(@round(image.x));
+        const top: usize = @intFromFloat(@round(image.y));
+        const width: usize = @min(@as(usize, @intFromFloat(@round(image.width))), target.width - left);
+        const height: usize = @min(@as(usize, @intFromFloat(@round(image.height))), target.height - top);
+        const source_width: usize = self.framebuffer_geometry.width;
+        const source_height: usize = self.framebuffer_geometry.height;
+        const target_stride: usize = @as(usize, target.width) * 4;
+        const background = [4]u8{ 20, 20, 20, 255 };
+        for (0..target.height) |y| {
+            const row = pixels[y * target_stride ..][0..target_stride];
+            const inside = y >= top and y < top + height;
+            for (0..target.width) |x| {
+                const out = row[x * 4 ..][0..4];
+                if (!inside or x < left or x >= left + width) {
+                    out.* = background;
+                    continue;
+                }
+                const source_y = (y - top) * source_height / height;
+                const source_x = (x - left) * source_width / width;
+                const source = self.framebuffer_pixels[(source_y * source_width + source_x) * 4 ..][0..4];
+                out.* = .{ source[2], source[1], source[0], 255 };
+            }
+        }
+        device.flushMappedImage(target.target);
     }
 
     fn drawFramebuffer(self: *Desktop, target: lattice.RenderTarget, commands: anytype) !void {
@@ -130,7 +164,7 @@ const Desktop = struct {
         var left: f64 = 0;
         for (self.compositor.surfaces()) |window| {
             if (self.guest_input.buttons != 0) break;
-            if (!window.mapped or window.texture == null) continue;
+            if (self.cpu_blit or !window.mapped or window.texture == null) continue;
             const right = left + @as(f64, @floatFromInt(window.width));
             if (x >= left and x < right and y >= 0 and y < @as(f64, @floatFromInt(window.height))) {
                 self.compositor.focus(window.id);
@@ -175,7 +209,9 @@ const Desktop = struct {
             return;
         }
         const target = try self.context.renderTarget(self.surface);
-        {
+        if (self.cpu_blit) {
+            try self.blitFramebuffer(target);
+        } else {
             const commands = try target.context.beginCommands();
             defer commands.deinit();
             try commands.setRenderTarget(target.target);
@@ -185,7 +221,7 @@ const Desktop = struct {
         }
         var left: f32 = 0;
         for (self.compositor.surfaces()) |window| {
-            if (!window.mapped or window.texture == null) continue;
+            if (self.cpu_blit or !window.mapped or window.texture == null) continue;
             const width: f32 = @floatFromInt(window.width);
             const height: f32 = @floatFromInt(window.height);
             try self.compositor.drawSurface(target.target, target.width, target.height, window.id, .{
@@ -336,6 +372,7 @@ pub fn run(init: std.process.Init, requested_args: []const [:0]const u8) !u8 {
     // drivers use a positive viewport scale, so mirror the quad in NDC.
     const positive_y_viewport = std.mem.eql(u8, driver_name, "apple") or
         std.mem.eql(u8, driver_name, "vulkan");
+    const cpu_blit = std.mem.eql(u8, driver_name, "nvidia");
     const surface = try context.createSurface(.{
         .title = "Brackish",
         .width = framebuffer.default_geometry.width,
@@ -425,6 +462,7 @@ pub fn run(init: std.process.Init, requested_args: []const [:0]const u8) !u8 {
         .compositor = compositor,
         .surface = surface.id,
         .positive_y_viewport = positive_y_viewport,
+        .cpu_blit = cpu_blit,
         .framebuffer_pixels = backing.pixels,
         .framebuffer_geometry = backing.session.geometry,
         .window_geometry = backing.session.geometry,
