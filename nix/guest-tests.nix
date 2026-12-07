@@ -51,6 +51,7 @@ let
     "hello_pthread_exit"
     "hello_ucontext"
     "hello_mach_exception"
+    "hello_bootstrap_root"
     "condstress"
   ];
   # They need a host device, so run.sh runs them only when BRACKISH_TEST_USB is set.

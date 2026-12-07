@@ -29,6 +29,7 @@ test {
     _ = @import("brackish/ArmEmulation.zig");
     _ = @import("brackish/trace.zig");
     _ = @import("brackish/trace/events.zig");
+    _ = @import("brackish/trace/bootstrap_session.zig");
     _ = @import("brackish/trace/gpu.zig");
     _ = @import("brackish/trace/guest_memory.zig");
     _ = @import("brackish/trace/iokit.zig");

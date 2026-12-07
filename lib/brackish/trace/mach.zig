@@ -14,6 +14,7 @@ const guest_process = @import("../process.zig");
 const cpu = @import("../cpu.zig");
 const sysctl = @import("../sysctl.zig");
 const trace = @import("../trace.zig");
+const trace_bootstrap_session = @import("bootstrap_session.zig");
 const trace_events = @import("events.zig");
 const trace_foreign_task = @import("foreign_task.zig");
 const trace_guest_memory = @import("guest_memory.zig");
@@ -1244,6 +1245,7 @@ fn beginMachReceive(pid: linux.pid_t, regs: *Registers, state: *TraceState, task
 
 fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, registry: *BootstrapRegistry, processes: *TraceProcesses, id: u32, address: usize, sent_size: usize, capacity: usize, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, host_keychain: bool) isize {
     const allocator = std.heap.page_allocator;
+    if (trace_bootstrap_session.handles(id)) return trace_bootstrap_session.message(pid, id, address, sent_size, capacity);
     var input: [188]u8 = undefined;
     var reply: [96]u8 = undefined;
     const expected: usize = switch (id) {
