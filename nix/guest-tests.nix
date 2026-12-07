@@ -6,6 +6,7 @@
   appleSdk,
   libSystem,
   corefoundation,
+  iokit,
   src,
   targetTriple ? "x86_64-apple-darwin20.4",
 }:
@@ -52,6 +53,13 @@ let
     "hello_mach_exception"
     "condstress"
   ];
+  # They need a host device, so run.sh runs them only when BRACKISH_TEST_USB is set.
+  usbTests = lib.optionals arm64 [
+    "usbmatch"
+    "usbftdi"
+    "usbwatch"
+    "usbhold"
+  ];
 in
 stdenv.mkDerivation {
   pname = "brackish-guest-tests";
@@ -71,6 +79,14 @@ stdenv.mkDerivation {
         -Wl,-platform_version,macos,26.5,26.5 -L${libSystem}/usr/lib \
         $src/$t.c -lSystem -o $t
     done
+    for t in ${toString usbTests}; do
+      $CC -isysroot $SDK -mmacosx-version-min=26.5 -O1 -Wall -I${libSystem}/usr/include -I${corefoundation}/include \
+        -F${iokit}/System/Library/Frameworks -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 \
+        -fuse-ld=${nativeLd}/bin/ld -nostdlib \
+        -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
+        -Wl,-platform_version,macos,26.5,26.5 -L${libSystem}/usr/lib -L${corefoundation}/usr/lib \
+        $src/$t.c -framework IOKit -lCoreFoundation -lSystem -o $t
+    done
     static() { # name, extra flags
       $CC -isysroot $SDK -O1 -ffreestanding -fno-builtin -fno-stack-protector -fuse-ld=${nativeLd}/bin/ld \
         -nostdlib -static -Wl,-e,_start -Wl,-platform_version,macos,26.5,26.5 $2 $src/$1.c -o $1
@@ -82,7 +98,7 @@ stdenv.mkDerivation {
 
   installPhase = ''
     runHook preInstall
-    for t in ${toString (dynamics ++ statics ++ staticsE)}; do
+    for t in ${toString (dynamics ++ statics ++ staticsE ++ usbTests)}; do
       install -Dm755 $t $out/usr/local/bin/$t
     done
     runHook postInstall

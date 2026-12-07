@@ -5,7 +5,7 @@ const storage = @import("storage.zig");
 const brackish = @import("brackish");
 const JobChannel = @import("brackish").JobChannel;
 
-const Command = enum { start, list, ps, stop, rm, exec, images, rmi, import, dmesg, desktop_input, build_root };
+const Command = enum { start, list, ps, stop, rm, exec, images, rmi, import, dmesg, desktop_input, build_root, usb };
 const packet_capacity = linux.PATH_MAX + 128;
 
 const Instance = struct {
@@ -17,6 +17,7 @@ const Instance = struct {
     audio: ?linux.fd_t,
 
     fn deinit(self: *Instance) void {
+        releaseUsb(self.jobs);
         self.child.deinit();
         _ = linux.close(self.jobs);
         if (self.audio) |fd| {
@@ -27,6 +28,18 @@ const Instance = struct {
         self.arena.deinit();
     }
 };
+
+/// Asks the tracer to give every USB device back to its host driver. Gives up after a few seconds.
+fn releaseUsb(jobs: linux.fd_t) void {
+    var pair: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &pair)) != .SUCCESS) return;
+    defer for (pair) |fd| {
+        _ = linux.close(fd);
+    };
+    JobChannel.send(jobs, "usb\x00release\x00", &.{ pair[1], pair[1], pair[1], pair[1] }) catch return;
+    var ready = [_]std.posix.pollfd{.{ .fd = pair[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    _ = std.posix.poll(&ready, 3000) catch return;
+}
 
 const Server = struct {
     init: std.process.Init,
@@ -203,6 +216,18 @@ const Server = struct {
         try JobChannel.send(instance.jobs, forwarded[0 .. field.len + 1 + arguments.len], descriptors[0..job.files().len]);
     }
 
+    /// Forwards a usb command to the instance. The tracer answers on the client descriptor.
+    fn usbRequest(self: *Server, client: linux.fd_t, subcommand: []const u8, instance_name: []const u8, spec: ?[]const u8) !void {
+        const list = std.mem.eql(u8, subcommand, "list");
+        if (!list and !std.mem.eql(u8, subcommand, "attach") and !std.mem.eql(u8, subcommand, "detach")) return error.InvalidRequest;
+        if (list != (spec == null)) return error.InvalidRequest;
+        if (!storage.validName(instance_name)) return error.InvalidInstance;
+        const instance = self.instances.getPtr(instance_name) orelse return error.InstanceNotFound;
+        var payload: [JobChannel.max_payload]u8 = undefined;
+        const text = std.fmt.bufPrint(&payload, "usb\x00{s}\x00{s}", .{ subcommand, spec orelse "" }) catch return error.InvalidRequest;
+        try JobChannel.send(instance.jobs, text, &.{ client, client, client, client });
+    }
+
     fn printStopped(self: *const Server, client: linux.fd_t) !void {
         const io = self.init.io;
         const folder = try std.Io.Dir.openDirAbsolute(io, self.named, .{ .iterate = true, .follow_symlinks = false });
@@ -247,9 +272,11 @@ const Server = struct {
         const command = std.meta.stringToEnum(Command, fields.next() orelse return error.InvalidRequest) orelse return error.InvalidRequest;
         const name = fields.next();
         const root = fields.next();
-        if (fields.next() != null) return error.InvalidRequest;
+        const extra = fields.next();
+        if (fields.next() != null or (extra != null and command != .usb)) return error.InvalidRequest;
         switch (command) {
             .exec => return error.InvalidRequest,
+            .usb => return self.usbRequest(client, name orelse return error.InvalidRequest, root orelse return error.InvalidRequest, extra),
             .build_root => {
                 if (!sameOwner(client)) return error.NixBuilderAccessDenied;
                 const id = name orelse return error.InvalidRequest;
@@ -520,13 +547,17 @@ pub const Display = struct { fd: linux.fd_t, field: ?[:0]const u8 = null };
 pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8, display: ?Display) !u8 {
     // `exec --host-dotfiles <name> ...` keeps the dotfiles of the home in the guest.
     const host_dotfiles = given.len >= 2 and std.mem.eql(u8, given[0], "exec") and std.mem.eql(u8, given[1], "--host-dotfiles");
-    const args = if (host_dotfiles) args: {
+    const command_args = if (host_dotfiles) args: {
         const without = try init.arena.allocator().alloc([:0]const u8, given.len - 1);
         without[0] = given[0];
         @memcpy(without[1..], given[2..]);
         break :args without;
     } else given;
-    const command = std.meta.stringToEnum(Command, args[0]) orelse return error.InvalidRequest;
+    const command = std.meta.stringToEnum(Command, command_args[0]) orelse return error.InvalidRequest;
+    var usb_specs: std.ArrayList([:0]const u8) = .empty;
+    const args = if (command == .start) try splitUsbOptions(init.arena.allocator(), command_args, &usb_specs) else command_args;
+    var started_name: [64]u8 = undefined;
+    var started_len: usize = 0;
     const expected: usize = switch (command) {
         .start => 3,
         .list, .images => 1,
@@ -536,6 +567,7 @@ pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8,
         .import => if (args.len == 3) 3 else 2,
         .exec => 0,
         .desktop_input, .build_root => return error.InvalidRequest,
+        .usb => if (args.len == 3 and std.mem.eql(u8, args[1], "list")) 3 else 4,
     };
     if (command == .exec) {
         if (args.len < 2 or !storage.validName(args[1]) or (args.len >= 3 and !std.fs.path.isAbsolute(args[2]))) return error.InvalidRequest;
@@ -589,9 +621,67 @@ pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8,
     while (true) {
         const response = try receive(fd, &packet);
         switch (response[0]) {
+            'L' => {
+                if (command == .start and args.len < 2) {
+                    const name = std.mem.trimEnd(u8, response[1..], "\n");
+                    started_len = @min(name.len, started_name.len);
+                    @memcpy(started_name[0..started_len], name[0..started_len]);
+                }
+                try std.Io.File.stdout().writeStreamingAll(init.io, response[1..]);
+            },
+            'K' => break,
+            'X' => if (response.len == 2 and command == .exec) return response[1] else return error.InvalidDaemonResponse,
+            'E' => {
+                guest.writeDiagnostic(init.io, "brackish: {s}\n", .{response[1..]});
+                return 1;
+            },
+            else => return error.InvalidDaemonResponse,
+        }
+    }
+    if (usb_specs.items.len != 0) {
+        const name = if (args.len >= 2) args[1] else started_name[0..started_len];
+        for (usb_specs.items) |spec| {
+            const code = try runUsbRequest(init, &.{ "usb", "attach", name, spec });
+            if (code != 0) return code;
+        }
+    }
+    return 0;
+}
+
+/// Takes the `--usb <spec>` pairs out of a start command.
+fn splitUsbOptions(allocator: std.mem.Allocator, args: []const [:0]const u8, specs: *std.ArrayList([:0]const u8)) ![]const [:0]const u8 {
+    var kept: std.ArrayList([:0]const u8) = .empty;
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        if (std.mem.eql(u8, args[index], "--usb")) {
+            index += 1;
+            if (index == args.len) return error.InvalidRequest;
+            try specs.append(allocator, args[index]);
+        } else try kept.append(allocator, args[index]);
+    }
+    return kept.items;
+}
+
+fn runUsbRequest(init: std.process.Init, fields: []const []const u8) !u8 {
+    const fd = try connectClient(init);
+    defer _ = linux.close(fd);
+    var packet: [JobChannel.max_payload]u8 = undefined;
+    var length: usize = 0;
+    for (fields, 0..) |field, index| {
+        if (field.len >= packet.len - length - 1) return error.RequestTooLarge;
+        if (index != 0) {
+            packet[length] = 0;
+            length += 1;
+        }
+        @memcpy(packet[length..][0..field.len], field);
+        length += field.len;
+    }
+    try send(fd, packet[0..length]);
+    while (true) {
+        const response = try receive(fd, &packet);
+        switch (response[0]) {
             'L' => try std.Io.File.stdout().writeStreamingAll(init.io, response[1..]),
             'K' => return 0,
-            'X' => if (response.len == 2 and command == .exec) return response[1] else return error.InvalidDaemonResponse,
             'E' => {
                 guest.writeDiagnostic(init.io, "brackish: {s}\n", .{response[1..]});
                 return 1;

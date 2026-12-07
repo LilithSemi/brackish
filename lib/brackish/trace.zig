@@ -46,6 +46,7 @@ const sandbox_profile = @import("sandbox_profile.zig");
 
 const trace_events = @import("trace/events.zig");
 const trace_gpu = @import("trace/gpu.zig");
+const trace_usb = @import("trace/usb.zig");
 const trace_guest_memory = @import("trace/guest_memory.zig");
 const trace_mach_traps = @import("trace/mach_traps.zig");
 const trace_mach = @import("trace/mach.zig");
@@ -1363,6 +1364,7 @@ pub const SyscallContext = struct {
     notify_pid: *?linux.pid_t,
     configd_identity: ?[32]u8,
     descriptor_listener: ?linux.fd_t,
+    usb: *trace_usb.Host,
     gpu_devices: []const filesystem.RenderDevice,
     kernel_identity: *GuestKernelIdentity,
     wake_words: *[scratch_slots]u32,
@@ -1523,6 +1525,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     const allocator = std.heap.page_allocator;
     defer named_semaphores.entries.deinit(allocator);
     var keychain_job: KeychainJob = .{};
+    var usb_host: trace_usb.Host = .{};
+    defer usb_host.deinit();
+    usb_host.start();
     defer if (keychain_host) |host| keychain_job.cancel(host.io);
     defer processes.deinit(allocator);
     defer {
@@ -1634,7 +1639,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var powering_off = false;
     trace_events: while (true) {
         if (active_job_channel) |fd| {
-            if (!dispatchJob(fd, root_fd, session, memory.wake_fd, main_pid, &joined_job_namespace, &processes, &next_task_generation, &desktop_job, &x11_sockets))
+            if (!dispatchJob(fd, root_fd, session, memory.wake_fd, main_pid, &joined_job_namespace, &processes, &next_task_generation, &desktop_job, &x11_sockets, &usb_host))
                 active_job_channel = null;
         }
         if (desktop_job) |desktop| {
@@ -1646,6 +1651,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             }
         }
         if (keychain_host) |host| keychain_job.deliver(host.io, &processes, mach_wake_words, &kernel_log);
+        trace_usb.deliver(&usb_host, &processes, mach_wake_words);
         if (service_deadline) |deadline| {
             const ready = for (services) |item| {
                 const service = item orelse continue;
@@ -1664,12 +1670,16 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         }
         var raw_status: i32 = undefined;
         const ready = if (parked_stops != 0) readyParkedStop(&processes, &raw_status) else null;
-        const trace_deadline = if (keychain_job.future != null)
+        const base_deadline = if (keychain_job.future != null)
             @min(service_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 10 * std.time.ns_per_ms)
         else if (desktop_job != null)
             @min(service_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 100 * std.time.ns_per_ms)
         else
             service_deadline;
+        const trace_deadline = if (usb_host.needsPolling())
+            @min(base_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 20 * std.time.ns_per_ms)
+        else
+            base_deadline;
         const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stops_since_workqueue_scan)) orelse continue;
         const status: u32 = @bitCast(raw_status);
         const state = processes.getPtr(stopped_pid) orelse {
@@ -1728,6 +1738,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             state.event_sources.deinit(allocator);
             deinitMachMemory(state, allocator);
             RegisteredPort.release(state.registered_ports);
+            usb_host.releaseTask(stopped_pid);
             deinitLocalPorts(state, allocator);
             state.port_memberships.deinit(allocator);
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
@@ -2441,6 +2452,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             .configd_identity = configd_identity,
             .descriptor_listener = task_state.descriptor_listener orelse descriptor_listener,
             .gpu_devices = gpu_devices,
+            .usb = &usb_host,
             .kernel_identity = &kernel_identity,
             .wake_words = wake_words,
             .mach_wake_words = mach_wake_words,

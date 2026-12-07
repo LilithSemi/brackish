@@ -124,7 +124,11 @@
             cp -a ${pdArm.userland}/. "$out/"
           '';
           armImage = image: image.override { baseSystem = armUserspace; };
-          minimal = if arm then armImage images.image-arm64-virt-minimal else images.image-minimal;
+          usbPackages = lib.optional (pdTools ? iousblib) pdTools.iousblib;
+          minimalImage = if arm then armImage images.image-arm64-virt-minimal else images.image-minimal;
+          minimal = minimalImage.override (old: {
+            extraPackages = old.extraPackages ++ usbPackages;
+          });
           # The Wayland images leave out X11. Guest X11 clients use the host X server.
           x11Packages =
             if arm then
@@ -166,6 +170,7 @@
                 appleSdk
                 libSystem
                 corefoundation
+                iokit
                 ;
             }
             // lib.optionalAttrs arm { inherit (pdTools) targetTriple; }
@@ -195,11 +200,18 @@
                     pdArm.gluBuild
                     cursorTheme
                   ]
+                  ++ usbPackages
                   ++ x11Packages;
               })
             else
               images.image-wayland-minimal.override (old: {
-                extraPackages = old.extraPackages ++ [ cursorTheme ] ++ x11Packages;
+                extraPackages =
+                  old.extraPackages
+                  ++ [
+                    cursorTheme
+                  ]
+                  ++ usbPackages
+                  ++ x11Packages;
               });
           armWaylandWlroots =
             package:

@@ -826,6 +826,54 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     };
                     state.emulated_result = if (writeGuest(stopped_pid, args[2], std.mem.asBytes(&covered))) 0 else syscallError(.FAULT);
                 },
+                42 => preallocate: { // F_PREALLOCATE
+                    const flags = guestDescriptorFlags(stopped_pid, fd) orelse {
+                        state.emulated_result = syscallError(.BADF);
+                        break :preallocate;
+                    };
+                    if (flags.PATH or flags.ACCMODE == .RDONLY) {
+                        state.emulated_result = syscallError(if (flags.PATH) .BADF else .PERM);
+                        break :preallocate;
+                    }
+                    const Store = extern struct { flags: u32, position_mode: i32, offset: i64, length: i64, allocated: i64 };
+                    var store: Store = undefined;
+                    if (!readGuest(stopped_pid, args[2], std.mem.asBytes(&store))) {
+                        state.emulated_result = syscallError(.FAULT);
+                        break :preallocate;
+                    }
+                    var stat: filesystem.Stat64 = undefined;
+                    const queried = readGuestDescriptorStat(stopped_pid, root_fd, fd, &stat);
+                    if (linux.errno(queried) != .SUCCESS) {
+                        state.emulated_result = @bitCast(queried);
+                        break :preallocate;
+                    }
+                    // The position mode is F_PEOFPOSMODE (3) or F_VOLPOSMODE (4).
+                    const base: i64 = switch (store.position_mode) {
+                        3 => stat.size,
+                        4 => 0,
+                        else => {
+                            state.emulated_result = syscallError(.INVAL);
+                            break :preallocate;
+                        },
+                    };
+                    const start = std.math.add(i64, base, store.offset) catch -1;
+                    if (start < 0 or store.length < 0 or stat.mode & linux.S.IFMT != linux.S.IFREG) {
+                        state.emulated_result = syscallError(.INVAL);
+                        break :preallocate;
+                    }
+                    store.allocated = store.length;
+                    if (!writeGuest(stopped_pid, args[2], std.mem.asBytes(&store))) {
+                        state.emulated_result = syscallError(.FAULT);
+                        break :preallocate;
+                    }
+                    if (store.length == 0) {
+                        state.emulated_result = 0;
+                        break :preallocate;
+                    }
+                    setArguments(regs, .{ args[0], linux.FALLOC.FL_KEEP_SIZE, @intCast(start), @intCast(store.length), 0, 0 });
+                    state.restore_args = args;
+                    host_number.* = @backingInt(linux.SYS.fallocate);
+                },
                 99 => punch_hole: { // F_PUNCHHOLE
                     const flags = guestDescriptorFlags(stopped_pid, fd) orelse {
                         state.emulated_result = syscallError(.BADF);
@@ -895,7 +943,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     state.restore_args = args;
                     host_number.* = @backingInt(linux.SYS.fadvise64);
                 },
-                else => {},
+                else => kernel_log.print("brackish: unsupported fcntl command {d} in pid {d}\n", .{ args[1], stopped_pid }),
             }
         },
         bsdNumber(33) => state.emulated_result = guestAccess(stopped_pid, root_fd, task_state.working_directory.path(), -2, args[0], args[1], 0, metadata_policy),

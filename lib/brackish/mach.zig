@@ -183,6 +183,8 @@ pub const LocalMessage = struct {
     sender: Sender = .{},
     payload: []u8,
     descriptors: ?[]PortDescriptor = null,
+    /// A local port name that a kernel notification delivers as its remote port.
+    remote_name: u32 = 0,
 
     pub fn deinit(self: LocalMessage, allocator: std.mem.Allocator) void {
         allocator.free(self.payload);
@@ -204,12 +206,15 @@ pub const port_out_of_line_capacity = 16 * 1024 * 1024;
 pub const GpuMatch = enum { all, agx, pci };
 
 pub const LocalPort = struct {
-    kind: enum { receive, set, dead, send, send_once, task, clock, iokit_main, iokit_iterator, framebuffer_service, gpu_service, gpu_device, gpu_connection, framebuffer_connection, framebuffer_presenter } = .receive,
+    kind: enum { receive, set, dead, send, send_once, task, clock, iokit_main, iokit_iterator, framebuffer_service, gpu_service, gpu_device, gpu_connection, framebuffer_connection, framebuffer_presenter, usb_device, usb_interface, usb_device_connection, usb_interface_connection, usb_iterator } = .receive,
     refs: u16 = 0,
     iokit_iterator_entry: ?enum { framebuffer_service, gpu_service, gpu_device, iokit_main } = null,
     iokit_iterator_index: usize = 0,
     iokit_gpu_minor: ?u8 = null,
     iokit_gpu_match: ?GpuMatch = null,
+    usb_key: u16 = 0,
+    usb_interface: u8 = 0,
+    usb_slot: u8 = 0,
     target: ?Endpoint = null,
     receive_identity: ?Endpoint = null,
     guard: ?u64 = null,
@@ -264,7 +269,7 @@ pub const LocalPort = struct {
             .set => 1 << 19,
             .send_once => 1 << 18,
             .dead => 1 << 20,
-            .send, .task, .clock, .iokit_main, .iokit_iterator, .framebuffer_service, .gpu_service, .gpu_device, .gpu_connection, .framebuffer_connection, .framebuffer_presenter => port_type_send,
+            .send, .task, .clock, .iokit_main, .iokit_iterator, .framebuffer_service, .gpu_service, .gpu_device, .gpu_connection, .framebuffer_connection, .framebuffer_presenter, .usb_device, .usb_interface, .usb_device_connection, .usb_interface_connection, .usb_iterator => port_type_send,
         };
     }
 
@@ -860,7 +865,7 @@ pub fn framebufferMethodReply(message: []const u8, geometry: @import("Framebuffe
 pub const gpu_registry_id: u64 = 0x100000001;
 /// An XML property value in a bounded buffer. The length counts the closing NUL.
 pub const IOKitProperty = struct {
-    pub const capacity = 512;
+    pub const capacity = 3072;
 
     bytes: [capacity]u8 = undefined,
     len: u32 = 0,
@@ -869,7 +874,7 @@ pub const IOKitProperty = struct {
         return property.bytes[0..property.len];
     }
 
-    fn append(property: *IOKitProperty, text: []const u8) bool {
+    pub fn append(property: *IOKitProperty, text: []const u8) bool {
         if (property.len + text.len > capacity) return false;
         @memcpy(property.bytes[property.len..][0..text.len], text);
         property.len += @intCast(text.len);

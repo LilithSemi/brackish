@@ -13,6 +13,7 @@ const trace = @import("../trace.zig");
 const trace_guest_memory = @import("guest_memory.zig");
 const trace_mach = @import("mach.zig");
 const trace_processes = @import("processes.zig");
+const trace_usb = @import("usb.zig");
 
 const readGuest = trace_guest_memory.readGuest;
 const writeGuest = trace_guest_memory.writeGuest;
@@ -157,7 +158,20 @@ fn openGpuRenderNode(root_fd: linux.fd_t, minor: u8) ?linux.fd_t {
     return if (linux.errno(opened) == .SUCCESS) @intCast(opened) else null;
 }
 
-pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task: *TraceState, display: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, destination: u32, id: u32, address: usize, sent: usize, capacity: usize, log: *sysctl.KernelMessages) ?isize {
+pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task: *TraceState, display: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, usb: *trace_usb.Host, destination: u32, id: u32, address: usize, sent: usize, capacity: usize, log: *sysctl.KernelMessages) ?isize {
+    if (trace_usb.handle(.{
+        .host = usb,
+        .pid = pid,
+        .task_pid = state.thread_group orelse pid,
+        .state = state,
+        .task = task,
+        .destination = destination,
+        .id = id,
+        .address = address,
+        .sent = sent,
+        .capacity = capacity,
+        .log = log,
+    })) |result| return result;
     const no_device = 0xe00002c0;
     const not_found = 0xe00002f0;
     const port = task.local_ports.get(destination);

@@ -234,6 +234,9 @@ fn prepareRuntimeParents(lower: [:0]const u8, upper: [:0]const u8) !void {
 fn prepareUserFolders(lower: [:0]const u8, upper: [:0]const u8) !void {
     const directory = "/private/var/folders";
     try prepareWritableGuestPath(lower, upper, directory, &.{ directory, "/private/var", "/private", "/" }, 0o755);
+    // The lower layer is read-only. libSystem makes the per-user folders in this directory.
+    const shared = directory ++ "/pd";
+    try prepareWritableGuestPath(lower, upper, shared, &.{ shared, directory, "/private/var", "/private", "/" }, 0o1777);
 }
 
 fn prepareSecurityDirectory(lower: [:0]const u8, upper: [:0]const u8) !void {

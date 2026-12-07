@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run every guest test under Brackish. Usage: run.sh <brackish> <rootfs> <out dir> [daemon dir]
 # The rootfs comes from the puredarwin-test-rootfs package.
+# BRACKISH_TEST_USB names one host device by bus-port, such as 1-1.1. It adds the USB tests, which need that device.
 set -u
 B=$1 ROOTFS=$2 OUT=$3
 export BRACKISH_DAEMON_DIR=${4:-$(mktemp -d)}
@@ -11,7 +12,11 @@ mkdir -p "$OUT" "$BRACKISH_DAEMON_DIR"
 "$B" daemon > "$OUT/daemon.log" 2>&1 &
 daemon=$!
 for _ in 1 2 3 4 5 6 7 8 9 10; do "$B" list > /dev/null 2>&1 && break; sleep 1; done
-"$B" start tests "$ROOTFS" > /dev/null
+if [ -n "${BRACKISH_TEST_USB:-}" ]; then
+	"$B" start --usb "$BRACKISH_TEST_USB" tests "$ROOTFS" > /dev/null
+else
+	"$B" start tests "$ROOTFS" > /dev/null
+fi
 # launchd empties /tmp while it boots. A test that starts before that loses its files.
 sleep 10
 fail=0
@@ -23,6 +28,33 @@ for t in $tests; do
 	[ "$t" = hello_dyld ] && want=3
 	if [ $rc -eq $want ]; then echo "PASS $t"; else echo "FAIL $t (exit $rc)"; fail=1; fi
 done
+if [ -n "${BRACKISH_TEST_USB:-}" ]; then
+	for t in usbmatch usbftdi; do
+		timeout 60 "$B" exec tests "/usr/local/bin/$t" > "$OUT/$t.out" 2>&1
+		rc=$?
+		if [ $rc -eq 0 ]; then echo "PASS $t"; else echo "FAIL $t (exit $rc)"; fail=1; fi
+	done
+	# Hotplug: the guest watches while the device leaves and comes back.
+	"$B" usb detach tests "$BRACKISH_TEST_USB" > /dev/null
+	timeout 40 "$B" exec tests /usr/local/bin/usbwatch > "$OUT/usbwatch.out" 2>&1 &
+	watcher=$!
+	sleep 6
+	"$B" usb attach tests "$BRACKISH_TEST_USB" > /dev/null
+	sleep 3
+	"$B" usb detach tests "$BRACKISH_TEST_USB" > /dev/null
+	wait $watcher
+	rc=$?
+	if [ $rc -eq 0 ]; then echo "PASS usbwatch"; else echo "FAIL usbwatch (exit $rc)"; fail=1; fi
+	# A guest that still holds the interface when the instance stops must not keep the device from the host.
+	"$B" usb attach tests "$BRACKISH_TEST_USB" > /dev/null
+	timeout 300 "$B" exec tests /usr/local/bin/usbhold > "$OUT/usbhold.out" 2>&1 &
+	claimed=0
+	for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+		sleep 2
+		if [ "$(basename "$(readlink "/sys/bus/usb/devices/$BRACKISH_TEST_USB:1.0/driver")")" = usbfs ]; then claimed=1; break; fi
+	done
+	if [ $claimed -eq 1 ]; then echo "PASS usbhold claims the interface"; else echo "FAIL usbhold claims the interface"; fail=1; fi
+fi
 # root_escape needs a root whose /etc holds links that point at host files: the system tree with an /etc of its own
 esc=$OUT/escape-root
 rm -rf "$esc"
@@ -43,6 +75,11 @@ if [ $rc -eq 0 ]; then echo "PASS root_escape"; else echo "FAIL root_escape (exi
 "$B" stop escape > /dev/null 2>&1
 "$B" rm escape > /dev/null 2>&1
 "$B" stop tests > /dev/null 2>&1
+if [ -n "${BRACKISH_TEST_USB:-}" ]; then
+	# The host driver must be back after the guest let go of the interface.
+	sleep 1
+	if [ -e "/sys/bus/usb/devices/$BRACKISH_TEST_USB:1.0/driver" ]; then echo "PASS usb host driver reattached"; else echo "FAIL usb host driver reattached"; fail=1; fi
+fi
 "$B" rm tests > /dev/null 2>&1
 kill $daemon 2> /dev/null
 exit $fail

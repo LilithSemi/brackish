@@ -152,12 +152,27 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 // can immediately discard private dirty pages.
                 4 => linux.MADV.COLD,
                 5 => linux.MADV.FREE,
+                // ZERO_WIRED_PAGES, FREE_REUSABLE, FREE_REUSE and CAN_REUSE only let the kernel reclaim pages.
+                6, 7, 8, 9 => {
+                    state.emulated_result = 0;
+                    break :advice_call;
+                },
                 else => {
                     state.emulated_result = syscallError(.INVAL);
                     break :advice_call;
                 },
             };
+            // A guest range can cover part of a host page. Only whole host pages take the hint.
+            const host_page = std.heap.pageSize();
+            const start = std.mem.alignForward(usize, args[0], host_page);
+            const end = std.mem.alignBackward(usize, args[0] +| args[1], host_page);
+            if (end <= start) {
+                state.emulated_result = 0;
+                break :advice_call;
+            }
             var host_args = args;
+            host_args[0] = start;
+            host_args[1] = end - start;
             host_args[2] = advice;
             setArguments(regs, host_args);
             state.restore_args = args;

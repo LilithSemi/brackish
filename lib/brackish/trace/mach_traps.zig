@@ -288,7 +288,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         state.emulated_result = @bitCast(commpage.machNow());
     }
     if (number == machNumber(47) or number == machNumber(31)) {
-        const result = guestMachMessage(stopped_pid, regs, session, root_fd, state, task_state, topology, scratch_address, host_number, processes, mach_wake_words, bootstrap, if (desktop_job.*) |desktop| desktop.display else framebuffer_session, gpu_devices, config_pid.*, notify_pid.*, kernel_log, keychain_host, keychain_job);
+        const result = guestMachMessage(stopped_pid, regs, session, root_fd, state, task_state, topology, scratch_address, host_number, processes, mach_wake_words, bootstrap, if (desktop_job.*) |desktop| desktop.display else framebuffer_session, gpu_devices, ctx.usb, config_pid.*, notify_pid.*, kernel_log, keychain_host, keychain_job);
         if (result == defer_mach_mapping) {
             // Keep the tracee at this stop until fork has finished
             // taking its descriptor-table and mapping snapshots.

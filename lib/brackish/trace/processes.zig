@@ -18,6 +18,7 @@ const trace_events = @import("events.zig");
 const trace_guest_memory = @import("guest_memory.zig");
 const trace_paths = @import("paths.zig");
 const trace_sockets = @import("sockets.zig");
+const trace_usb = @import("usb.zig");
 const X11 = @import("../X11.zig");
 const Account = @import("../Account.zig");
 
@@ -1267,10 +1268,15 @@ pub const DesktopJob = struct {
     }
 };
 
-pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob, x11_sockets: *X11.Sockets) bool {
+pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob, x11_sockets: *X11.Sockets, usb: *trace_usb.Host) bool {
     var buffer: [JobChannel.max_payload]u8 = undefined;
     const received = JobChannel.receive(channel, &buffer) catch |err| return err == error.InvalidJobRequest;
     const job = received orelse return true;
+    if (std.mem.startsWith(u8, job.payload, "usb\x00") and job.files().len >= 4) {
+        defer job.deinit();
+        usbJob(job, usb);
+        return true;
+    }
     if (job.files().len != 4 and job.files().len != 5 and job.files().len != 7 and job.files().len != 11) {
         if (job.files().len >= 4) JobChannel.reply(job.descriptors[3], "EInvalidJobRequest");
         job.deinit();
@@ -1415,7 +1421,8 @@ fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wak
     generation.* = next_generation;
     processes.putAssumeCapacity(pid, .{
         .working_directory = working_directory,
-        .bootstrap_port = launchd.bootstrap_port,
+        // launchd clears its own bootstrap port, which would leave the job without a bootstrap server.
+        .bootstrap_port = if (launchd.bootstrap_port == .none) .builtin else launchd.bootstrap_port,
         .task_generation = next_generation,
         .namespace_pid = guest_process.nestedPid(pid),
         .job_client = fds[3],
@@ -1964,4 +1971,21 @@ fn guestCredentials(caller: *const Account.Caller) trace.GuestCredentials {
     ids.group_count = @min(groups.len, ids.groups.len);
     @memcpy(ids.groups[0..ids.group_count], groups[0..ids.group_count]);
     return ids;
+}
+
+fn usbJob(job: JobChannel.Request, usb: *trace_usb.Host) void {
+    const client = job.descriptors[3];
+    const rest = job.payload["usb\x00".len..];
+    const split = std.mem.indexOfScalar(u8, rest, 0) orelse rest.len;
+    const argument = if (split < rest.len) rest[split + 1 ..] else "";
+    var out: [4096]u8 = undefined;
+    const text = trace_usb.handleJob(usb, rest[0..split], argument, &out);
+    if (text.len != 0 and text[0] == 'E') return JobChannel.reply(client, text);
+    if (text.len > 1) {
+        var packet: [4100]u8 = undefined;
+        packet[0] = 'L';
+        @memcpy(packet[1..][0..text.len], text);
+        JobChannel.reply(client, packet[0 .. text.len + 1]);
+    }
+    JobChannel.reply(client, "K");
 }

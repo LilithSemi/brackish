@@ -1,5 +1,5 @@
 //! Emulation of arm64 instructions that the host CPU may lack: SHA3, FEAT_LSE
-//! atomics, FEAT_LRCPC LDAPR, FEAT_DotProd and half-precision FCMP and FMOV.
+//! atomics, FEAT_LRCPC LDAPR, FEAT_LRCPC2 LDAPUR and STLUR, FEAT_DotProd and half-precision FCMP and FMOV.
 //! The decoder works on a register snapshot and a memory interface, so it
 //! does not depend on the tracer.
 const std = @import("std");
@@ -10,23 +10,25 @@ comptime {
     std.debug.assert(builtin.cpu.arch.endian() == .little);
 }
 
-pub const Family = enum { sha3, lse, lrcpc, dotprod, fp16 };
+pub const Family = enum { sha3, lse, lrcpc, lrcpc2, dotprod, fp16 };
 
 /// Families that the caller wants emulated.
 pub const Features = struct {
     sha3: bool = false,
     lse: bool = false,
     lrcpc: bool = false,
+    lrcpc2: bool = false,
     dotprod: bool = false,
     fp16: bool = false,
 
-    pub const all: Features = .{ .sha3 = true, .lse = true, .lrcpc = true, .dotprod = true, .fp16 = true };
+    pub const all: Features = .{ .sha3 = true, .lse = true, .lrcpc = true, .lrcpc2 = true, .dotprod = true, .fp16 = true };
 
     pub fn has(self: Features, kind: Family) bool {
         return switch (kind) {
             .sha3 => self.sha3,
             .lse => self.lse,
             .lrcpc => self.lrcpc,
+            .lrcpc2 => self.lrcpc2,
             .dotprod => self.dotprod,
             .fp16 => self.fp16,
         };
@@ -42,19 +44,21 @@ pub const Features = struct {
         const atomics = 1 << 8;
         const fphp = 1 << 9;
         const lrcpc = 1 << 15;
+        const ilrcpc = 1 << 26;
         const sha3 = 1 << 17;
         const asimddp = 1 << 20;
         return .{
             .sha3 = hwcap & sha3 == 0,
             .lse = hwcap & atomics == 0,
             .lrcpc = hwcap & lrcpc == 0,
+            .lrcpc2 = hwcap & ilrcpc == 0,
             .dotprod = hwcap & asimddp == 0,
             .fp16 = hwcap & fphp == 0,
         };
     }
 
     pub fn any(self: Features) bool {
-        return self.sha3 or self.lse or self.lrcpc or self.dotprod or self.fp16;
+        return self.sha3 or self.lse or self.lrcpc or self.lrcpc2 or self.dotprod or self.fp16;
     }
 };
 
@@ -90,6 +94,7 @@ pub fn family(instruction: u32) ?Family {
     if (isFp16(instruction)) return .fp16;
     if (isDotProduct(instruction)) return .dotprod;
     if (isLoadAcquirePc(instruction)) return .lrcpc;
+    if (isLoadAcquireUnscaled(instruction)) return .lrcpc2;
     if (isAtomic(instruction)) return .lse;
     return null;
 }
@@ -123,6 +128,7 @@ pub fn emulate(state: *State, instruction: u32, memory: Memory, enabled: Feature
         .fp16 => emulateFp16(state, instruction),
         .dotprod => emulateDotProduct(state, instruction),
         .lrcpc => emulateLoadAcquirePc(state, instruction, memory),
+        .lrcpc2 => emulateLoadAcquireUnscaled(state, instruction, memory),
         .lse => emulateAtomic(state, instruction, memory),
     };
     if (outcome == .done) state.pc +%= 4;
@@ -153,6 +159,14 @@ fn isDotProduct(instruction: u32) bool {
 fn isLoadAcquirePc(instruction: u32) bool {
     return instruction & 0x3F200C00 == 0x38200000 and instruction >> 15 & 1 == 1 and
         instruction >> 12 & 7 == 4 and instruction >> 16 & 0x1F == 31;
+}
+
+/// LDAPUR, LDAPURS and STLUR with a 9-bit signed offset.
+fn isLoadAcquireUnscaled(instruction: u32) bool {
+    if (instruction & 0x3F200C00 != 0x19000000) return false;
+    const size = instruction >> 30;
+    const opc = instruction >> 22 & 3;
+    return opc < 2 or (opc == 2 and size < 3) or (opc == 3 and size < 2);
 }
 
 fn isAtomic(instruction: u32) bool {
@@ -288,6 +302,30 @@ fn emulateLoadAcquirePc(state: *State, instruction: u32, memory: Memory) Outcome
     return .done;
 }
 
+fn emulateLoadAcquireUnscaled(state: *State, instruction: u32, memory: Memory) Outcome {
+    const size = instruction >> 30;
+    const opc = instruction >> 22 & 3;
+    const bytes = @as(usize, 1) << @intCast(size);
+    const rn = instruction >> 5 & 0x1F;
+    const rt = instruction & 0x1F;
+    const offset: i9 = @bitCast(@as(u9, @truncate(instruction >> 12)));
+    const address = baseAddress(state, rn) +% @as(u64, @bitCast(@as(i64, offset)));
+    var buffer: [8]u8 = @splat(0);
+    if (opc == 0) {
+        std.mem.writeInt(u64, &buffer, registerValue(state, rt), .little);
+        if (!memory.write(memory.context, address, buffer[0..bytes])) return .fault;
+        return .done;
+    }
+    if (!memory.read(memory.context, address, buffer[0..bytes])) return .fault;
+    var value = std.mem.readInt(u64, &buffer, .little);
+    if (opc >= 2) {
+        value = @bitCast(signExtend(value, bytes));
+        if (opc == 3) value &= 0xFFFFFFFF;
+    }
+    setRegister(state, rt, value);
+    return .done;
+}
+
 fn emulateAtomic(state: *State, instruction: u32, memory: Memory) Outcome {
     if (instruction & 0xBFA07C00 == 0x08207C00) return emulateCompareSwapPair(state, instruction, memory);
     const bytes = @as(usize, 1) << @intCast(instruction >> 30);
@@ -418,8 +456,8 @@ test "unrelated instructions and disabled families are left alone" {
 
 test "host capability bits select the missing families" {
     const none = Features.missing(0);
-    try std.testing.expect(none.sha3 and none.lse and none.lrcpc and none.dotprod and none.fp16);
-    const full = Features.missing((1 << 8) | (1 << 9) | (1 << 15) | (1 << 17) | (1 << 20));
+    try std.testing.expect(none.sha3 and none.lse and none.lrcpc and none.lrcpc2 and none.dotprod and none.fp16);
+    const full = Features.missing((1 << 8) | (1 << 9) | (1 << 15) | (1 << 17) | (1 << 20) | (1 << 26));
     try std.testing.expect(!full.any());
     try std.testing.expect(Features.missing(1 << 8).sha3);
     try std.testing.expect(!Features.missing(1 << 8).lse);
@@ -664,6 +702,23 @@ test "ldapr loads with zero extension" {
     try std.testing.expectEqual(@as(u64, 0x1122334455667788), state.x[1]);
     _ = run(&state, 0x38bfc061, &memory); // ldaprb w1, [x3]
     try std.testing.expectEqual(@as(u64, 0x88), state.x[1]);
+}
+
+test "lrcpc2 stlur and ldapur use a signed offset" {
+    var memory: TestMemory = .{};
+    var state = testState();
+    state.x[3] += 24;
+    state.x[1] = 0x1122334455667788;
+    try std.testing.expectEqual(Outcome.done, run(&state, 0xd91f8061, &memory)); // stlur x1, [x3, #-8]
+    try std.testing.expectEqual(@as(u64, 0x1122334455667788), memory.get(u64, 16));
+    state.x[1] = 0;
+    try std.testing.expectEqual(Outcome.done, run(&state, 0xd95f8061, &memory)); // ldapur x1, [x3, #-8]
+    try std.testing.expectEqual(@as(u64, 0x1122334455667788), state.x[1]);
+    memory.set(u8, 16, 0x80);
+    try std.testing.expectEqual(Outcome.done, run(&state, 0x199f8061, &memory)); // ldapursb x1, [x3, #-8]
+    try std.testing.expectEqual(@as(u64, 0xFFFFFFFFFFFFFF80), state.x[1]);
+    try std.testing.expectEqual(Outcome.done, run(&state, 0x19df8061, &memory)); // ldapursb w1, [x3, #-8]
+    try std.testing.expectEqual(@as(u64, 0xFFFFFF80), state.x[1]);
 }
 
 test "memory faults leave the state unchanged" {

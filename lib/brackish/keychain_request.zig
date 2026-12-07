@@ -112,6 +112,23 @@ pub const PropertyList = struct {
         return found;
     }
 
+    /// Write the attribute names into `out`, separated by commas, for diagnostics.
+    pub fn names(self: PropertyList, out: []u8) []const u8 {
+        var list = self;
+        var len: usize = 0;
+        while (list.next() catch null) |pair| {
+            const need = pair.name.len + 1;
+            if (len + need > out.len) break;
+            if (len != 0) {
+                out[len] = ',';
+                len += 1;
+            }
+            @memcpy(out[len..][0..pair.name.len], pair.name);
+            len += pair.name.len;
+        }
+        return out[0..len];
+    }
+
     fn next(self: *PropertyList) ParseError!?struct { name: []const u8, value: Value } {
         if (self.entries.len == 0) return null;
         const pair = try take(&self.entries);

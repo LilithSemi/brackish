@@ -18,6 +18,7 @@ const trace_events = @import("events.zig");
 const trace_foreign_task = @import("foreign_task.zig");
 const trace_guest_memory = @import("guest_memory.zig");
 const trace_iokit = @import("iokit.zig");
+const trace_usb = @import("usb.zig");
 const trace_paths = @import("paths.zig");
 const trace_pages = @import("pages.zig");
 const guestThreadId = @import("processes.zig").guestThreadId;
@@ -598,10 +599,13 @@ pub fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, r
                 0;
             const complex: u32 = if (descriptors != null or has_out_of_line) mach.LocalMessage.complex_bit else 0;
             std.mem.writeInt(u32, message[0..4], complex | (disposition << 8) | reply_disposition, .little);
-            std.mem.writeInt(u32, message[8..12], reply, .little);
+            std.mem.writeInt(u32, message[8..12], if (reply != 0) reply else queued.remote_name, .little);
             if (!writeGuest(pid, receive.address, message[0..length])) {
                 if (reply != 0) removeLocalPort(task, reply);
                 return mach.invalid_data;
+            }
+            if (reply == 0 and queued.remote_name != 0) {
+                if (task.local_ports.getPtr(queued.remote_name)) |remote| remote.refs +|= 1;
             }
             delivered = true;
             if (descriptors) |rights| {
@@ -1623,8 +1627,9 @@ fn queueHostKeychainReply(pid: linux.pid_t, address: usize, sent_size: usize, id
     _ = call.request.genericPassword() catch |err| {
         const persistent = ((call.request.query.find("r_PersistentRef") catch null) != null or
             (call.request.query.find("v_PersistentRef") catch null) != null);
-        kernel_log.print("Keychain: pid {d} {s} not handled by host bridge ({s}{s})\n", .{
-            task_pid, @tagName(call.request.operation), @errorName(err), if (persistent) ", persistent reference" else "",
+        var names: [120]u8 = undefined;
+        kernel_log.print("Keychain: pid {d} {s} not handled by host bridge ({s}{s}) query: {s}\n", .{
+            task_pid, @tagName(call.request.operation), @errorName(err), if (persistent) ", persistent reference" else "", call.request.query.names(&names),
         });
         return null;
     };
@@ -2106,7 +2111,7 @@ fn machExceptionPending(processes: *TraceProcesses, state: *TraceState) bool {
     return false;
 }
 
-pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task_state: *TraceState, topology: cpu.Topology, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages, keychain_host: ?SecretService.Host, keychain_job: *KeychainJob) isize {
+pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task_state: *TraceState, topology: cpu.Topology, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, usb: *trace_usb.Host, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages, keychain_host: ?SecretService.Host, keychain_job: *KeychainJob) isize {
     const retry_deadline = state.mach_send_deadline;
     state.mach_send_deadline = null;
     const msg2 = isMachMessage2(regs.*);
@@ -2155,7 +2160,10 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                 };
             }
         }
-        if (ioKitRegistry(pid, root_fd, state, task_state, framebuffer_session, gpu_devices, destination, id, address, sent_size, receive_size, kernel_log)) |result| return result;
+        if (ioKitRegistry(pid, root_fd, state, task_state, framebuffer_session, gpu_devices, usb, destination, id, address, sent_size, receive_size, kernel_log)) |result| {
+            if (result == trace_usb.deferred) return beginMachReceive(pid, regs, state, task_state, scratch_address, host_number, processes, wake_words, args, receive_size);
+            return result;
+        }
         if (id == 3405) { // task_info: a task name permits metadata queries.
             if (task_state.local_ports.getPtr(destination)) |right| {
                 if (right.kind == .task) {

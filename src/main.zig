@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !u8 {
             try daemon.serve(init);
             return 0;
         }
-        for ([_][]const u8{ "start", "list", "ps", "stop", "rm", "exec", "dmesg" }) |command| {
+        for ([_][]const u8{ "start", "list", "ps", "stop", "rm", "exec", "dmesg", "usb" }) |command| {
             if (!std.mem.eql(u8, args[1], command)) continue;
             return daemon.runClient(init, args[1..]) catch |err| {
                 guest_launch.writeDiagnostic(init.io, "brackish: {s}: {s}\n", .{ command, @errorName(err) });
@@ -65,7 +65,7 @@ pub fn main(init: std.process.Init) !u8 {
             guest_launch.writeDiagnostic(init.io, "brackish: window: {s}\n", .{@errorName(err)});
             return 1;
         };
-    guest_launch.writeDiagnostic(init.io, "usage: brackish desktop <container-id> [<absolute guest executable> [args...]]\n       brackish window <container-id> <absolute guest executable> [args...]\n       brackish daemon\n       brackish start [name [image or rootfs]]\n       brackish list\n       brackish ps [--all]\n       brackish dmesg [name]\n       brackish stop <name>\n       brackish rm <name>\n       brackish exec [--host-dotfiles] <name> [<absolute guest executable> [args...]]\n       brackish images\n       brackish rmi <image>\n       brackish import <disk image> [name]\n       brackish nix-builder <image, container-id, or absolute rootfs> <build.json>\n", .{});
+    guest_launch.writeDiagnostic(init.io, "usage: brackish desktop <container-id> [<absolute guest executable> [args...]]\n       brackish window <container-id> <absolute guest executable> [args...]\n       brackish daemon\n       brackish start [--usb <device>]... [name [image or rootfs]]\n       brackish usb attach|detach <name> <device>\n       brackish usb list <name>\n       brackish list\n       brackish ps [--all]\n       brackish dmesg [name]\n       brackish stop <name>\n       brackish rm <name>\n       brackish exec [--host-dotfiles] <name> [<absolute guest executable> [args...]]\n       brackish images\n       brackish rmi <image>\n       brackish import <disk image> [name]\n       brackish nix-builder <image, container-id, or absolute rootfs> <build.json>\n", .{});
     return 2;
 }
 
