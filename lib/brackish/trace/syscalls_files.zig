@@ -555,6 +555,27 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 state.emulated_result = guestDeviceType(stopped_pid, state.thread_group orelse stopped_pid, root_fd, fd, args[2]);
             },
             0x40487413, 0x80487414, 0x80487415, 0x80487416 => state.emulated_result = guestTermios(stopped_pid, state.thread_group orelse stopped_pid, root_fd, args[0], args[1], args[2]),
+            0x80047410 => { // TIOCFLUSH
+                if (args[0] == @as(usize, @intCast(root_fd))) {
+                    state.emulated_result = syscallError(.BADF);
+                } else {
+                    var flags: u32 = undefined;
+                    if (!readGuest(stopped_pid, args[2], std.mem.asBytes(&flags))) {
+                        state.emulated_result = syscallError(.FAULT);
+                    } else if (flags != 0 and flags & 3 == 0) {
+                        state.emulated_result = 0;
+                    } else {
+                        const selector: usize = switch (flags & 3) {
+                            1 => 0, // FREAD -> TCIFLUSH
+                            2 => 1, // FWRITE -> TCOFLUSH
+                            else => 2, // Both directions, including Darwin's zero mask.
+                        };
+                        setArguments(regs, .{ args[0], 0x540b, selector, 0, 0, 0 }); // TCFLSH
+                        state.restore_args = args;
+                        host_number.* = @backingInt(linux.SYS.ioctl);
+                    }
+                }
+            },
             0x20007454, 0x40807453, 0x20007452, 0x20007461 => {
                 if (args[0] == @as(usize, @intCast(root_fd))) {
                     state.emulated_result = syscallError(.BADF);

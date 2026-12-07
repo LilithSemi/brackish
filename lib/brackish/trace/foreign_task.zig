@@ -576,7 +576,6 @@ fn hostMessage(ctx: Context) isize {
     return reply(ctx, mach.portReply(ctx.id, processor_set_control_port, &buffer));
 }
 
-
 fn residentBytes(pid: linux.pid_t) ?u64 {
     var path: [48]u8 = undefined;
     var buffer: [1024]u8 = undefined;

@@ -53,6 +53,8 @@ pub fn run(init: std.process.Init, root: [:0]const u8, json_path: [:0]const u8) 
         entry.* = try std.fmt.allocPrintSentinel(allocator, "{s}={s}", .{ key, value }, 0);
     }
 
+    const fixed_output = try isFixedOutput(io, allocator, request);
+
     const rootfs = if (std.fs.path.isAbsolute(root))
         root
     else
@@ -69,7 +71,7 @@ pub fn run(init: std.process.Init, root: [:0]const u8, json_path: [:0]const u8) 
         _ = linux.close(workspace.lock);
         if (linux.errno(linux.prctl(1, @backingInt(linux.SIG.KILL), 0, 0, 0)) != .SUCCESS or
             linux.getppid() != parent) linux.exit(125); // PR_SET_PDEATHSIG
-        const code = build(rootfs, workspace.path, staged_store, request, env) catch |err| blk: {
+        const code = build(rootfs, workspace.path, staged_store, request, env, fixed_output) catch |err| blk: {
             var threaded: std.Io.Threaded = .init_single_threaded;
             guest_launch.writeDiagnostic(threaded.io(), "brackish: nix-builder: {s}\n", .{@errorName(err)});
             break :blk 1;
@@ -82,6 +84,25 @@ pub fn run(init: std.process.Init, root: [:0]const u8, json_path: [:0]const u8) 
     if (code != 0) return code;
     try publish(init, staged_store, request);
     return 0;
+}
+
+/// Nix gives network access only to fixed-output derivations, which have an
+/// `outputHash` attribute. A derivation with structured attributes keeps it in
+/// `.attrs.json` in the build directory, not in the environment.
+fn isFixedOutput(io: std.Io, allocator: std.mem.Allocator, request: Request) !bool {
+    if (request.env.map.contains("outputHash")) return true;
+    const attrs_path = request.env.map.get("NIX_ATTRS_JSON_FILE") orelse return false;
+    if (!within(request.tmpDirInSandbox, attrs_path)) return error.InvalidNixAttributesPath;
+    const relative = attrs_path[request.tmpDirInSandbox.len + 1 ..];
+    if (!absolutePath(attrs_path)) return error.InvalidNixAttributesPath;
+    const directory = try Dir.openDirAbsolute(io, request.tmpDir, .{});
+    defer directory.close(io);
+    const json = try directory.readFileAlloc(io, relative, allocator, .limited(64 * 1024 * 1024));
+    const attributes = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
+    return switch (attributes) {
+        .object => |object| object.contains("outputHash"),
+        else => error.InvalidNixAttributes,
+    };
 }
 
 fn absolutePath(path: []const u8) bool {
@@ -104,7 +125,7 @@ fn storeName(store: []const u8, path: []const u8) ![]const u8 {
     return name;
 }
 
-fn build(rootfs: [:0]const u8, workspace: [:0]const u8, staged_store: [:0]const u8, request: Request, env: []const [:0]const u8) !u8 {
+fn build(rootfs: [:0]const u8, workspace: [:0]const u8, staged_store: [:0]const u8, request: Request, env: []const [:0]const u8, fixed_output: bool) !u8 {
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
@@ -127,6 +148,9 @@ fn build(rootfs: [:0]const u8, workspace: [:0]const u8, staged_store: [:0]const 
     var executable = try brackish.Executable.open(&environment, request.builder);
     defer executable.deinit();
     executable.dedicated_tracer = true;
+    // Nix gives network access only to fixed-output derivations. They
+    // download their sources, thus they need a resolver.
+    executable.start_resolver = fixed_output;
 
     // Nix waits for this line before treating output as the build log.
     const ready = "\x02\n";

@@ -36,6 +36,9 @@ pub fn openOverlay(io: std.Io, allocator: std.mem.Allocator, root_path: [:0]cons
 
 /// Use the private root without the desktop's shared store and devices.
 pub fn openBuildOverlay(io: std.Io, allocator: std.mem.Allocator, root_path: [:0]const u8, workspace: [:0]const u8) !Environment {
+    // Fixed-output derivations download their sources, thus they need the
+    // host DNS servers.
+    try stageResolver(io, allocator, root_path, workspace);
     var buffer: [linux.PATH_MAX]u8 = undefined;
     var environment = try open(io, allocator, try overlay.mount(root_path, workspace, false, &buffer));
     environment.private_ipc = true;

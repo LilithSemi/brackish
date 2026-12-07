@@ -479,7 +479,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 {
                     const target = if (change.filter == -5) resolveGuestPid(processes, task_state, change.ident) else null;
                     const target_state = if (target) |target_pid| processes.getPtr(target_pid) else null;
-                    state.emulated_result = changeEventSource(stopped_pid, state.thread_group orelse stopped_pid, root_fd, session, queue_fd, queue, change, input.ext, task_state, target, target_state, allocator);
+                    state.emulated_result = changeEventSource(stopped_pid, state.thread_group orelse stopped_pid, root_fd, session, queue_fd, queue, change, input.ext, task_state, target, target_state, allocator, ctx.inotify_pool);
                     break :kevent_call;
                 }
                 const descriptor_flags: u16 = 0x3b7; // ADD, DELETE, ENABLE, ONESHOT, CLEAR, DISPATCH2, VANISHED

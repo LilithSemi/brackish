@@ -65,7 +65,7 @@ pub fn main(init: std.process.Init) !u8 {
             guest_launch.writeDiagnostic(init.io, "brackish: window: {s}\n", .{@errorName(err)});
             return 1;
         };
-    guest_launch.writeDiagnostic(init.io, "usage: brackish desktop <container-id> [<absolute guest executable> [args...]]\n       brackish window <container-id> <absolute guest executable> [args...]\n       brackish daemon\n       brackish start [name [image or rootfs]]\n       brackish list\n       brackish ps [--all]\n       brackish dmesg [name]\n       brackish stop <name>\n       brackish rm <name>\n       brackish exec <name> [<absolute guest executable> [args...]]\n       brackish images\n       brackish rmi <image>\n       brackish import <disk image> [name]\n       brackish nix-builder <image, container-id, or absolute rootfs> <build.json>\n", .{});
+    guest_launch.writeDiagnostic(init.io, "usage: brackish desktop <container-id> [<absolute guest executable> [args...]]\n       brackish window <container-id> <absolute guest executable> [args...]\n       brackish daemon\n       brackish start [name [image or rootfs]]\n       brackish list\n       brackish ps [--all]\n       brackish dmesg [name]\n       brackish stop <name>\n       brackish rm <name>\n       brackish exec [--host-dotfiles] <name> [<absolute guest executable> [args...]]\n       brackish images\n       brackish rmi <image>\n       brackish import <disk image> [name]\n       brackish nix-builder <image, container-id, or absolute rootfs> <build.json>\n", .{});
     return 2;
 }
 

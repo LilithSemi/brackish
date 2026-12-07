@@ -188,7 +188,19 @@ const Server = struct {
         if (job.files().len != 4 and job.files().len != 5 and job.files().len != 7 and job.files().len != 11) return error.InvalidRequest;
         var descriptors = job.descriptors;
         descriptors[3] = client;
-        try JobChannel.send(instance.jobs, rest[end + 1 ..], descriptors[0..job.files().len]);
+        // The job runs as the client. The daemon puts the client's account
+        // first, so the client cannot give another identity.
+        const peer = peerCredentials(client) orelse return error.DaemonAccessDenied;
+        var arena = std.heap.ArenaAllocator.init(self.init.gpa);
+        defer arena.deinit();
+        const caller = brackish.Account.Caller.fromHost(self.init.io, arena.allocator(), peer.uid, peer.gid);
+        var forwarded: [JobChannel.max_payload]u8 = undefined;
+        const field = caller.encode(&forwarded) catch return error.RequestTooLarge;
+        const arguments = rest[end + 1 ..];
+        if (field.len + 1 + arguments.len > forwarded.len) return error.RequestTooLarge;
+        forwarded[field.len] = 0;
+        @memcpy(forwarded[field.len + 1 ..][0..arguments.len], arguments);
+        try JobChannel.send(instance.jobs, forwarded[0 .. field.len + 1 + arguments.len], descriptors[0..job.files().len]);
     }
 
     fn printStopped(self: *const Server, client: linux.fd_t) !void {
@@ -423,8 +435,13 @@ pub fn serve(init: std.process.Init) !void {
     defer _ = linux.close(lease);
     if (linux.errno(linux.flock(lease, 2 | 4)) != .SUCCESS) return error.DaemonAlreadyRunning;
     const path = try storage.socket(init);
+    // A root daemon on the system socket works like the Docker socket. The
+    // socket permissions authorize clients, so members of the socket group
+    // can connect. A user daemon accepts only its own user.
+    const shared = linux.geteuid() == 0 and std.mem.eql(u8, path, storage.system_socket);
     const activated = try systemListener(init, path);
     const listener = activated orelse try bindListener(path);
+    if (activated == null and shared) try shareSystemSocket(init, path);
     defer _ = linux.close(listener);
     defer if (activated == null) {
         _ = linux.unlinkat(linux.AT.FDCWD, path, 0);
@@ -460,9 +477,12 @@ pub fn serve(init: std.process.Init) !void {
         if (shutdownRequested(poll[1])) return;
         const client = checkedFd(linux.accept4(listener, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK)) catch continue;
         defer _ = linux.close(client);
-        // For the systemd socket, filesystem permissions authorize members
-        // of the configured group, including supplementary group membership.
-        if (activated == null and !sameOwner(client)) continue;
+        // For the system socket, filesystem permissions authorize members
+        // of the socket group, including supplementary group membership.
+        if (!shared and !sameOwner(client)) {
+            send(client, "EDaemonAccessDenied") catch {};
+            continue;
+        }
         poll[0] = .{ .fd = client, .events = std.posix.POLL.IN, .revents = 0 };
         if (try std.posix.poll(&poll, 250) == 0) continue;
         if (shutdownRequested(poll[1])) return;
@@ -497,7 +517,15 @@ pub fn runClient(init: std.process.Init, args: []const [:0]const u8) !u8 {
 /// A host display connection for an exec job. An X11 display also names its job field.
 pub const Display = struct { fd: linux.fd_t, field: ?[:0]const u8 = null };
 
-pub fn runClientWithDisplay(init: std.process.Init, args: []const [:0]const u8, display: ?Display) !u8 {
+pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8, display: ?Display) !u8 {
+    // `exec --host-dotfiles <name> ...` keeps the dotfiles of the home in the guest.
+    const host_dotfiles = given.len >= 2 and std.mem.eql(u8, given[0], "exec") and std.mem.eql(u8, given[1], "--host-dotfiles");
+    const args = if (host_dotfiles) args: {
+        const without = try init.arena.allocator().alloc([:0]const u8, given.len - 1);
+        without[0] = given[0];
+        @memcpy(without[1..], given[2..]);
+        break :args without;
+    } else given;
     const command = std.meta.stringToEnum(Command, args[0]) orelse return error.InvalidRequest;
     const expected: usize = switch (command) {
         .start => 3,
@@ -517,10 +545,11 @@ pub fn runClientWithDisplay(init: std.process.Init, args: []const [:0]const u8, 
     var terminal = if (command == .exec and display == null) try @import("exec_terminal.zig").open() else null;
     defer if (terminal) |*tty| tty.close();
     const display_field = if (display) |value| value.field else null;
-    const fields = if (command == .exec and (terminal != null or args.len == 2 or display_field != null)) blk: {
+    const fields = if (command == .exec and (terminal != null or args.len == 2 or display_field != null or host_dotfiles)) blk: {
         const allocator = init.arena.allocator();
         var formatted: std.ArrayList([:0]const u8) = .empty;
         try formatted.appendSlice(allocator, args[0..2]);
+        if (host_dotfiles) try formatted.append(allocator, JobChannel.host_dotfiles_field);
         if (terminal != null) {
             const term = init.environ_map.get("TERM") orelse "dumb";
             const guest_term = if (std.mem.eql(u8, term, "xterm-ghostty")) "xterm" else term;
@@ -593,6 +622,32 @@ fn bindListener(path: [:0]const u8) !linux.fd_t {
     errdefer _ = linux.unlinkat(linux.AT.FDCWD, path, 0);
     if (linux.errno(linux.listen(listener, 16)) != .SUCCESS) return error.ControlSocketUnavailable;
     return listener;
+}
+
+/// The group that the systemd socket unit gives the system socket.
+const socket_group = "brackish";
+
+/// Give the system socket to the socket group with mode 0660, as the
+/// systemd socket unit does. Without the group, only root can connect.
+fn shareSystemSocket(init: std.process.Init, path: [:0]const u8) !void {
+    const gid = groupId(init, socket_group) orelse return;
+    // Change the owner first. The mode opens the socket only to that group.
+    if (linux.errno(linux.fchownat(linux.AT.FDCWD, path, 0, gid, linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS or
+        linux.errno(linux.fchmodat(linux.AT.FDCWD, path, 0o660)) != .SUCCESS)
+        return error.ControlSocketUnavailable;
+}
+
+/// Find a group ID in /etc/group.
+fn groupId(init: std.process.Init, name: []const u8) ?linux.gid_t {
+    const groups = std.Io.Dir.cwd().readFileAlloc(init.io, "/etc/group", init.arena.allocator(), .limited(4 * 1024 * 1024)) catch return null;
+    var lines = std.mem.splitScalar(u8, groups, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ':');
+        if (!std.mem.eql(u8, fields.next() orelse continue, name)) continue;
+        _ = fields.next() orelse continue; // password
+        return std.fmt.parseInt(linux.gid_t, fields.next() orelse continue, 10) catch null;
+    }
+    return null;
 }
 
 fn systemListener(init: std.process.Init, path: [:0]const u8) !?linux.fd_t {
@@ -791,12 +846,19 @@ fn sameOwner(fd: linux.fd_t) bool {
     return peerIsUid(fd, linux.geteuid());
 }
 
-fn peerIsUid(fd: linux.fd_t, uid: linux.uid_t) bool {
-    const Peer = extern struct { pid: linux.pid_t, uid: linux.uid_t, gid: linux.gid_t };
+const Peer = extern struct { pid: linux.pid_t, uid: linux.uid_t, gid: linux.gid_t };
+
+fn peerCredentials(fd: linux.fd_t) ?Peer {
     var peer: Peer = undefined;
     var size: linux.socklen_t = @sizeOf(Peer);
-    return linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&peer), &size)) == .SUCCESS and
-        size == @sizeOf(Peer) and peer.uid == uid;
+    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&peer), &size)) != .SUCCESS or
+        size != @sizeOf(Peer)) return null;
+    return peer;
+}
+
+fn peerIsUid(fd: linux.fd_t, uid: linux.uid_t) bool {
+    const peer = peerCredentials(fd) orelse return false;
+    return peer.uid == uid;
 }
 
 fn send(fd: linux.fd_t, packet: []const u8) !void {

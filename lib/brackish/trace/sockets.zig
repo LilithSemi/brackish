@@ -482,13 +482,21 @@ pub fn prepareSocketControl(pid: linux.pid_t, root: linux.fd_t, scratch: usize, 
 }
 
 pub fn socketFlags(flags: u32, sending: bool) ?u32 {
-    const supported: u32 = if (sending) 0x8008d else 0xc3;
+    // MSG_NBIO (0x20000) makes one call nonblocking. Bun sends with it.
+    const supported: u32 = if (sending) 0xa008d else 0x200c3;
     if (flags & ~supported != 0) return null;
     return flags & 7 |
         (if (flags & 0x8 != 0) @as(u32, linux.MSG.EOR) else 0) |
         (if (flags & 0x40 != 0) @as(u32, linux.MSG.WAITALL) else 0) |
-        (if (flags & 0x80 != 0) @as(u32, linux.MSG.DONTWAIT) else 0) |
+        (if (flags & (0x80 | 0x20000) != 0) @as(u32, linux.MSG.DONTWAIT) else 0) |
         (if (flags & 0x80000 != 0) @as(u32, linux.MSG.NOSIGNAL) else 0);
+}
+
+test "socket flags map MSG_NBIO to MSG_DONTWAIT" {
+    // Bun: MSG_DONTWAIT, MSG_NBIO and MSG_NOSIGNAL.
+    try std.testing.expectEqual(@as(?u32, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL), socketFlags(0xa0080, true));
+    try std.testing.expectEqual(@as(?u32, linux.MSG.DONTWAIT), socketFlags(0x20000, false));
+    try std.testing.expectEqual(@as(?u32, null), socketFlags(0x100, true));
 }
 
 pub fn finishSocketMessage(pid: linux.pid_t, scratch: usize, output: usize, message: DarwinSocketMessage, bindings: []const UnixBinding) bool {

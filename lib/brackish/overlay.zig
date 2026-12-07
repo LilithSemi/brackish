@@ -191,10 +191,20 @@ fn makeDirectory(workspace: [:0]const u8, name: []const u8, path: *[linux.PATH_M
     return directory;
 }
 
+/// Make a directory that every guest user must pass through, such as /dev
+/// or /nix. A job can run as another user than the daemon.
+fn makeSharedDirectory(workspace: [:0]const u8, name: []const u8, path: *[linux.PATH_MAX]u8) ![:0]u8 {
+    const directory = try makeDirectory(workspace, name, path);
+    if (linux.errno(linux.fchmodat(linux.AT.FDCWD, directory, 0o755)) != .SUCCESS) return error.OverlayDirectoryUnavailable;
+    return directory;
+}
+
 fn mountTemporaryDirectory(root: [:0]const u8, name: []const u8, extra_flags: u32) !void {
     var buffer: [linux.PATH_MAX]u8 = undefined;
     const path = try makeDirectory(root, name, &buffer);
-    const options = "mode=0700";
+    // POSIX shared memory is one namespace for all guest users, as on Darwin.
+    // Each object keeps its own mode.
+    const options = "mode=1777";
     const flags = linux.MS.NOSUID | linux.MS.NODEV | extra_flags;
     if (linux.errno(linux.mount("tmpfs", path, "tmpfs", flags, @intFromPtr(options.ptr))) != .SUCCESS)
         return error.TemporaryDirectoryMountFailed;
@@ -313,9 +323,9 @@ fn mountNixStore(root: [:0]const u8) !void {
     }
     defer _ = linux.close(@intCast(opened));
     var nix_buffer: [linux.PATH_MAX]u8 = undefined;
-    const nix = try makeDirectory(root, "nix", &nix_buffer);
+    const nix = try makeSharedDirectory(root, "nix", &nix_buffer);
     var store_buffer: [linux.PATH_MAX]u8 = undefined;
-    const store = try makeDirectory(nix, "store", &store_buffer);
+    const store = try makeSharedDirectory(nix, "store", &store_buffer);
 
     var from_buffer: [64]u8 = undefined;
     const from = try std.fmt.bufPrintSentinel(&from_buffer, "/proc/self/fd/{d}", .{opened}, 0);
@@ -336,6 +346,95 @@ fn writeMap(path: [:0]const u8, value: []const u8) !void {
     if (linux.write(fd, value.ptr, value.len) != value.len) return error.OverlayIdMappingFailed;
 }
 
+/// Enter new user, mount and IPC namespaces where every ID maps to itself.
+/// A process in a new user namespace has no capabilities in the parent
+/// namespace, so it can map only its own ID. A helper that stays in the
+/// parent namespace writes the full mapping, as newuidmap does.
+fn unshareWithIdentityMap() !void {
+    // Read the maps before the fork. Each range becomes a range that maps to
+    // itself, so the new namespace sees the same IDs as this one.
+    var maps: [2][identity_map_capacity]u8 = undefined;
+    var lengths: [2]usize = undefined;
+    for ([_][:0]const u8{ "/proc/self/uid_map", "/proc/self/gid_map" }, &maps, &lengths) |path, *map, *length|
+        length.* = try identityMap(path, map);
+    var gate: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&gate, .{ .CLOEXEC = true })) != .SUCCESS) return error.OverlayIdMappingFailed;
+    const parent = linux.getpid();
+    const forked = linux.fork();
+    if (linux.errno(forked) != .SUCCESS) {
+        _ = linux.close(gate[0]);
+        _ = linux.close(gate[1]);
+        return error.OverlayIdMappingFailed;
+    }
+    if (forked == 0) {
+        _ = linux.close(gate[1]);
+        var byte: u8 = undefined;
+        while (true) {
+            const count = linux.read(gate[0], @ptrCast(&byte), 1);
+            if (linux.errno(count) == .INTR) continue;
+            if (count != 1) linux.exit(1); // The parent could not unshare.
+            break;
+        }
+        var path_buffer: [64]u8 = undefined;
+        for ([_][]const u8{ "uid_map", "gid_map" }, maps, lengths) |name, map, length| {
+            const path = std.fmt.bufPrintSentinel(&path_buffer, "/proc/{d}/{s}", .{ parent, name }, 0) catch linux.exit(1);
+            writeMap(path, map[0..length]) catch linux.exit(1);
+        }
+        linux.exit(0);
+    }
+    _ = linux.close(gate[0]);
+    const unshared = linux.errno(linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNS | linux.CLONE.NEWIPC)) == .SUCCESS;
+    if (unshared) _ = linux.write(gate[1], "m", 1);
+    _ = linux.close(gate[1]);
+    var raw_status: i32 = 0;
+    while (true) {
+        const result = linux.waitpid(@intCast(forked), &raw_status, 0);
+        if (linux.errno(result) == .INTR) continue;
+        if (linux.errno(result) != .SUCCESS) return error.OverlayIdMappingFailed;
+        break;
+    }
+    if (!unshared) return error.OverlayNamespaceUnavailable;
+    const status: u32 = @bitCast(raw_status);
+    if (!linux.W.IFEXITED(status) or linux.W.EXITSTATUS(status) != 0) return error.OverlayIdMappingFailed;
+}
+
+/// The kernel allows 340 ranges in a map.
+const identity_map_capacity = 340 * 3 * 11;
+
+/// Read an ID map of this namespace and write each range as a range that
+/// maps to itself. Returns the length of the new map.
+fn identityMap(path: [:0]const u8, out: *[identity_map_capacity]u8) !usize {
+    var input: [identity_map_capacity]u8 = undefined;
+    const opened = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.OverlayIdMappingFailed;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    const count = linux.read(fd, &input, input.len);
+    if (linux.errno(count) != .SUCCESS or count == 0 or count == input.len) return error.OverlayIdMappingFailed;
+    return identityRanges(input[0..count], out) orelse error.OverlayIdMappingFailed;
+}
+
+fn identityRanges(map: []const u8, out: []u8) ?usize {
+    var writer: std.Io.Writer = .fixed(out);
+    var lines = std.mem.tokenizeScalar(u8, map, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const inside = fields.next() orelse return null;
+        _ = fields.next() orelse return null;
+        const length = fields.next() orelse return null;
+        writer.print("{s} {s} {s}\n", .{ inside, inside, length }) catch return null;
+    }
+    return writer.buffered().len;
+}
+
+test "an identity map keeps the IDs of this namespace" {
+    var out: [128]u8 = undefined;
+    const length = identityRanges("         0       1000          1\n         1     100000      65536\n", &out).?;
+    try std.testing.expectEqualStrings("0 0 1\n1 1 65536\n", out[0..length]);
+    const host = identityRanges("         0          0 4294967295\n", &out).?;
+    try std.testing.expectEqualStrings("0 0 4294967295\n", out[0..host]);
+}
+
 fn overlaps(parent: []const u8, child: []const u8) bool {
     return std.mem.eql(u8, parent, "/") or std.mem.eql(u8, parent, child) or
         (child.len > parent.len and std.mem.startsWith(u8, child, parent) and child[parent.len] == '/');
@@ -347,19 +446,20 @@ fn prepareTemporaryDirectory(lower: [:0]const u8, upper: [:0]const u8) !void {
     var link: [64]u8 = undefined;
     const length = linux.readlinkat(linux.AT.FDCWD, path, &link, link.len);
     var scratch: [linux.PATH_MAX]u8 = undefined;
-    if (linux.errno(length) == .SUCCESS) {
+    const temporary = if (linux.errno(length) == .SUCCESS) temporary: {
         const target = link[0..length];
-        if (std.mem.eql(u8, target, "private/tmp") or std.mem.eql(u8, target, "/private/tmp")) {
-            var private_buffer: [linux.PATH_MAX]u8 = undefined;
-            const private = try makeDirectory(upper, "private", &private_buffer);
-            _ = try makeDirectory(private, "tmp", &scratch);
-        }
-    } else {
-        switch (linux.errno(length)) {
-            .NOENT, .INVAL => _ = try makeDirectory(upper, "tmp", &scratch),
-            else => return error.OverlayDirectoryUnavailable,
-        }
-    }
+        if (!std.mem.eql(u8, target, "private/tmp") and !std.mem.eql(u8, target, "/private/tmp")) return;
+        var private_buffer: [linux.PATH_MAX]u8 = undefined;
+        const private = try makeDirectory(upper, "private", &private_buffer);
+        // Other users must reach /private/tmp through /private.
+        if (linux.errno(linux.fchmodat(linux.AT.FDCWD, private, 0o755)) != .SUCCESS) return error.OverlayDirectoryUnavailable;
+        break :temporary try makeDirectory(private, "tmp", &scratch);
+    } else switch (linux.errno(length)) {
+        .NOENT, .INVAL => try makeDirectory(upper, "tmp", &scratch),
+        else => return error.OverlayDirectoryUnavailable,
+    };
+    // As on Darwin, every user can make files in /tmp, but only remove their own.
+    if (linux.errno(linux.fchmodat(linux.AT.FDCWD, temporary, 0o1777)) != .SUCCESS) return error.OverlayDirectoryUnavailable;
 }
 
 fn prepareHomeDirectory(lower: [:0]const u8, upper: [:0]const u8) !void {
@@ -433,9 +533,9 @@ pub fn mount(lower_path: [:0]const u8, workspace_path: [:0]const u8, expose_host
     try prepareUserFolders(lower, upper);
     try prepareSecurityDirectory(lower, upper);
     var dev_buffer: [linux.PATH_MAX]u8 = undefined;
-    const dev = try makeDirectory(upper, "dev", &dev_buffer);
+    const dev = try makeSharedDirectory(upper, "dev", &dev_buffer);
     var pts_buffer: [linux.PATH_MAX]u8 = undefined;
-    _ = try makeDirectory(dev, "pts", &pts_buffer);
+    _ = try makeSharedDirectory(dev, "pts", &pts_buffer);
     var ptmx_buffer: [linux.PATH_MAX]u8 = undefined;
     const ptmx = try std.fmt.bufPrintSentinel(&ptmx_buffer, "{s}/ptmx", .{dev}, 0);
     switch (linux.errno(linux.symlinkat("pts/ptmx", linux.AT.FDCWD, ptmx))) {
@@ -454,12 +554,20 @@ pub fn mount(lower_path: [:0]const u8, workspace_path: [:0]const u8, expose_host
     const options = try std.fmt.bufPrintSentinel(&options_buffer, "userxattr,lowerdir={s},upperdir={s},workdir={s}", .{ lower, upper, work }, 0);
     const uid = linux.geteuid();
     const gid = linux.getegid();
-    if (linux.errno(linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNS | linux.CLONE.NEWIPC)) != .SUCCESS)
-        return error.OverlayNamespaceUnavailable;
     var mapping: [32]u8 = undefined;
-    try writeMap("/proc/self/uid_map", try std.fmt.bufPrint(&mapping, "{d} {d} 1\n", .{ uid, uid }));
-    try writeMap("/proc/self/setgroups", "deny\n");
-    try writeMap("/proc/self/gid_map", try std.fmt.bufPrint(&mapping, "{d} {d} 1\n", .{ gid, gid }));
+    if (uid == 0) {
+        // Root maps every ID to itself, so exec jobs can run as other users
+        // and their files keep their owners on the host. The namespace gives
+        // root no more than it has outside.
+        try unshareWithIdentityMap();
+    } else {
+        if (linux.errno(linux.unshare(linux.CLONE.NEWUSER | linux.CLONE.NEWNS | linux.CLONE.NEWIPC)) != .SUCCESS)
+            return error.OverlayNamespaceUnavailable;
+        // An unprivileged user can map only its own IDs.
+        try writeMap("/proc/self/uid_map", try std.fmt.bufPrint(&mapping, "{d} {d} 1\n", .{ uid, uid }));
+        try writeMap("/proc/self/setgroups", "deny\n");
+        try writeMap("/proc/self/gid_map", try std.fmt.bufPrint(&mapping, "{d} {d} 1\n", .{ gid, gid }));
+    }
     if (linux.errno(linux.mount(null, "/", null, linux.MS.PRIVATE | linux.MS.REC, 0)) != .SUCCESS)
         return error.OverlayNamespaceUnavailable;
     if (linux.errno(linux.mount("overlay", merged, "overlay", 0, @intFromPtr(options.ptr))) != .SUCCESS)

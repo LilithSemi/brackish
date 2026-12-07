@@ -1,12 +1,13 @@
-{ stdenv
-, lib
-, darwinCrossToolchain
-, nativeLd
-, appleSdk
-, libSystem
-, corefoundation
-, src
-, targetTriple ? "x86_64-apple-darwin20.4"
+{
+  stdenv,
+  lib,
+  darwinCrossToolchain,
+  nativeLd,
+  appleSdk,
+  libSystem,
+  corefoundation,
+  src,
+  targetTriple ? "x86_64-apple-darwin20.4",
 }:
 
 # Guest Mach tests, run under Brackish: memory entries, port notifications and edge cases, and on arm64 the
@@ -14,12 +15,42 @@
 let
   arm64 = lib.hasPrefix "arm64" targetTriple;
   # freestanding programs that make their own system calls
-  statics = lib.optionals arm64 [ "hello_a64" "hello_jit_a64" "hello_page_a64" ];
+  statics = lib.optionals arm64 [
+    "hello_a64"
+    "hello_jit_a64"
+    "hello_page_a64"
+  ];
   # the arm64e one has pointer authentication instructions of its own
   staticsE = lib.optionals arm64 [ "hello_pac_a64" ];
-  dynamics = [ "memobj_test" "memobj_stress" "kqueue_race" "notifytest" "ipcedge" "syscalledge" "taskports" "root_escape" "sandbox_test" "sigaltnest" "rwstress" "lockstress" "tsdstress" "attrbulk" ] ++ lib.optionals arm64 [
-    "hello_dyld" "hello_threads" "hello_cond" "hello_dispatch" "hello_timer" "hello_ipc"
-    "hello_pthread_exit" "hello_ucontext" "condstress"
+  dynamics = [
+    "memobj_test"
+    "memobj_stress"
+    "kqueue_race"
+    "notifytest"
+    "ipcedge"
+    "syscalledge"
+    "taskports"
+    "root_escape"
+    "sandbox_test"
+    "sigaltnest"
+    "hello_restart"
+    "hello_spawn_session"
+    "rwstress"
+    "lockstress"
+    "tsdstress"
+    "attrbulk"
+  ]
+  ++ lib.optionals arm64 [
+    "hello_dyld"
+    "hello_threads"
+    "hello_cond"
+    "hello_dispatch"
+    "hello_timer"
+    "hello_ipc"
+    "hello_pthread_exit"
+    "hello_ucontext"
+    "hello_mach_exception"
+    "condstress"
   ];
 in
 stdenv.mkDerivation {

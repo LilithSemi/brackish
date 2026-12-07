@@ -8,6 +8,7 @@ const ptrace = linux.PTRACE;
 const arm = builtin.cpu.arch == .aarch64;
 const descriptor_notification = @import("../descriptor_notification.zig");
 const filesystem = @import("../filesystem.zig");
+const overlay = @import("../overlay.zig");
 const Framebuffer = @import("../Framebuffer.zig");
 const guest_process = @import("../process.zig");
 const sysctl = @import("../sysctl.zig");
@@ -18,6 +19,7 @@ const trace_guest_memory = @import("guest_memory.zig");
 const trace_paths = @import("paths.zig");
 const trace_sockets = @import("sockets.zig");
 const X11 = @import("../X11.zig");
+const Account = @import("../Account.zig");
 
 const EventBatch = trace_events.EventBatch;
 const jobSnapshotRoots = trace_events.jobSnapshotRoots;
@@ -482,12 +484,14 @@ pub const SpawnPlan = struct {
     signal_mask: ?linux.sigset_t = null,
     cloexec_root: ?linux.fd_t = null,
     process_group: ?u32 = null,
+    /// POSIX_SPAWN_SETSID: the child starts a new session before its process group.
+    new_session: bool = false,
     actions: [32]Action = undefined,
     count: usize = 0,
 
     pub fn execStep(plan: *const SpawnPlan) usize {
         return plan.count + (if (plan.cloexec_root != null) @as(usize, 2) else 0) +
-            @intFromBool(plan.process_group != null);
+            @intFromBool(plan.new_session) + @intFromBool(plan.process_group != null);
     }
 
     pub fn callAt(plan: *const SpawnPlan, step: usize) HostCall {
@@ -502,11 +506,16 @@ pub const SpawnPlan = struct {
             if (from == to) return .{ .number = .fcntl, .args = .{ from, linux.F.SETFD, 0, 0, 0, 0 } };
             return .{ .number = .dup3, .args = .{ from, to, 0, 0, 0, 0 } };
         }
+        var prelude_step = step;
         if (plan.cloexec_root) |root| {
-            if (step == 0)
+            if (prelude_step == 0)
                 return .{ .number = .close_range, .args = .{ 0, std.math.maxInt(u32), 4, 0, 0, 0 } }; // CLOSE_RANGE_CLOEXEC
-            if (step == 1)
+            if (prelude_step == 1)
                 return .{ .number = .fcntl, .args = .{ @intCast(root), linux.F.SETFD, 0, 0, 0, 0 } };
+            prelude_step -= 2;
+        }
+        if (plan.new_session) {
+            if (prelude_step == 0) return .{ .number = .setsid, .args = @splat(0) };
         }
         return .{ .number = .setpgid, .args = .{ 0, plan.process_group.?, 0, 0, 0, 0 } };
     }
@@ -998,6 +1007,10 @@ pub const GuestService = struct {
     pid: linux.pid_t,
     log: linux.fd_t,
     name: []const u8,
+    /// A guest path, relative to the root, that the service binds as its
+    /// socket. When set, the service is ready when the path exists, and not
+    /// when `name` is in the bootstrap registry.
+    socket: ?[:0]const u8 = null,
 };
 
 pub fn serviceForTask(services: []const ?GuestService, task: linux.pid_t) ?GuestService {
@@ -1016,7 +1029,7 @@ pub fn startGuestService(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.
     var log: [2]linux.fd_t = undefined;
     if (linux.errno(linux.pipe2(&log, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return null;
     defer _ = linux.close(log[1]);
-    const loader = startTracedLoader(root, session, wake_fd, argv[0 .. 1 + arguments.len], .{ null, log[1], log[1] }, null, null, &.{}, null, false) catch {
+    const loader = startTracedLoader(root, session, wake_fd, argv[0 .. 1 + arguments.len], .{ null, log[1], log[1] }, null, null, &.{}, null, false, root_identity) catch {
         _ = linux.close(log[0]);
         return null;
     };
@@ -1024,11 +1037,104 @@ pub fn startGuestService(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.
     return .{ .pid = loader.pid, .log = log[0], .name = name };
 }
 
+/// The account of a guest process: HOME, USER and LOGNAME, for a job also
+/// XDG_RUNTIME_DIR and ZDOTDIR, and the credentials when the process runs as
+/// another user than the tracer.
+const LoaderIdentity = struct {
+    env: [5]?[*:0]const u8,
+    credentials: ?Account.Caller = null,
+};
+
+const root_identity: LoaderIdentity = .{ .env = .{ "HOME=/var/root", "USER=root", "LOGNAME=root", null, null } };
+
+const IdentityBuffers = struct {
+    home: [linux.PATH_MAX]u8 = undefined,
+    user: [80]u8 = undefined,
+    logname: [80]u8 = undefined,
+    runtime: [64]u8 = undefined,
+    zdotdir: [64]u8 = undefined,
+};
+
+/// Make the runtime directory of a job user, with the empty zsh directory
+/// that ZDOTDIR names. An existing directory stays.
+fn ensureRuntimeDirectory(root: linux.fd_t, uid: linux.uid_t, gid: linux.gid_t) !void {
+    const how: filesystem.OpenHow = .init(.{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true });
+    const opened_parent = how.open(root, overlay.guest_runtime_parent);
+    if (linux.errno(opened_parent) != .SUCCESS) return error.RuntimeDirectoryUnavailable;
+    const parent: linux.fd_t = @intCast(opened_parent);
+    defer _ = linux.close(parent);
+    var name_buffer: [16]u8 = undefined;
+    const name = std.fmt.bufPrintSentinel(&name_buffer, "{d}", .{uid}, 0) catch unreachable;
+    switch (linux.errno(linux.mkdirat(parent, name, 0o700))) {
+        .SUCCESS, .EXIST => {},
+        else => return error.RuntimeDirectoryUnavailable,
+    }
+    const opened = linux.openat(parent, name, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.RuntimeDirectoryUnavailable;
+    const directory: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(directory);
+    switch (linux.errno(linux.mkdirat(directory, "zsh", 0o700))) {
+        .SUCCESS, .EXIST => {},
+        else => return error.RuntimeDirectoryUnavailable,
+    }
+    if (linux.errno(linux.fchownat(directory, "", uid, gid, linux.AT.EMPTY_PATH)) != .SUCCESS or
+        linux.errno(linux.fchownat(directory, "zsh", uid, gid, linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS)
+        return error.RuntimeDirectoryUnavailable;
+}
+
+/// The identity of an exec job. A job of another user than the tracer adds
+/// the account to the guest, mounts the user's home and drops to the user's
+/// credentials, as `docker exec` does with a user.
+fn jobIdentity(root: linux.fd_t, caller: *const Account.Caller, host_dotfiles: bool, buffers: *IdentityBuffers) !LoaderIdentity {
+    const other = caller.uid != linux.geteuid();
+    // ZDOTDIR names an empty directory, so a guest zsh does not read the
+    // Linux dotfiles in a mounted host home.
+    try ensureRuntimeDirectory(root, caller.uid, caller.gid);
+    const runtime = try std.fmt.bufPrintSentinel(&buffers.runtime, "XDG_RUNTIME_DIR=" ++ overlay.guest_runtime_parent ++ "/{d}", .{caller.uid}, 0);
+    // `brackish exec --host-dotfiles` keeps the dotfiles of the home.
+    const zdotdir: ?[*:0]const u8 = if (host_dotfiles)
+        null
+    else
+        (try std.fmt.bufPrintSentinel(&buffers.zdotdir, "ZDOTDIR=" ++ overlay.guest_runtime_parent ++ "/{d}/zsh", .{caller.uid}, 0)).ptr;
+    if (caller.uid == 0) {
+        var identity = root_identity;
+        identity.env[3] = runtime.ptr;
+        identity.env[4] = zdotdir;
+        return identity;
+    }
+    var name_buffer: [16]u8 = undefined;
+    const login = if (caller.login.len != 0)
+        caller.login
+    else
+        std.fmt.bufPrint(&name_buffer, "{d}", .{caller.uid}) catch unreachable;
+    const home = if (caller.login.len != 0) home: {
+        if (other) {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            const account = (try caller.account(arena.allocator())).?;
+            var threaded: std.Io.Threaded = .init_single_threaded;
+            try account.stageInRoot(threaded.io(), arena.allocator(), .{ .handle = root });
+            try account.ensureHome(root);
+        }
+        break :home try std.fmt.bufPrintSentinel(&buffers.home, "HOME=/Users/{s}", .{login}, 0);
+    } else try std.fmt.bufPrintSentinel(&buffers.home, "HOME=/var/empty", .{}, 0);
+    return .{
+        .env = .{
+            home.ptr,
+            (try std.fmt.bufPrintSentinel(&buffers.user, "USER={s}", .{login}, 0)).ptr,
+            (try std.fmt.bufPrintSentinel(&buffers.logname, "LOGNAME={s}", .{login}, 0)).ptr,
+            runtime.ptr,
+            zdotdir,
+        },
+        .credentials = if (other) caller.* else null,
+    };
+}
+
 /// Start a native loader stopped under this tracer. The caller registers the
 /// task before continuing the trace loop, so it shares the Mach registry.
 const TracedLoader = struct { pid: linux.pid_t, listener: ?linux.fd_t };
 
-fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t, arguments: []const [*:0]const u8, stdio: [3]?linux.fd_t, close_in_child: ?linux.fd_t, term_env: ?[*:0]const u8, display_env: []const [*:0]const u8, wayland: ?linux.fd_t, desktop: bool) !TracedLoader {
+fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t, arguments: []const [*:0]const u8, stdio: [3]?linux.fd_t, close_in_child: ?linux.fd_t, term_env: ?[*:0]const u8, display_env: []const [*:0]const u8, wayland: ?linux.fd_t, desktop: bool, identity: LoaderIdentity) !TracedLoader {
     var root_buffer: [16]u8 = undefined;
     var session_buffer: [16]u8 = undefined;
     const root_arg = try std.fmt.bufPrintSentinel(&root_buffer, "{d}", .{root}, 0);
@@ -1038,16 +1144,19 @@ fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t
     const max_arguments = 1024;
     if (arguments.len == 0 or arguments.len > max_arguments) return error.InvalidGuestArguments;
     std.debug.assert(display_env.len <= 2);
-    var argv: [9 + max_arguments + 8 + 1]?[*:0]const u8 = undefined;
+    var argv: [9 + max_arguments + 11 + 1]?[*:0]const u8 = undefined;
     argv[0..9].* = .{
         @import("../startup.zig").exec_argv0, root_arg.ptr, arguments[0], session_arg.ptr, "/",
         argc.ptr,                             "0",          "",           "",
     };
     @memcpy(argv[9..][0..arguments.len], arguments);
-    argv[9 + arguments.len ..][0..5].* = .{
-        "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/var/root", "TMPDIR=/tmp", "USER=root", null,
-    };
-    var environment_end = 9 + arguments.len + 4;
+    argv[9 + arguments.len ..][0..2].* = .{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR=/tmp" };
+    var environment_end = 9 + arguments.len + 2;
+    for (identity.env) |item| {
+        argv[environment_end] = item orelse continue;
+        environment_end += 1;
+    }
+    argv[environment_end] = null;
     if (term_env) |term| {
         argv[environment_end] = term;
         environment_end += 1;
@@ -1111,6 +1220,16 @@ fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t
         if (arm and !installArmArgumentFilter()) linux.exit(125);
         _ = linux.close(listener_channel[0]);
         if (!descriptor_notification.announceListener(listener_channel[1])) linux.exit(125);
+        // The guest gets the descriptor limit that it had before the tracer raised its own.
+        if (trace.guest_file_limit) |limit| _ = linux.prlimit(0, .NOFILE, &limit, null);
+        // Run as the caller after the steps that need the tracer's privileges.
+        if (identity.credentials) |caller| {
+            const groups = caller.supplementary();
+            if (linux.errno(linux.setgroups(groups.len, groups.ptr)) != .SUCCESS or
+                linux.errno(linux.setresgid(caller.gid, caller.gid, caller.gid)) != .SUCCESS or
+                linux.errno(linux.setresuid(caller.uid, caller.uid, caller.uid)) != .SUCCESS)
+                linux.exit(125);
+        }
         _ = linux.execve("/proc/self/exe", @ptrCast(&argv), &.{null});
         linux.exit(125);
     }
@@ -1175,6 +1294,13 @@ pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, 
 fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob, x11_sockets: *X11.Sockets) !void {
     var argv: [JobChannel.max_arguments][*:0]const u8 = undefined;
     var payload = job.payload;
+    // The daemon puts the caller's account first.
+    const account_end = std.mem.indexOfScalar(u8, payload, 0) orelse return error.InvalidJobRequest;
+    const caller = try Account.Caller.parse(payload[0..account_end]);
+    payload = payload[account_end + 1 ..];
+    const host_dotfiles_field = JobChannel.host_dotfiles_field ++ "\x00";
+    const host_dotfiles = std.mem.startsWith(u8, payload, host_dotfiles_field);
+    if (host_dotfiles) payload = payload[host_dotfiles_field.len..];
     const term_env: ?[*:0]const u8 = if (std.mem.startsWith(u8, payload, "TERM=")) blk: {
         const end = std.mem.indexOfScalar(u8, payload, 0) orelse return error.InvalidJobRequest;
         if (end > 256) return error.InvalidJobRequest;
@@ -1280,8 +1406,10 @@ fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wak
             display_count = 2;
         }
     }
+    var identity_buffers: IdentityBuffers = .{};
+    const identity = try jobIdentity(root, &caller, host_dotfiles, &identity_buffers);
     const wayland = if (x11 == null and job.files().len >= 5) fds[4] else null;
-    const loader = try startTracedLoader(root, session, wake, arguments, .{ fds[0], fds[1], fds[2] }, fds[3], term_env, display_entries[0..display_count], wayland, display != null);
+    const loader = try startTracedLoader(root, session, wake, arguments, .{ fds[0], fds[1], fds[2] }, fds[3], term_env, display_entries[0..display_count], wayland, display != null, identity);
     const pid = loader.pid;
     if (display) |value| desktop.* = .{ .pid = pid, .display = value };
     generation.* = next_generation;
@@ -1292,6 +1420,7 @@ fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wak
         .namespace_pid = guest_process.nestedPid(pid),
         .job_client = fds[3],
         .descriptor_listener = loader.listener,
+        .guest_credentials = if (identity.credentials) |ids| guestCredentials(&ids) else null,
     });
 }
 
@@ -1355,9 +1484,10 @@ pub fn validateSpawn(pid: linux.pid_t, root: linux.fd_t, address: usize, replace
         if (descriptor[0] < @sizeOf(u16) or descriptor[1] == 0) return syscallError(.INVAL);
         var flags: u16 = undefined;
         if (!readGuest(pid, descriptor[1], std.mem.asBytes(&flags))) return syscallError(.FAULT);
-        if (flags & ~@as(u16, 0x404e) != 0) return syscallError(.NOSYS);
+        if (flags & ~@as(u16, 0x444e) != 0) return syscallError(.NOSYS);
         replace.* = flags & 0x40 != 0; // POSIX_SPAWN_SETEXEC
-        if (replace.* and flags & 0x400e != 0) return syscallError(.NOSYS);
+        if (replace.* and flags & 0x440e != 0) return syscallError(.NOSYS);
+        if (flags & 0x400 != 0) plan.new_session = true; // POSIX_SPAWN_SETSID
         if (flags & 4 != 0) { // POSIX_SPAWN_SETSIGDEF
             if (descriptor[0] < 8) return syscallError(.INVAL);
             const defaults_address = std.math.add(usize, descriptor[1], 4) catch return syscallError(.FAULT);
@@ -1557,12 +1687,12 @@ pub fn guestResourceLimit(pid: linux.pid_t, selector: usize, address: usize, set
     return if (writeGuest(pid, address, std.mem.asBytes(&limit))) 0 else syscallError(.FAULT);
 }
 
-pub fn guestGetLogin(pid: linux.pid_t, root: linux.fd_t, address: usize, capacity: u32) isize {
+pub fn guestGetLogin(pid: linux.pid_t, root: linux.fd_t, uid: linux.uid_t, address: usize, capacity: u32) isize {
     // XNU copies no more than MAXLOGNAME bytes from the session's login slot.
     var login: [255]u8 = @splat(0);
     const length = @min(capacity, login.len);
     if (length == 0) return 0;
-    filesystem.readLoginName(root, linux.getuid(), &login);
+    filesystem.readLoginName(root, uid, &login);
     return if (writeGuest(pid, address, login[0..length])) 0 else syscallError(.FAULT);
 }
 
@@ -1826,4 +1956,12 @@ pub fn guestProcessList(pid: linux.pid_t, session: linux.pid_t, roots: []const l
         }
     }
     return if (writeGuest(pid, length, std.mem.asBytes(&size))) 0 else syscallError(.FAULT);
+}
+
+fn guestCredentials(caller: *const Account.Caller) trace.GuestCredentials {
+    var ids: trace.GuestCredentials = .{ .uid = caller.uid, .gid = caller.gid };
+    const groups = caller.supplementary();
+    ids.group_count = @min(groups.len, ids.groups.len);
+    @memcpy(ids.groups[0..ids.group_count], groups[0..ids.group_count]);
+    return ids;
 }

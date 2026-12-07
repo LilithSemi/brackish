@@ -57,6 +57,9 @@ The module installs the CLI and starts `brackish.service` at boot. Root and
 members of the `brackish` group can access the system socket at
 `/run/brackish.sock`. Group members can manage the root-run daemon, so grant
 membership only to trusted users. Log out and back in after changing groups.
+A root daemon that you start manually (`sudo brackish daemon`) uses the same
+rules. It gives the socket to the `brackish` group with mode `0660`. If the
+group does not exist, only root can use the socket.
 Images and overlays live under `/run/brackish`.
 Service restarts preserve those files. Rebooting clears them with the rest of
 `/run`.

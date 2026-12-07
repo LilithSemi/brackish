@@ -118,7 +118,20 @@
           # The Wayland images leave out X11. Guest X11 clients use the host X server.
           x11Packages =
             if arm then
-              with pdArm; [ libX11 libxcb libXau libXdmcp libXext libXrender libXfixes libXcursor xlibLocale xterm xeyes ]
+              with pdArm;
+              [
+                libX11
+                libxcb
+                libXau
+                libXdmcp
+                libXext
+                libXrender
+                libXfixes
+                libXcursor
+                xlibLocale
+                xterm
+                xeyes
+              ]
             else
               map (name: pdX86.${name}) [
                 "libX11-shared"
@@ -448,19 +461,19 @@
           puredarwin-rootfs = withDarwinPaths minimal.systemTree;
           puredarwin-graphical-rootfs = withDarwinPaths graphical.systemTree;
           puredarwin-cocoa-rootfs = withDarwinPaths cocoaTree;
-          puredarwin-test-rootfs = withDarwinPaths (
-            minimal.override (old: {
-              extraPackages = old.extraPackages ++ [ guestTests ];
-            })
-          ).systemTree;
+          puredarwin-test-rootfs =
+            withDarwinPaths
+              (minimal.override (old: {
+                extraPackages = old.extraPackages ++ [ guestTests ];
+              })).systemTree;
         }
         # NVK for NVIDIA GPUs on the open kernel module, when the PureDarwin input has it.
         // lib.optionalAttrs (arm && pdArm ? nvk-vulkan) {
-          puredarwin-nvk-rootfs = withDarwinPaths (
-            minimal.override (old: {
-              extraPackages = old.extraPackages ++ [ pdArm.nvk-vulkan ];
-            })
-          ).systemTree;
+          puredarwin-nvk-rootfs =
+            withDarwinPaths
+              (minimal.override (old: {
+                extraPackages = old.extraPackages ++ [ pdArm.nvk-vulkan ];
+              })).systemTree;
         }
       );
 

@@ -627,11 +627,11 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         // drop privileges to that account even if none were granted.
         bsdNumber(23), bsdNumber(183) => {
             const uid: linux.uid_t = @truncate(args[0]);
-            state.emulated_result = if (uid == linux.getuid() and uid == linux.geteuid()) 0 else syscallError(.PERM);
+            state.emulated_result = if (uid == trace.guestUid(task_state) and uid == trace.guestEuid(task_state)) 0 else syscallError(.PERM);
         },
         bsdNumber(181), bsdNumber(182) => {
             const gid: linux.gid_t = @truncate(args[0]);
-            state.emulated_result = if (gid == linux.getgid() and gid == linux.getegid()) 0 else syscallError(.PERM);
+            state.emulated_result = if (gid == trace.guestGid(task_state) and gid == trace.guestEgid(task_state)) 0 else syscallError(.PERM);
         },
         // configd's startup credential check is scoped to this
         // exact service process. Linux still sees the user's UID.
@@ -639,15 +639,15 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             const launchd_configd = task_state.namespace_pid != null and
                 configd_identity != null and task_state.executable_identity != null and
                 std.mem.eql(u8, &configd_identity.?, &task_state.executable_identity.?);
-            state.emulated_result = if (config_pid.* == (state.thread_group orelse stopped_pid) or launchd_configd) 0 else linux.getuid();
+            state.emulated_result = if (config_pid.* == (state.thread_group orelse stopped_pid) or launchd_configd) 0 else trace.guestUid(task_state);
         },
-        bsdNumber(25) => state.emulated_result = linux.geteuid(),
-        bsdNumber(43) => state.emulated_result = linux.getegid(),
-        bsdNumber(47) => state.emulated_result = linux.getgid(),
-        bsdNumber(49) => state.emulated_result = guestGetLogin(stopped_pid, root_fd, args[0], @truncate(args[1])),
+        bsdNumber(25) => state.emulated_result = trace.guestEuid(task_state),
+        bsdNumber(43) => state.emulated_result = trace.guestEgid(task_state),
+        bsdNumber(47) => state.emulated_result = trace.guestGid(task_state),
+        bsdNumber(49) => state.emulated_result = guestGetLogin(stopped_pid, root_fd, trace.guestUid(task_state), args[0], @truncate(args[1])),
         bsdNumber(79) => {
             const capacity: i32 = @bitCast(@as(u32, @truncate(args[0])));
-            const group = linux.getegid();
+            const group = trace.guestEgid(task_state);
             state.emulated_result = if (capacity < 0)
                 syscallError(.INVAL)
             else if (capacity == 0 or writeGuest(stopped_pid, args[1], std.mem.asBytes(&group)))
@@ -1217,7 +1217,7 @@ fn priorityTarget(processes: *const trace.TraceProcesses, task_state: *const tra
             const group = linux.getpgid(pid);
             break :blk if (linux.errno(group) == .SUCCESS) group else null;
         },
-        else => linux.geteuid(),
+        else => trace.guestEuid(task_state),
     };
 }
 

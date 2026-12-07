@@ -257,7 +257,7 @@ pub const defer_thread_stop = std.math.minInt(isize) + 1;
 
 pub const ParkedStop = struct {
     status: i32,
-    kind: enum { mapping, fork, suspended, thread_stop },
+    kind: enum { mapping, fork, suspended, thread_stop, mach_exception },
 };
 
 pub fn readyParkedStop(processes: *TraceProcesses, status: *i32) ?linux.pid_t {
@@ -271,6 +271,7 @@ pub fn readyParkedStop(processes: *TraceProcesses, status: *i32) ?linux.pid_t {
             .fork => taskHasMachMapping(processes, group),
             .suspended => state.suspend_count != 0 and !state.terminate_requested,
             .thread_stop => waitsForThread(processes, state),
+            .mach_exception => machExceptionPending(processes, state),
         };
         if (busy) continue;
         status.* = parked.status;
@@ -666,7 +667,10 @@ pub fn localMachPort(pid: linux.pid_t, group: linux.pid_t, number: usize, args: 
             var options: [24]u8 = undefined;
             if (!readGuest(pid, args[1], &options)) return 1;
             const flags = std.mem.readInt(u32, options[0..4], .little);
-            if (flags & ~@as(u32, 0x33) != 0 or (flags & 0x20 != 0 and flags & 1 == 0)) return invalid_argument;
+            // 0x8000 is MPO_EXCEPTION_PORT. XNU uses it to mark a port for
+            // exception messages. Brackish has no exception port policy, thus
+            // the port is an ordinary receive right.
+            if (flags & ~@as(u32, 0x8033) != 0 or (flags & 0x20 != 0 and flags & 1 == 0)) return invalid_argument;
             if (flags & 1 != 0) port.guard = args[2];
             if (flags & 2 != 0) {
                 port.queue_limit = std.mem.readInt(u32, options[4..8], .little);
@@ -1063,6 +1067,8 @@ fn queuePortDestroyed(processes: *TraceProcesses, words: *[scratch_slots]u32, ta
 }
 
 fn queuePortNotification(processes: *TraceProcesses, words: *[scratch_slots]u32, target: mach.Endpoint, id: u32, value: ?u32) enum { queued, dropped, retry } {
+    // The handler destroyed the reply right of an exception without a reply.
+    if (target.task == 0 and id == mach.send_once_notification and declineMachException(processes, target.name)) return .queued;
     const owner = machReceiveOwner(processes, target);
     const receiver_task = if (owner) |receiver| processes.getPtr(receiver.task).? else null;
     const port = if (owner) |receiver|
@@ -1279,7 +1285,7 @@ fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, 
         1101
     else if (id == 404 and endpoint == null)
         1102
-    else if (flags & privileged_server != 0 and linux.geteuid() != 0 and !trusted_service)
+    else if (flags & privileged_server != 0 and trace.guestEuid(task) != 0 and !trusted_service)
         1100
     else
         0;
@@ -1700,11 +1706,20 @@ fn terminateMachThread(regs: *Registers, state: *TraceState, host_number: *i32, 
 /// caller's task. A message that must see the target stopped returns
 /// defer_thread_stop until the target stops.
 fn threadMessage(pid: linux.pid_t, state: *TraceState, processes: *TraceProcesses, task_pid: linux.pid_t, destination: u32, id: u32, address: usize, sent_size: u64, receive_size: u32) ?isize {
-    if (id != 3600 and (id < 3603 or id > 3608)) return null;
+    if (id != 3600 and id != thread_set_exception_ports_id and (id < 3603 or id > 3608)) return null;
     const waited = state.thread_stop_wait;
     state.thread_stop_wait = null;
     const thread = guestThreadId(processes, task_pid, destination) orelse return null;
     const target = processes.getPtr(thread).?;
+    if (id == thread_set_exception_ports_id) {
+        const request = readExceptionPortsRequest(pid, address, sent_size) orelse return mach.invalid_data;
+        const caller_task = processes.getPtr(task_pid) orelse state;
+        const change = exceptionPortsChange(caller_task, task_pid, request);
+        const written = writeReplyCode(pid, address, receive_size, id, change.code);
+        if (written != 0 or change.code != 0) return written;
+        setExceptionHandlers(&target.thread_exception_handlers, request.mask, change.handler);
+        return 0;
+    }
     const self = thread == pid;
     const replay = if (waited) |wait| wait.thread == thread else false;
     if (id != 3603 and id != 3604 and sent_size != 24) return mach.invalid_data;
@@ -1811,33 +1826,35 @@ fn getThreadState(pid: linux.pid_t, thread: linux.pid_t, target: *const TraceSta
     _ = mach.migReply(3603, size, false, &reply);
     reply[28] = 1; // NDR int representation
     std.mem.writeInt(u32, reply[36..40], count, .little);
-    const state = reply[40 + header ..];
+    _ = encodeArmState(registers, flavor, reply[40..][0 .. arm_unified_count * 4]);
+    return if (writeGuest(pid, address, reply[0..size])) 0 else mach.invalid_data;
+}
+
+/// Write the thread state of `flavor` into `out`. Returns the count of 32-bit
+/// words, or null for a flavor that is not an ARM thread state.
+fn encodeArmState(registers: Registers, flavor: u32, out: *[arm_unified_count * 4]u8) ?u32 {
+    const header = armStateHeader(flavor) orelse return null;
     if (header != 0) {
-        std.mem.writeInt(u32, reply[40..44], 6, .little);
-        std.mem.writeInt(u32, reply[44..48], arm_state_count, .little);
+        std.mem.writeInt(u32, out[0..4], 6, .little);
+        std.mem.writeInt(u32, out[4..8], arm_state_count, .little);
     }
+    const state = out[header..];
     for (registers.x[0..31], 0..) |value, index| std.mem.writeInt(u64, state[index * 8 ..][0..8], value, .little);
     std.mem.writeInt(u64, state[248..256], registers.sp, .little);
     std.mem.writeInt(u64, state[256..264], registers.pc, .little);
     std.mem.writeInt(u32, state[264..268], @truncate(registers.pstate), .little);
     std.mem.writeInt(u32, state[268..272], 0, .little);
-    return if (writeGuest(pid, address, reply[0..size])) 0 else mach.invalid_data;
+    return if (header == 0) arm_state_count else arm_unified_count;
 }
 
-fn setThreadState(pid: linux.pid_t, thread: linux.pid_t, target: *TraceState, address: usize, sent_size: u64, receive_size: u32) isize {
-    var request: [40 + arm_unified_count * 4]u8 = undefined;
-    if (sent_size < 40 or sent_size > request.len or !readGuest(pid, address, request[0..@intCast(sent_size)])) return mach.invalid_data;
-    const flavor = std.mem.readInt(u32, request[32..36], .little);
-    const count = std.mem.readInt(u32, request[36..40], .little);
-    const header = armStateHeader(flavor) orelse return writeReplyCode(pid, address, receive_size, 3604, 4);
+/// Read a thread state of `flavor` with `count` words into `registers`.
+/// Returns false when the flavor, the count or the inner header is not valid.
+fn decodeArmState(flavor: u32, count: u32, bytes: []const u8, registers: *Registers) bool {
+    const header = armStateHeader(flavor) orelse return false;
     const expected: u32 = if (header == 0) arm_state_count else arm_unified_count;
-    if (count != expected or sent_size != 40 + @as(u64, count) * 4)
-        return writeReplyCode(pid, address, receive_size, 3604, 4);
-    if (header != 0 and std.mem.readInt(u32, request[40..44], .little) != 6)
-        return writeReplyCode(pid, address, receive_size, 3604, 4);
-    var registers = threadRegisters(thread, target, false) orelse return writeReplyCode(pid, address, receive_size, 3604, 5);
-
-    const state = request[40 + header ..];
+    if (count != expected or bytes.len != @as(usize, count) * 4) return false;
+    if (header != 0 and std.mem.readInt(u32, bytes[0..4], .little) != 6) return false;
+    const state = bytes[header..];
     for (&registers.x, 0..) |*value, index| value.* = std.mem.readInt(u64, state[index * 8 ..][0..8], .little);
     registers.sp = std.mem.readInt(u64, state[248..256], .little);
     registers.pc = std.mem.readInt(u64, state[256..264], .little);
@@ -1845,12 +1862,248 @@ fn setThreadState(pid: linux.pid_t, thread: linux.pid_t, target: *TraceState, ad
     const flags_mask: usize = 0xf000_0000;
     const cpsr = std.mem.readInt(u32, state[264..268], .little);
     registers.pstate = (registers.pstate & ~flags_mask) | (cpsr & flags_mask);
+    return true;
+}
+
+fn setThreadState(pid: linux.pid_t, thread: linux.pid_t, target: *TraceState, address: usize, sent_size: u64, receive_size: u32) isize {
+    var request: [40 + arm_unified_count * 4]u8 = undefined;
+    if (sent_size < 40 or sent_size > request.len or !readGuest(pid, address, request[0..@intCast(sent_size)])) return mach.invalid_data;
+    const flavor = std.mem.readInt(u32, request[32..36], .little);
+    const count = std.mem.readInt(u32, request[36..40], .little);
+    if (armStateHeader(flavor) == null or sent_size != 40 + @as(u64, count) * 4)
+        return writeReplyCode(pid, address, receive_size, 3604, 4);
+    var registers = threadRegisters(thread, target, false) orelse return writeReplyCode(pid, address, receive_size, 3604, 5);
+    if (!decodeArmState(flavor, count, request[40..@intCast(sent_size)], &registers))
+        return writeReplyCode(pid, address, receive_size, 3604, 4);
     if (target.pending) {
         target.replaced_registers = registers;
     } else {
         trace.writeRegisters(thread, &registers) catch return writeReplyCode(pid, address, receive_size, 3604, 5);
     }
     return writeReplyCode(pid, address, receive_size, 3604, 0);
+}
+
+const thread_set_exception_ports_id = 3613;
+const exception_behavior_state = 2; // EXCEPTION_STATE
+const mach_exception_codes: u32 = 0x8000_0000; // MACH_EXCEPTION_CODES
+/// Task 0 endpoints belong to the tracer. The reply right of an exception
+/// message names one of these endpoints.
+const exception_reply_base: u32 = 0x4558_0000;
+const exception_reply_count: u32 = 0x1_0000;
+var next_exception_reply: u32 = 0;
+
+/// The port and the message format for one exception type.
+pub const MachExceptionHandler = struct {
+    port: mach.Endpoint,
+    behavior: u32,
+    flavor: u32,
+};
+
+/// A thread that stopped on a fault and waits for its exception reply.
+pub const MachExceptionWait = struct {
+    pub const Level = enum { thread, task };
+
+    reply: u32,
+    port: mach.Endpoint,
+    id: u32,
+    level: Level,
+    outcome: ?enum { handled, declined } = null,
+};
+
+const ExceptionPortsRequest = struct { name: u32, mask: u32, behavior: u32, flavor: u32 };
+
+/// Read a task_set_exception_ports or thread_set_exception_ports request.
+/// Both have one port descriptor, then the mask, the behavior and the flavor.
+fn readExceptionPortsRequest(pid: linux.pid_t, address: usize, sent_size: u64) ?ExceptionPortsRequest {
+    var body: [60]u8 = undefined;
+    if (sent_size != body.len or !readGuest(pid, address, &body) or body[3] & 0x80 == 0 or
+        std.mem.readInt(u32, body[24..28], .little) != 1 or body[38] != 19 or body[39] != 0)
+        return null;
+    return .{
+        .name = std.mem.readInt(u32, body[28..32], .little),
+        .mask = std.mem.readInt(u32, body[48..52], .little),
+        .behavior = std.mem.readInt(u32, body[52..56], .little),
+        .flavor = std.mem.readInt(u32, body[56..60], .little),
+    };
+}
+
+/// Check a request against the caller's port space. A null port name removes
+/// the handlers. Returns the KERN code and the new handler.
+fn exceptionPortsChange(task: *TraceState, task_pid: linux.pid_t, request: ExceptionPortsRequest) struct { code: u32, handler: ?MachExceptionHandler } {
+    if (request.mask & ~mach.exception_mask_valid != 0) return .{ .code = 4, .handler = null }; // KERN_INVALID_ARGUMENT
+    switch (request.flavor) {
+        0...7, 9, 10, 14...17, 27 => {},
+        else => return .{ .code = 4, .handler = null },
+    }
+    if (request.name == 0) return .{ .code = 0, .handler = null };
+    // Brackish sends EXCEPTION_STATE messages with an ARM thread state.
+    // Other behaviors need thread and task ports in the message.
+    if (!arm or request.behavior & ~mach_exception_codes != exception_behavior_state or armStateHeader(request.flavor) == null)
+        return .{ .code = 46, .handler = null }; // KERN_NOT_SUPPORTED
+    const port = task.local_ports.getPtr(request.name) orelse return .{ .code = 4, .handler = null };
+    if ((port.kind != .receive and port.kind != .send) or port.refs == 0) return .{ .code = 4, .handler = null };
+    return .{ .code = 0, .handler = .{
+        .port = port.target orelse port.receiveIdentity(.{ .task = task_pid, .name = request.name }),
+        .behavior = request.behavior,
+        .flavor = request.flavor,
+    } };
+}
+
+fn setExceptionHandlers(handlers: *[mach.exception_type_count]?MachExceptionHandler, mask: u32, handler: ?MachExceptionHandler) void {
+    for (handlers, 0..) |*slot, index| {
+        if (mask & (@as(u32, 1) << @intCast(index)) != 0) slot.* = handler;
+    }
+}
+
+const MachException = struct { kind: u32, codes: [2]u64 };
+
+/// The exception XNU raises for the fault of a signal. A signal that another
+/// process sent, and a signal that is not a fault, have no exception.
+fn machExceptionFor(pid: linux.pid_t, signal: u8, info: *const linux.siginfo_t, registers: Registers) ?MachException {
+    if (!arm or info.code <= 0) return null;
+    const address: u64 = @intFromPtr(info.fields.sigfault.addr);
+    if (signal == @backingInt(linux.SIG.SEGV)) {
+        // SEGV_ACCERR is KERN_PROTECTION_FAILURE. Others are KERN_INVALID_ADDRESS.
+        return .{ .kind = 1, .codes = .{ if (info.code == 2) 2 else 1, address } }; // EXC_BAD_ACCESS
+    }
+    if (signal == @backingInt(linux.SIG.BUS)) {
+        // BUS_ADRALN is EXC_ARM_DA_ALIGN.
+        return .{ .kind = 1, .codes = .{ if (info.code == 1) 0x101 else 1, address } };
+    }
+    const breakpoint = signal == @backingInt(linux.SIG.TRAP);
+    if (!breakpoint and signal != @backingInt(linux.SIG.ILL)) return null;
+    if (breakpoint and info.code != 1) return null; // Only TRAP_BRKPT comes from a BRK instruction.
+    // XNU gives the instruction as the subcode.
+    var instruction: u32 = 0;
+    _ = readGuest(pid, registers.pc, std.mem.asBytes(&instruction));
+    // EXC_BREAKPOINT with EXC_ARM_BREAKPOINT, or EXC_BAD_INSTRUCTION with EXC_ARM_UNDEFINED.
+    return .{ .kind = if (breakpoint) 6 else 2, .codes = .{ 1, instruction } };
+}
+
+/// Send the exception of a fault signal to the handler of the thread, else
+/// to the handler of its task, from `first` on. Returns true when a handler
+/// got the message. The thread then stays stopped until the reply.
+pub fn raiseMachException(processes: *TraceProcesses, words: *[scratch_slots]u32, thread: linux.pid_t, state: *TraceState, task: *TraceState, signal: u8, info: *const linux.siginfo_t, registers: Registers, first: MachExceptionWait.Level) bool {
+    if (!arm) return false;
+    const exception = machExceptionFor(thread, signal, info, registers) orelse return false;
+    var level = first;
+    while (true) {
+        const handlers = if (level == .thread) &state.thread_exception_handlers else &task.exception_handlers;
+        if (handlers[exception.kind]) |handler| {
+            if (queueMachException(processes, words, handler, exception, registers)) |wait| {
+                state.mach_exception = wait;
+                state.mach_exception.?.level = level;
+                return true;
+            }
+        }
+        if (level == .task) return false;
+        level = .task;
+    }
+}
+
+/// Queue a mach_exception_raise_state, or an exception_raise_state without
+/// MACH_EXCEPTION_CODES, as the kernel sends it.
+fn queueMachException(processes: *TraceProcesses, words: *[scratch_slots]u32, handler: MachExceptionHandler, exception: MachException, registers: Registers) ?MachExceptionWait {
+    const owner = machReceiveOwner(processes, handler.port) orelse return null;
+    const receiver_task = processes.getPtr(owner.task).?;
+    const port = receiver_task.local_ports.getPtr(owner.name).?;
+    if (port.message_count >= mach.port_queue_limit_kernel) return null;
+    const allocator = std.heap.page_allocator;
+    port.reserveMessage(allocator) catch return null;
+    var state_bytes: [arm_unified_count * 4]u8 = undefined;
+    const count = encodeArmState(registers, handler.flavor, &state_bytes) orelse return null;
+    const wide = handler.behavior & mach_exception_codes != 0;
+    const code_size: usize = if (wide) 8 else 4;
+    // NDR record, exception, code count, codes, flavor, state count and state.
+    const payload = allocator.alloc(u8, 16 + 2 * code_size + 8 + count * 4) catch return null;
+    @memset(payload, 0);
+    payload[4] = 1; // NDR little-endian integer representation.
+    std.mem.writeInt(u32, payload[8..12], exception.kind, .little);
+    std.mem.writeInt(u32, payload[12..16], exception.codes.len, .little);
+    var offset: usize = 16;
+    for (exception.codes) |code| {
+        if (wide)
+            std.mem.writeInt(u64, payload[offset..][0..8], code, .little)
+        else
+            std.mem.writeInt(u32, payload[offset..][0..4], @truncate(code), .little);
+        offset += code_size;
+    }
+    std.mem.writeInt(u32, payload[offset..][0..4], handler.flavor, .little);
+    std.mem.writeInt(u32, payload[offset + 4 ..][0..4], count, .little);
+    @memcpy(payload[offset + 8 ..], state_bytes[0 .. count * 4]);
+    next_exception_reply = (next_exception_reply + 1) % exception_reply_count;
+    const reply = exception_reply_base + next_exception_reply;
+    const id: u32 = if (wide) 2406 else 2402;
+    port.messages[(port.message_head + port.message_count) % port.messages.len] = .{
+        .id = id,
+        .sender = mach.Sender.kernel,
+        .reply_target = .{ .task = 0, .name = reply },
+        .reply_disposition = 18, // The handler gets a send-once right.
+        .received_disposition = 17,
+        .payload = payload,
+    };
+    port.message_count += 1;
+    wakeMachReceivers(receiver_task, owner.task, owner.name, processes, words);
+    return .{ .reply = reply, .port = handler.port, .id = id, .level = .thread };
+}
+
+fn machExceptionWait(processes: *TraceProcesses, reply: u32) ?struct { thread: linux.pid_t, wait: *MachExceptionWait } {
+    if (reply < exception_reply_base or reply - exception_reply_base >= exception_reply_count) return null;
+    var threads = processes.iterator();
+    while (threads.next()) |entry| {
+        if (entry.value_ptr.mach_exception) |*pending| {
+            if (pending.reply == reply and pending.outcome == null) return .{ .thread = entry.key_ptr.*, .wait = pending };
+        }
+    }
+    return null;
+}
+
+/// Apply the handler's reply to the thread that waits for it. A reply with
+/// KERN_SUCCESS sets the thread state. Another code lets the signal continue.
+/// Returns null when the reply right does not belong to an exception.
+fn finishMachException(processes: *TraceProcesses, reply: u32, pid: linux.pid_t, address: usize, sent_size: u64) ?isize {
+    const found = machExceptionWait(processes, reply) orelse return null;
+    found.wait.outcome = .declined;
+    // Header, NDR record and return code, then flavor, count and state.
+    var message: [44 + arm_unified_count * 4]u8 = undefined;
+    if (sent_size < 36 or sent_size > message.len or !readGuest(pid, address, message[0..@intCast(sent_size)]))
+        return mach.invalid_data;
+    const id = std.mem.readInt(u32, message[20..24], .little);
+    const code = std.mem.readInt(u32, message[32..36], .little);
+    if (id != found.wait.id + 100 or code != 0 or sent_size < 44) return 0;
+    const flavor = std.mem.readInt(u32, message[36..40], .little);
+    const count = std.mem.readInt(u32, message[40..44], .little);
+    var registers: Registers = undefined;
+    trace.readRegisters(found.thread, &registers) catch return 0;
+    if (!decodeArmState(flavor, count, message[44..@intCast(sent_size)], &registers)) return 0;
+    trace.writeRegisters(found.thread, &registers) catch return 0;
+    found.wait.outcome = .handled;
+    return 0;
+}
+
+fn declineMachException(processes: *TraceProcesses, reply: u32) bool {
+    const found = machExceptionWait(processes, reply) orelse return false;
+    found.wait.outcome = .declined;
+    return true;
+}
+
+/// True while the parked thread waits for a reply that can still come. The
+/// reply can no longer come when the handler port is gone and no task holds
+/// the reply right.
+fn machExceptionPending(processes: *TraceProcesses, state: *TraceState) bool {
+    const wait = if (state.mach_exception) |*pending| pending else return false;
+    if (wait.outcome != null) return false;
+    if (machReceiveOwner(processes, wait.port) != null) return true;
+    const right: mach.Endpoint = .{ .task = 0, .name = wait.reply };
+    var tasks = processes.valueIterator();
+    while (tasks.next()) |task| {
+        var ports = task.local_ports.valueIterator();
+        while (ports.next()) |port| {
+            if (port.kind == .send_once and port.target != null and sameEndpoint(port.target.?, right)) return true;
+        }
+    }
+    wait.outcome = .declined;
+    return false;
 }
 
 pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task_state: *TraceState, topology: cpu.Topology, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages, keychain_host: ?SecretService.Host, keychain_job: *KeychainJob) isize {
@@ -1959,6 +2212,13 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         } else if (!once and (destination_right.kind != .receive and destination_right.kind != .send or destination_right.refs == 0))
             return mach.invalid_destination;
         const identity = destination_right.target orelse destination_right.receiveIdentity(.{ .task = task_pid, .name = destination });
+        if (once and identity.task == 0) {
+            if (finishMachException(processes, identity.name, pid, address, sent_size)) |result| {
+                removeLocalPort(task_state, destination);
+                if (result != 0 or options & 3 == 1) return result;
+                return beginMachReceive(pid, regs, state, task_state, scratch_address, host_number, processes, wake_words, args, receive_size);
+            }
+        }
         if (keychain_host) |host| {
             const builtin_keychain = std.meta.eql(identity, host_keychain_endpoint);
             const registered_keychain = if (bootstrap.get(secd_service)) |service| std.meta.eql(identity, service) else false;
@@ -2347,26 +2607,15 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         deliverPortNotifications(processes, wake_words);
         return 0;
     } else if (destination == mach.task_port and message_id == mach.task_set_exception_ports_id) blk: {
-        var body: [60]u8 = undefined;
-        if (sent_size != body.len or !readGuest(pid, address, &body) or body[3] & 0x80 == 0 or
-            std.mem.readInt(u32, body[24..28], .little) != 1 or body[38] != 19 or body[39] != 0)
-            return mach.invalid_data;
-        const name = std.mem.readInt(u32, body[28..32], .little);
-        const mask = std.mem.readInt(u32, body[48..52], .little);
-        const behavior = std.mem.readInt(u32, body[52..56], .little);
-        const flavor = std.mem.readInt(u32, body[56..60], .little);
-        if (mask & ~mach.exception_mask_valid != 0) break :blk mach.vmReply(@intCast(message_id), null, null, 4, &reply);
-        switch (flavor) {
-            0...7, 9, 10, 14...17, 27 => {},
-            else => break :blk mach.vmReply(@intCast(message_id), null, null, 4, &reply),
-        }
-        // Handler registration also requires delivery of Mach exceptions.
-        if (name != 0) break :blk mach.vmReply(@intCast(message_id), null, null, 46, &reply); // KERN_NOT_SUPPORTED.
+        const request = readExceptionPortsRequest(pid, address, sent_size) orelse return mach.invalid_data;
+        const change = exceptionPortsChange(task_state, task_pid, request);
+        if (change.code != 0) break :blk mach.vmReply(@intCast(message_id), null, null, change.code, &reply);
         const message = mach.vmReply(@intCast(message_id), null, null, 0, &reply);
         if (message.len > receive_size) return mach.receive_too_large;
         if (!writeGuest(pid, address, message)) return mach.invalid_data;
+        setExceptionHandlers(&task_state.exception_handlers, request.mask, change.handler);
         for (&task_state.exception_port_metadata, 0..) |*action, i| {
-            if (mask & (@as(u32, 1) << @intCast(i)) != 0) action.* = .{ .behavior = behavior, .flavor = flavor };
+            if (request.mask & (@as(u32, 1) << @intCast(i)) != 0) action.* = .{ .behavior = request.behavior, .flavor = request.flavor };
         }
         return 0;
     } else if (destination == mach.task_port and message_id == mach.task_get_exception_ports_id) blk: {
@@ -2735,15 +2984,33 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const inheritance = std.mem.readInt(u32, memory_request[96..100], .little);
         const page = GuestPages.darwin_page;
         if (size == 0 or size > 0x10000000000 or offset % page != 0 or
-            mask >= std.heap.pageSize() or !std.math.isPowerOfTwo(mask + 1) or flags & 0x00ffffff != 1 or copy != 0 or
+            (name != 0 and mask >= std.heap.pageSize()) or !std.math.isPowerOfTwo(mask + 1) or flags & 0x00ffffff != 1 or copy != 0 or
             protection & ~maximum != 0 or maximum & ~@as(u32, 7) != 0 or inheritance > 2)
             break :blk mach.vmReply(mach.memory_entry_map_id, null, null, 4, &reply);
         if (receive_size < 52) return mach.receive_too_large;
         if (!writeGuest(pid, address, &memory_request)) return mach.invalid_data;
         if (name == 0) {
             if (offset != 0) break :blk mach.vmReply(mach.memory_entry_map_id, null, null, 4, &reply);
-            const mapping_flags: linux.MAP = .{ .TYPE = if (inheritance == 0) .SHARED else .PRIVATE, .ANONYMOUS = true };
-            setArguments(regs, .{ 0, size, 3, @as(u32, @bitCast(mapping_flags)), std.math.maxInt(usize), 0 });
+            var mapping_flags: linux.MAP = .{ .TYPE = if (inheritance == 0) .SHARED else .PRIVATE, .ANONYMOUS = true };
+            const page_size = std.heap.pageSize();
+            const alignment = @max(page_size, mask + 1);
+            var start: usize = 0;
+            if (alignment > page_size) {
+                // JavaScriptCore reserves regions aligned to their own size.
+                // Linux cannot align an mmap, thus put the region at an
+                // aligned address in the guest arena, as vm_allocate does.
+                // KERN_NO_SPACE lets the caller try a smaller region.
+                const candidate = std.mem.alignForward(usize, task_state.vm_cursor, alignment);
+                const limit = 0x1000000000;
+                if (candidate >= limit or size > limit - candidate)
+                    break :blk mach.vmReply(mach.memory_entry_map_id, null, null, 3, &reply);
+                task_state.vm_cursor = candidate + std.mem.alignForward(usize, size, page_size);
+                start = candidate;
+                mapping_flags.FIXED_NOREPLACE = true;
+            }
+            const mapping_args: [6]usize = .{ start, size, 3, @as(u32, @bitCast(mapping_flags)), std.math.maxInt(usize), 0 };
+            if (alignment > page_size) state.mmap_retry = .{ .args = mapping_args, .alignment = alignment };
+            setArguments(regs, mapping_args);
             host_number.* = @backingInt(linux.SYS.mmap);
         } else {
             if ((maximum != 1 and maximum != 3) or inheritance == 1)

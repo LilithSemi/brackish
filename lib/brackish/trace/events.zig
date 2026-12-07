@@ -664,10 +664,67 @@ pub const EventSource = struct {
     }
 
     pub fn deinit(self: EventSource) void {
-        _ = linux.close(self.descriptor);
-        if (self.vnode) |watch| _ = linux.close(watch.file);
+        if (self.vnode) |watch| {
+            // Closing a duplicate kqueue FD does not remove the epoll entry
+            // while other aliases exist. Detach before reusing the instance.
+            const detached = linux.errno(linux.epoll_ctl(watch.queue_fd, linux.EPOLL.CTL_DEL, self.descriptor, null));
+            _ = linux.close(watch.queue_fd);
+            if (detached == .SUCCESS and linux.errno(linux.inotify_rm_watch(self.descriptor, watch.id)) == .SUCCESS) {
+                watch.pool.release(self.descriptor);
+            } else _ = linux.close(self.descriptor);
+            _ = linux.close(watch.file);
+        } else _ = linux.close(self.descriptor);
     }
 };
+
+/// Reuse idle inotify instances within a tracer. Closing an instance can
+/// wait for kernel notification cleanup when a guest rebuilds its kqueues.
+pub const InotifyPool = struct {
+    idle: [1024]linux.fd_t = undefined,
+    count: usize = 0,
+
+    pub fn deinit(self: *InotifyPool) void {
+        for (self.idle[0..self.count]) |fd| _ = linux.close(fd);
+    }
+
+    fn acquire(self: *InotifyPool) usize {
+        if (self.count == 0) return linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
+        self.count -= 1;
+        return @intCast(self.idle[self.count]);
+    }
+
+    fn release(self: *InotifyPool, fd: linux.fd_t) void {
+        if (self.count < self.idle.len) {
+            var buffer: [4096]u8 = undefined;
+            while (true) switch (linux.errno(linux.read(fd, &buffer, buffer.len))) {
+                .SUCCESS, .INTR => continue,
+                .AGAIN => {
+                    self.idle[self.count] = fd;
+                    self.count += 1;
+                    return;
+                },
+                else => break,
+            };
+        }
+        _ = linux.close(fd);
+    }
+};
+
+test "reusing an inotify instance clears events from its previous watch" {
+    var pool: InotifyPool = .{};
+    defer pool.deinit();
+    const opened = pool.acquire();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(opened));
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    const watch = linux.inotify_add_watch(fd, "/proc/self/exe", linux.IN.MODIFY);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(watch));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.inotify_rm_watch(fd, @intCast(watch))));
+    pool.release(fd);
+    try std.testing.expectEqual(opened, pool.acquire());
+    var buffer: [@sizeOf(linux.inotify_event)]u8 = undefined;
+    try std.testing.expectEqual(linux.E.AGAIN, linux.errno(linux.read(fd, &buffer, buffer.len)));
+}
 
 pub fn publishProcessEvent(processes: *TraceProcesses, pid: linux.pid_t, generation: u32, note: u32, exit_status: ?u32) void {
     var watchers = processes.valueIterator();
@@ -697,11 +754,14 @@ const VnodeWatch = struct {
     const revoke: u32 = 0x40;
 
     file: linux.fd_t,
+    queue_fd: linux.fd_t,
+    id: linux.fd_t,
+    pool: *InotifyPool,
     notes: u32,
     size: u64,
     links: u32,
 
-    fn open(pid: linux.pid_t, root: linux.fd_t, change: DarwinEvent, out: *?VnodeWatch) isize {
+    fn open(pid: linux.pid_t, root: linux.fd_t, queue_fd: linux.fd_t, pool: *InotifyPool, change: DarwinEvent, out: *?VnodeWatch) isize {
         const notes = change.fflags;
         if (notes == 0 or notes & ~@as(u32, 0x7f) != 0) return syscallError(.NOSYS);
         if (change.flags & 0x30 == 0) return syscallError(.NOSYS); // EV_CLEAR or EV_ONESHOT.
@@ -717,15 +777,8 @@ const VnodeWatch = struct {
         if (linux.errno(queried) != .SUCCESS) return @bitCast(queried);
         const kind = stat.mode & linux.S.IFMT;
         if (kind != linux.S.IFREG and kind != linux.S.IFDIR) return syscallError(.OPNOTSUPP);
-        var mask: u32 = 0;
-        if (notes & (write | extend) != 0) mask |= linux.IN.MODIFY;
-        if (notes & write != 0 and kind == linux.S.IFDIR) mask |= linux.IN.CREATE | linux.IN.DELETE | linux.IN.MOVE;
-        if (notes & (delete | attrib | link) != 0) mask |= linux.IN.ATTRIB | linux.IN.DELETE_SELF;
-        if (notes & rename != 0) mask |= linux.IN.MOVE_SELF;
-        // inotify reports unmounts to every watch. A revoke-only request
-        // still needs an ordinary event in the registration mask.
-        if (mask == 0) mask = linux.IN.ATTRIB;
-        const created = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
+        const mask = inotifyMask(notes, kind);
+        const created = pool.acquire();
         if (linux.errno(created) != .SUCCESS) return @bitCast(created);
         const descriptor: linux.fd_t = @intCast(created);
         var buffer: [64]u8 = undefined;
@@ -735,8 +788,28 @@ const VnodeWatch = struct {
             _ = linux.close(descriptor);
             return @bitCast(installed);
         }
-        out.* = .{ .file = file, .notes = notes, .size = stat.size, .links = stat.nlink };
+        out.* = .{
+            .file = file,
+            .queue_fd = queue_fd,
+            .id = @intCast(installed),
+            .pool = pool,
+            .notes = notes,
+            .size = stat.size,
+            .links = stat.nlink,
+        };
         return descriptor;
+    }
+
+    fn inotifyMask(notes: u32, kind: u32) u32 {
+        var mask: u32 = 0;
+        if (notes & (write | extend) != 0) mask |= linux.IN.MODIFY;
+        if (notes & write != 0 and kind == linux.S.IFDIR) mask |= linux.IN.CREATE | linux.IN.DELETE | linux.IN.MOVE;
+        if (notes & (delete | attrib | link) != 0) mask |= linux.IN.ATTRIB | linux.IN.DELETE_SELF;
+        if (notes & rename != 0) mask |= linux.IN.MOVE_SELF;
+        // inotify reports unmounts to every watch. A revoke-only request
+        // still needs an ordinary event in the registration mask.
+        if (mask == 0) mask = linux.IN.ATTRIB;
+        return mask;
     }
 
     fn read(self: *VnodeWatch, descriptor: linux.fd_t) u32 {
@@ -825,7 +898,7 @@ pub fn resolveGuestPid(processes: *const TraceProcesses, caller: *const TraceSta
     return null;
 }
 
-pub fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, session: linux.pid_t, queue_fd: linux.fd_t, queue: u64, change: DarwinEvent, mach_buffer: [2]u64, task: *TraceState, target: ?linux.pid_t, target_state: ?*const TraceState, allocator: std.mem.Allocator) isize {
+pub fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_t, session: linux.pid_t, queue_fd: linux.fd_t, queue: u64, change: DarwinEvent, mach_buffer: [2]u64, task: *TraceState, target: ?linux.pid_t, target_state: ?*const TraceState, allocator: std.mem.Allocator, pool: *InotifyPool) isize {
     const sources = &task.event_sources;
     var existing: ?usize = null;
     for (sources.items, 0..) |source, index| {
@@ -869,7 +942,10 @@ pub fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_
     const opened_queue = duplicateThreadDescriptor(process, pid, queue_fd);
     if (linux.errno(opened_queue) != .SUCCESS) return @bitCast(opened_queue);
     const host_queue: linux.fd_t = @intCast(opened_queue);
-    defer _ = linux.close(host_queue);
+    var queue_transferred = false;
+    defer if (!queue_transferred) {
+        _ = linux.close(host_queue);
+    };
     var watch: ?VnodeWatch = null;
     const opened: isize = if (process_exit and !lifecycle) blk: {
         var host_change = change;
@@ -878,7 +954,7 @@ pub fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_
     } else if (user or signal_event or mach_event or lifecycle)
         @bitCast(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK))
     else if (vnode)
-        VnodeWatch.open(pid, root, change, &watch)
+        VnodeWatch.open(pid, root, host_queue, pool, change, &watch)
     else
         openTimerEvent(change);
     if (opened < 0) return opened;
@@ -924,6 +1000,7 @@ pub fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_
     if (existing) |index| EventSource.remove(sources, index);
     sources.appendAssumeCapacity(source);
     installed = true;
+    queue_transferred = watch != null;
     return 0;
 }
 

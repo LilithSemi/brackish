@@ -15,6 +15,10 @@ const secd_path = "/usr/libexec/secd";
 pub const secd_service = "com.apple.securityd.xpc";
 const notifyd_path = "/usr/sbin/notifyd";
 pub const notifyd_service = "com.apple.system.notification_center";
+const mdnsd_path = "/usr/sbin/mdnsd";
+const mdnsd_service = "com.apple.mDNSResponder";
+/// mdnsd has no Mach service. It is ready when its socket exists.
+const mdnsd_socket = "var/run/mDNSResponder";
 const SecretService = @import("SecretService.zig");
 pub const host_keychain_endpoint: mach.Endpoint = .{ .task = 0, .name = 1 };
 // Outside the Linux syscall table. Only the tracer selects this number.
@@ -79,6 +83,9 @@ const MachReceive = trace_mach.MachReceive;
 const MachSendWait = trace_mach.MachSendWait;
 const MappedMemory = trace_mach.MappedMemory;
 const ParkedStop = trace_mach.ParkedStop;
+const MachExceptionHandler = trace_mach.MachExceptionHandler;
+const MachExceptionWait = trace_mach.MachExceptionWait;
+const raiseMachException = trace_mach.raiseMachException;
 const RegisteredPort = trace_mach.RegisteredPort;
 const deinitLocalPorts = trace_mach.deinitLocalPorts;
 const deinitMachMemory = trace_mach.deinitMachMemory;
@@ -456,7 +463,7 @@ const GuestKernelIdentity = struct {
         return bytes;
     }
 
-    fn access(self: *GuestKernelIdentity, pid: linux.pid_t, guest_init: bool, mib: [2]u32, args: [6]usize) ?isize {
+    fn access(self: *GuestKernelIdentity, pid: linux.pid_t, guest_init: bool, root: bool, mib: [2]u32, args: [6]usize) ?isize {
         const field = if (std.mem.eql(u32, &mib, &sysctl.hostname_oid))
             self.hostname[0..]
         else if (std.mem.eql(u32, &mib, &sysctl.product_version_oid))
@@ -476,7 +483,7 @@ const GuestKernelIdentity = struct {
             return copySysctlValue(pid, args[2], args[3], field[0 .. old.len + 1]);
         if (once) |written| {
             if (!guest_init or written.*) return syscallError(.PERM);
-        } else if (!guest_init and linux.geteuid() != 0) return syscallError(.PERM);
+        } else if (!guest_init and !root) return syscallError(.PERM);
 
         if (args[4] == 0) return syscallError(.FAULT);
         if (args[5] > field.len) return syscallError(.INVAL);
@@ -564,7 +571,7 @@ pub fn guestSysctl(pid: linux.pid_t, session: linux.pid_t, tracer_session: linux
         if (!readGuest(pid, args[0], bytes)) return syscallError(.FAULT);
         break :blk sysctl.nameToMib(std.mem.trimEnd(u8, bytes, "\x00"), gpu_devices.len != 0) orelse return syscallError(.NOENT);
     };
-    if (identity.access(pid, task.guest_init, mib, args)) |result| return result;
+    if (identity.access(pid, task.guest_init, guestEuid(task) == 0, mib, args)) |result| return result;
     if (writing) return syscallError(.PERM);
     var dri_storage: sysctl.DriStorage = undefined;
     const value = sysctl.dri(mib, gpu_devices, &dri_storage) orelse sysctl.numeric(mib, topology, &storage) orelse return syscallError(.NOENT);
@@ -776,6 +783,9 @@ pub const TraceState = struct {
     // Guest registers at the current syscall entry. After a skipped entry,
     // pc points at the syscall instruction.
     syscall_registers: Registers = std.mem.zeroes(Registers),
+    /// A BSD syscall that a signal interrupted with a Linux restart code. The
+    /// signal stop that follows decides if the syscall runs again.
+    interrupted_syscall: ?InterruptedSyscall = null,
     entry_skipped: bool = false,
     replaced_registers: ?Registers = null,
     // The thread this thread waits for in a thread message. holds is true
@@ -810,6 +820,15 @@ pub const TraceState = struct {
     memory_entries: std.ArrayList(MachMemoryEntry) = .empty,
     local_ports: std.AutoHashMapUnmanaged(u32, mach.LocalPort) = .empty,
     exception_port_metadata: [mach.exception_type_count]mach.ExceptionPortMetadata = @splat(.{}),
+    /// The task exception handlers. Only the task state has them.
+    exception_handlers: [mach.exception_type_count]?MachExceptionHandler = @splat(null),
+    /// The handlers of this thread. A thread handler comes before the task handler.
+    thread_exception_handlers: [mach.exception_type_count]?MachExceptionHandler = @splat(null),
+    /// The exception of a fault while the thread waits for the handler's reply.
+    mach_exception: ?MachExceptionWait = null,
+    /// The IDs of a task that runs as another user than the tracer. Only the
+    /// task state has them. Null means the tracer's IDs.
+    guest_credentials: ?GuestCredentials = null,
     clock_port: ?u32 = null,
     host_port_refs: u16 = 0,
     task_port_refs: u16 = 1,
@@ -1226,6 +1245,14 @@ pub fn drainKernelLog(fd: ?linux.fd_t, log: *sysctl.KernelMessages) void {
     }
 }
 
+fn guestPathExists(root: linux.fd_t, path: [:0]const u8) bool {
+    const how: filesystem.OpenHow = .init(.{ .PATH = true, .CLOEXEC = true });
+    const opened = how.open(root, path);
+    if (linux.errno(opened) != .SUCCESS) return false;
+    _ = linux.close(@intCast(opened));
+    return true;
+}
+
 fn configdIdentity(root: linux.fd_t) ?[32]u8 {
     const how: filesystem.OpenHow = .init(.{ .CLOEXEC = true, .NONBLOCK = true });
     const file = how.open(root, configd_path);
@@ -1309,6 +1336,7 @@ const GuestBootstrap = struct {
 
 /// The run() state that the syscall handlers use at one syscall stop.
 pub const SyscallContext = struct {
+    inotify_pool: *trace_events.InotifyPool,
     state: *TraceState,
     task_state: *TraceState,
     stopped_pid: linux.pid_t,
@@ -1329,7 +1357,7 @@ pub const SyscallContext = struct {
     socket_signal_options: *SocketSignalOptions,
     unix_bindings: *std.ArrayList(UnixBinding),
     x11_sockets: *const X11.Sockets,
-    services: *[5]?GuestService,
+    services: *[6]?GuestService,
     service: ?GuestService,
     config_pid: *?linux.pid_t,
     notify_pid: *?linux.pid_t,
@@ -1370,7 +1398,7 @@ pub const SyscallEntry = struct {
 /// A handler returns next_event when run() must go to the next trace event.
 pub const SyscallOutcome = enum { proceed, next_event };
 
-pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, session: linux.pid_t, executable: []const u8, initial_identity: [32]u8, cwd: []const u8, wayland_socket: ?linux.fd_t, close_after_fork: *?linux.fd_t, startup_pid_pipe: ?linux.fd_t, exec_policy_mask: u8, exec_mach_wire: []const u8, exec_profile_wire: []const u8, has_audio: bool, start_services: bool, dedicated_tracer: bool, framebuffer_session: ?Framebuffer.Session, private_ipc: bool, keychain_host: ?SecretService.Host, job_channel: ?linux.fd_t) !Exit {
+pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, session: linux.pid_t, executable: []const u8, initial_identity: [32]u8, cwd: []const u8, wayland_socket: ?linux.fd_t, close_after_fork: *?linux.fd_t, startup_pid_pipe: ?linux.fd_t, exec_policy_mask: u8, exec_mach_wire: []const u8, exec_profile_wire: []const u8, has_audio: bool, start_services: bool, start_resolver: bool, dedicated_tracer: bool, framebuffer_session: ?Framebuffer.Session, private_ipc: bool, keychain_host: ?SecretService.Host, job_channel: ?linux.fd_t) !Exit {
     var profiles = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer profiles.deinit();
     const initial_policy = try GuestSandbox.restore(exec_policy_mask, exec_mach_wire, exec_profile_wire, profiles.allocator());
@@ -1428,6 +1456,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     close_after_fork.* = null;
 
     const pid: linux.pid_t = @intCast(fork_result);
+    raiseTracerFileLimit();
     _ = linux.close(descriptor_channel[1]);
     descriptor_channel[1] = -1;
     _ = linux.close(gate[0]);
@@ -1466,6 +1495,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     }
 
     const main_pid = pid;
+    var inotify_pool: trace_events.InotifyPool = .{};
+    defer inotify_pool.deinit();
     var processes: TraceProcesses = .empty;
     var next_sandbox_id: u64 = 1;
     var next_thread_port: u32 = thread_port_base;
@@ -1479,7 +1510,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var x11_sockets: X11.Sockets = .{};
     defer x11_sockets.deinit();
     var socket_signal_options: SocketSignalOptions = .empty;
-    var services: [5]?GuestService = @splat(null);
+    var services: [6]?GuestService = @splat(null);
     var config_initial_exec = true;
     var config_pid: ?linux.pid_t = null;
     var notify_initial_exec = true;
@@ -1577,6 +1608,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             services[2] = startGuestService(root_fd, session, memory.wake_fd, trustd_path, trust_name, if (trust_agent) &.{"--agent"} else &.{});
         if (!std.mem.eql(u8, executable, secd_path))
             services[3] = startGuestService(root_fd, session, memory.wake_fd, secd_path, secd_service, &.{});
+        // -debug keeps mdnsd in the foreground, as the launchd job does.
+        if (start_resolver and !std.mem.eql(u8, executable, mdnsd_path)) {
+            services[5] = startGuestService(root_fd, session, memory.wake_fd, mdnsd_path, mdnsd_service, &.{"-debug"});
+            if (services[5]) |*resolver| resolver.socket = mdnsd_socket;
+        }
     }
     for (services) |item| {
         const daemon = item orelse continue;
@@ -1613,7 +1649,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         if (service_deadline) |deadline| {
             const ready = for (services) |item| {
                 const service = item orelse continue;
-                if (processes.contains(service.pid) and !bootstrap.contains(service.name)) break false;
+                if (!processes.contains(service.pid)) continue;
+                const registered = if (service.socket) |path|
+                    guestPathExists(root_fd, path)
+                else
+                    bootstrap.contains(service.name);
+                if (!registered) break false;
             } else true;
             if (ready or monotonicTicks() >= deadline) {
                 try request(ptrace.SYSCALL, main_pid, 0, 0);
@@ -1642,6 +1683,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             parked_stops -= 1;
         }
         const task_state = if (state.thread_group) |group| processes.getPtr(group) orelse state else state;
+        // File operations for a task of another user use that user's file IDs
+        // until the end of this stop.
+        const guest_files = useGuestFileCredentials(task_state);
+        defer if (guest_files) useTracerFileCredentials();
         const service = serviceForTask(&services, state.thread_group orelse stopped_pid);
         const scratch_address = scratch_base + state.scratch_slot * scratch_size;
         const signal: u8 = @truncate(status);
@@ -1879,6 +1924,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.bootstrap_port = task_state.bootstrap_port;
             child_state.special_ports = task_state.special_ports;
             child_state.exception_port_metadata = task_state.exception_port_metadata;
+            // fork copies the task exception ports. Thread ports stay with the thread.
+            child_state.exception_handlers = task_state.exception_handlers;
+            child_state.thread_exception_handlers = @splat(null);
+            child_state.mach_exception = null;
+            child_state.guest_credentials = task_state.guest_credentials;
             child_state.registered_ports = @splat(.none);
             errdefer RegisteredPort.release(child_state.registered_ports);
             for (task_state.registered_ports, &child_state.registered_ports) |port, *inherited| {
@@ -2063,6 +2113,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     .bootstrap_port = state.bootstrap_port,
                     .special_ports = state.special_ports,
                     .exception_port_metadata = state.exception_port_metadata,
+                    .exception_handlers = handlersAfterExec(state.exception_handlers, stopped_pid),
+                    .guest_credentials = state.guest_credentials,
                     .registered_ports = state.registered_ports,
                     .next_memory_port = state.next_memory_port,
                     .task_generation = state.task_generation,
@@ -2078,6 +2130,15 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         }
         const argument_stop = arm and status >> 16 == ptrace.EVENT.SECCOMP;
         if (!argument_stop and stop_signal != (@backingInt(linux.SIG.TRAP) | 0x80)) {
+            if (state.mach_exception) |pending| {
+                // The exception handler set the thread state. The fault does
+                // not become a signal.
+                if (pending.outcome == .handled) {
+                    state.mach_exception = null;
+                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    continue;
+                }
+            }
             if (arm and stop_signal == @backingInt(linux.SIG.ILL) and status >> 16 == 0 and !loader.hostHasPointerAuthentication()) {
                 const emulated = emulatePointerAuthentication(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 if (emulated) {
@@ -2117,6 +2178,28 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     }
                 }
             }
+            // XNU sends a fault to the Mach exception handler of the thread,
+            // then of the task, before the fault becomes a signal. The thread
+            // stays stopped until the handler replies.
+            if (arm and status >> 16 == 0 and isFaultSignal(stop_signal) and
+                (state.mach_exception != null or hasExceptionHandlers(state, task_state)))
+            mach_exception: {
+                var first: MachExceptionWait.Level = .thread;
+                if (state.mach_exception) |declined| {
+                    state.mach_exception = null;
+                    if (declined.level == .task) break :mach_exception;
+                    first = .task;
+                }
+                var info: linux.siginfo_t = undefined;
+                request(ptrace.GETSIGINFO, stopped_pid, 0, @intFromPtr(&info)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                var fault_registers: Registers = undefined;
+                readRegisters(stopped_pid, &fault_registers) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                if (raiseMachException(&processes, mach_wake_words, stopped_pid, state, task_state, stop_signal, &info, fault_registers, first)) {
+                    state.parked_stop = .{ .status = raw_status, .kind = .mach_exception };
+                    parked_stops += 1;
+                    continue;
+                }
+            }
             const darwin_signal = darwinWaitSignal(stop_signal);
             if (hostSignal(darwin_signal) == @as(linux.SIG, @fromBackingInt(@as(u32, stop_signal)))) {
                 for (task_state.event_sources.items) |source| {
@@ -2132,11 +2215,14 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     var info: linux.siginfo_t = undefined;
                     request(ptrace.GETSIGINFO, stopped_pid, 0, @intFromPtr(&info)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     if (info.code == @backingInt(linux.CLD.STOPPED) or info.code == @backingInt(linux.CLD.CONTINUED)) {
+                        _ = restartInterruptedSyscall(stopped_pid, state, false, false) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         continue;
                     }
                 }
                 if (action.handler > 1) {
+                    // SA_RESTART: the handler returns to the syscall instruction.
+                    _ = restartInterruptedSyscall(stopped_pid, state, true, action.flags & 0x2 != 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     var frame = try GuestSignalFrame.capture(stopped_pid, signal_kind, action.*, state.suspend_mask);
                     frame.event_batch = state.event_batch;
                     var handler = frame.regs;
@@ -2176,11 +2262,13 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 } else {
                     const deliver = if (signal_kind == .child or signal_kind == .resize or signal_kind == .information or action.handler == 1) 0 else stop_signal;
+                    _ = restartInterruptedSyscall(stopped_pid, state, false, false) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     request(ptrace.SYSCALL, stopped_pid, 0, deliver) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 }
                 continue;
             }
             if (stop_signal == @backingInt(linux.SIG.CONT) or stop_signal == @backingInt(linux.SIG.STOP)) {
+                _ = restartInterruptedSyscall(stopped_pid, state, false, false) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 request(ptrace.SYSCALL, stopped_pid, 0, stop_signal) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 continue;
             }
@@ -2325,6 +2413,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             _ = linux.close(fd);
         };
         const syscall_context: SyscallContext = .{
+            .inotify_pool = &inotify_pool,
             .state = state,
             .task_state = task_state,
             .stopped_pid = stopped_pid,
@@ -2496,6 +2585,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     continue;
                 }
                 state.syscall_registers = regs;
+                state.interrupted_syscall = null;
                 state.emulated_result = null;
                 state.vm_allocate = null;
                 state.removed_mapping = null;
@@ -2575,6 +2665,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 };
                 // issetugid. Guests never run set-user-ID or set-group-ID.
                 if (number == bsdNumber(327)) state.emulated_result = 0;
+                // unmount. The guest cannot change the mounts of its root.
+                if (number == bsdNumber(159)) state.emulated_result = syscallError(.PERM);
                 const args = syscallArguments(regs);
                 // gethostuuid. The timeout does not apply because the UUID is always available.
                 if (number == bsdNumber(142)) state.emulated_result = guestGethostuuid(stopped_pid, args[0]);
@@ -2844,11 +2936,148 @@ pub fn interruptThread(pid: linux.pid_t, state: *TraceState) void {
     state.interrupt_pending = true;
 }
 
+/// The descriptor limit that guest processes start with. Loaders that the
+/// tracer forks set it again before they exec.
+pub var guest_file_limit: ?linux.rlimit = null;
+
+/// One tracer serves every process of a guest, and each kqueue file watch
+/// costs the tracer two descriptors. Raise the tracer's soft limit to its
+/// hard limit after the first guest has its own limit.
+fn raiseTracerFileLimit() void {
+    var limit: linux.rlimit = undefined;
+    if (linux.errno(linux.prlimit(0, .NOFILE, null, &limit)) != .SUCCESS) return;
+    guest_file_limit = limit;
+    if (limit.cur >= limit.max) return;
+    var raised = limit;
+    raised.cur = limit.max;
+    _ = linux.prlimit(0, .NOFILE, &raised, null);
+}
+
+pub const InterruptedSyscall = struct {
+    /// ERESTARTSYS, ERESTARTNOINTR or ERESTARTNOHAND.
+    code: isize,
+    /// The registers at syscall entry.
+    registers: Registers,
+};
+
+/// True for a BSD syscall. Mach traps and machine-dependent calls keep EINTR.
+pub fn isBsdSyscall(entry: Registers) bool {
+    if (arm) return @as(i32, @bitCast(@as(u32, @truncate(entry.x[16])))) > 0;
+    return entry.orig_rax >> 24 == 2;
+}
+
+/// When a signal interrupts a blocking syscall, XNU runs the syscall again
+/// if no handler runs, or if the handler has SA_RESTART. Linux does the same
+/// without a tracer. The tracer sees the restart code first, so it rewinds
+/// the guest to the syscall instruction here. Returns true after a rewind.
+fn restartInterruptedSyscall(pid: linux.pid_t, state: *TraceState, handler_runs: bool, sa_restart: bool) !bool {
+    const interrupted = state.interrupted_syscall orelse return false;
+    state.interrupted_syscall = null;
+    const restart = switch (interrupted.code) {
+        -513 => true, // ERESTARTNOINTR
+        -512 => !handler_runs or sa_restart, // ERESTARTSYS
+        -514 => !handler_runs, // ERESTARTNOHAND
+        else => false,
+    };
+    if (!restart) return false;
+    var registers = interrupted.registers;
+    if (arm) {
+        registers.pc -= 4; // svc #0x80
+    } else {
+        registers.rip -= 2; // syscall
+        registers.rax = registers.orig_rax;
+    }
+    try writeRegisters(pid, &registers);
+    return true;
+}
+
+pub const GuestCredentials = struct {
+    pub const max_groups = 32;
+
+    uid: linux.uid_t,
+    gid: linux.gid_t,
+    groups: [max_groups]linux.gid_t = undefined,
+    group_count: usize = 0,
+};
+
+var tracer_groups: [64]linux.gid_t = undefined;
+var tracer_group_count: ?usize = null;
+
+/// The tracer does many file operations for the guest, such as mkdir and
+/// open. For a task of another user, do them with that user's file IDs, so
+/// the kernel checks that user's permissions and new files belong to that
+/// user. The file IDs do not change ptrace access or mount rights.
+fn useGuestFileCredentials(task: *const TraceState) bool {
+    const ids = task.guest_credentials orelse return false;
+    if (tracer_group_count == null) {
+        const count = linux.getgroups(tracer_groups.len, &tracer_groups);
+        if (linux.errno(count) != .SUCCESS) return false;
+        tracer_group_count = count;
+    }
+    // A direct setgroups changes only this thread, the tracer thread.
+    _ = linux.setgroups(ids.group_count, &ids.groups);
+    _ = linux.syscall1(.setfsgid, ids.gid);
+    _ = linux.syscall1(.setfsuid, ids.uid);
+    return true;
+}
+
+fn useTracerFileCredentials() void {
+    _ = linux.syscall1(.setfsuid, linux.geteuid());
+    _ = linux.syscall1(.setfsgid, linux.getegid());
+    _ = linux.setgroups(tracer_group_count.?, &tracer_groups);
+    // A change of the file IDs clears the dumpable flag. A loader that the
+    // tracer forks inherits the flag, and PTRACE_SEIZE then fails.
+    _ = linux.prctl(4, 1, 0, 0, 0); // PR_SET_DUMPABLE
+}
+
+/// The IDs that a guest task has. The tracer answers the ID calls, so it must
+/// not give its own IDs to a task that runs as another user.
+pub fn guestUid(task: *const TraceState) linux.uid_t {
+    return if (task.guest_credentials) |ids| ids.uid else linux.getuid();
+}
+
+pub fn guestEuid(task: *const TraceState) linux.uid_t {
+    return if (task.guest_credentials) |ids| ids.uid else linux.geteuid();
+}
+
+pub fn guestGid(task: *const TraceState) linux.gid_t {
+    return if (task.guest_credentials) |ids| ids.gid else linux.getgid();
+}
+
+pub fn guestEgid(task: *const TraceState) linux.gid_t {
+    return if (task.guest_credentials) |ids| ids.gid else linux.getegid();
+}
+
+/// The signals of the faults that XNU first sends to Mach exception handlers.
+fn isFaultSignal(signal: u8) bool {
+    return signal == @backingInt(linux.SIG.SEGV) or signal == @backingInt(linux.SIG.BUS) or
+        signal == @backingInt(linux.SIG.ILL) or signal == @backingInt(linux.SIG.TRAP);
+}
+
+fn hasExceptionHandlers(thread: *const TraceState, task: *const TraceState) bool {
+    for (thread.thread_exception_handlers, task.exception_handlers) |own, shared| {
+        if (own != null or shared != null) return true;
+    }
+    return false;
+}
+
+/// exec keeps the task exception ports, but it destroys the ports of the old
+/// image. Keep only the handlers on ports of other tasks.
+fn handlersAfterExec(handlers: [mach.exception_type_count]?MachExceptionHandler, task: linux.pid_t) [mach.exception_type_count]?MachExceptionHandler {
+    var kept = handlers;
+    for (&kept) |*slot| {
+        if (slot.*) |handler| {
+            if (handler.port.task == task) slot.* = null;
+        }
+    }
+    return kept;
+}
+
 /// A quiescent thread runs no guest code until the tracer lets it.
 pub fn threadQuiescent(state: *const TraceState) bool {
     if (state.pending) return true;
     const parked = state.parked_stop orelse return false;
-    return parked.kind == .suspended;
+    return parked.kind == .suspended or parked.kind == .mach_exception;
 }
 
 /// Stop a thread at a guest syscall entry before the syscall runs. The

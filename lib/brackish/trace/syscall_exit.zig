@@ -989,9 +989,17 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         state.spawn = null;
     }
     // Linux's internal restart results can be observed before a
-    // ptrace signal stop. Surface EINTR to the Darwin caller.
+    // ptrace signal stop. Surface EINTR to the Darwin caller. The signal
+    // stop that follows rewinds a BSD syscall when XNU would restart it.
+    // ERESTART_RESTARTBLOCK keeps EINTR, because nanosleep would sleep again
+    // for its whole time.
     switch (result) {
-        -512, -513, -514, -516 => result = syscallError(.INTR),
+        -512, -513, -514 => {
+            if (state.ulock == null and trace.isBsdSyscall(state.syscall_registers))
+                state.interrupted_syscall = .{ .code = result, .registers = state.syscall_registers };
+            result = syscallError(.INTR);
+        },
+        -516 => result = syscallError(.INTR),
         else => {},
     }
     if (state.ulock) |operation| switch (operation) {

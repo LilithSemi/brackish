@@ -4,6 +4,9 @@ const linux = std.os.linux;
 
 pub const max_payload = 64 * 1024;
 pub const max_arguments = 1024;
+/// A job field from `brackish exec --host-dotfiles`. The guest zsh then reads the
+/// dotfiles of the mounted home.
+pub const host_dotfiles_field = "DOTFILES=host";
 pub const Descriptors = [4]linux.fd_t; // stdio, then the daemon client
 const max_descriptors = 11;
 const control_offset = @sizeOf(linux.cmsghdr);

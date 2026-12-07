@@ -32,6 +32,9 @@ has_session_bus: bool = false,
 keychain_host: ?@import("SecretService.zig").Host = null,
 has_audio: bool = false,
 start_services: bool = true,
+/// Start mdnsd with the other services. Darwin resolves host names only
+/// through mdnsd, thus a session without launchd needs it for DNS.
+start_resolver: bool = false,
 framebuffer_session: ?@import("Framebuffer.zig").Session = null,
 /// Enable SIGCHLD wakeups in a process dedicated to tracing the guest.
 dedicated_tracer: bool = false,
@@ -280,7 +283,7 @@ fn runConfigured(self: *const Executable, argv0: ?[:0]const u8, arguments: []con
     };
     const stack = try self.prepareStack(argv0, arguments, environment, wayland_socket);
     defer stack.deinit();
-    return trace.run(self.entry, stack.pointer, self.root_fd, session, self.path, self.identity, cwd, wayland_socket, &owned_socket, self.startup_pid_pipe, self.exec_policy_mask, self.exec_mach_wire, self.exec_profile_wire, self.has_audio, self.start_services, self.dedicated_tracer, self.framebuffer_session, self.private_ipc, self.keychain_host, self.job_channel);
+    return trace.run(self.entry, stack.pointer, self.root_fd, session, self.path, self.identity, cwd, wayland_socket, &owned_socket, self.startup_pid_pipe, self.exec_policy_mask, self.exec_mach_wire, self.exec_profile_wire, self.has_audio, self.start_services, self.start_resolver, self.dedicated_tracer, self.framebuffer_session, self.private_ipc, self.keychain_host, self.job_channel);
 }
 
 fn prepareStack(self: *const Executable, argv0: ?[:0]const u8, arguments: []const [:0]const u8, environment: ?[]const [:0]const u8, wayland_socket: ?linux.fd_t) !startup.Stack {
