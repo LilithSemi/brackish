@@ -542,7 +542,7 @@ pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8,
     } else if (args.len != expected and !(command == .start and args.len < 3)) return error.InvalidRequest;
     const fd = try connectClient(init);
     defer _ = linux.close(fd);
-    var terminal = if (command == .exec and display == null) try @import("exec_terminal.zig").open() else null;
+    var terminal = if (command == .exec) try @import("exec_terminal.zig").open() else null;
     defer if (terminal) |*tty| tty.close();
     const display_field = if (display) |value| value.field else null;
     const fields = if (command == .exec and (terminal != null or args.len == 2 or display_field != null or host_dotfiles)) blk: {
