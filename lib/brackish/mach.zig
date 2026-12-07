@@ -185,6 +185,8 @@ pub const LocalMessage = struct {
     descriptors: ?[]PortDescriptor = null,
     /// A local port name that a kernel notification delivers as its remote port.
     remote_name: u32 = 0,
+    /// The payload holds port descriptors that already have their final names.
+    complex: bool = false,
 
     pub fn deinit(self: LocalMessage, allocator: std.mem.Allocator) void {
         allocator.free(self.payload);

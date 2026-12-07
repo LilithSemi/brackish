@@ -51,6 +51,8 @@ let
     "hello_pthread_exit"
     "hello_ucontext"
     "hello_mach_exception"
+    "hello_mach_exception_identity"
+    "hello_exception_handler"
     "hello_bootstrap_root"
     "condstress"
   ];

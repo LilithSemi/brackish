@@ -14,6 +14,7 @@ const guest_process = @import("../process.zig");
 const cpu = @import("../cpu.zig");
 const sysctl = @import("../sysctl.zig");
 const trace = @import("../trace.zig");
+const exception_message = @import("exception_message.zig");
 const trace_bootstrap_session = @import("bootstrap_session.zig");
 const trace_events = @import("events.zig");
 const trace_foreign_task = @import("foreign_task.zig");
@@ -599,7 +600,7 @@ pub fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, r
                     .{ .kind = .send, .refs = 1, .target = target }, task) orelse return mach.receive_vm_space
             else
                 0;
-            const complex: u32 = if (descriptors != null or has_out_of_line) mach.LocalMessage.complex_bit else 0;
+            const complex: u32 = if (descriptors != null or has_out_of_line or queued.complex) mach.LocalMessage.complex_bit else 0;
             std.mem.writeInt(u32, message[0..4], complex | (disposition << 8) | reply_disposition, .little);
             std.mem.writeInt(u32, message[8..12], if (reply != 0) reply else queued.remote_name, .little);
             if (!writeGuest(pid, receive.address, message[0..length])) {
@@ -995,6 +996,10 @@ fn hasMachSendRights(processes: *TraceProcesses, endpoint: mach.Endpoint) bool {
         }
         for (task.registered_ports) |registered| {
             if (registered == .endpoint and sameEndpoint(registered.endpoint, endpoint)) return true;
+        }
+        // The task keeps one send right for each exception handler.
+        for (task.exception_handlers ++ task.thread_exception_handlers) |held| {
+            if (held != null and sameEndpoint(held.?.port, endpoint)) return true;
         }
         var ports = task.local_ports.valueIterator();
         while (ports.next()) |port| {
@@ -1908,8 +1913,6 @@ fn setThreadState(pid: linux.pid_t, thread: linux.pid_t, target: *TraceState, ad
 }
 
 const thread_set_exception_ports_id = 3613;
-const exception_behavior_state = 2; // EXCEPTION_STATE
-const mach_exception_codes: u32 = 0x8000_0000; // MACH_EXCEPTION_CODES
 /// Task 0 endpoints belong to the tracer. The reply right of an exception
 /// message names one of these endpoints.
 const exception_reply_base: u32 = 0x4558_0000;
@@ -1931,6 +1934,8 @@ pub const MachExceptionWait = struct {
     port: mach.Endpoint,
     id: u32,
     level: Level,
+    /// The reply carries a thread state for the faulting thread.
+    state: bool,
     outcome: ?enum { handled, declined } = null,
 };
 
@@ -1960,9 +1965,9 @@ fn exceptionPortsChange(task: *TraceState, task_pid: linux.pid_t, request: Excep
         else => return .{ .code = 4, .handler = null },
     }
     if (request.name == 0) return .{ .code = 0, .handler = null };
-    // Brackish sends EXCEPTION_STATE messages with an ARM thread state.
-    // Other behaviors need thread and task ports in the message.
-    if (!arm or request.behavior & ~mach_exception_codes != exception_behavior_state or armStateHeader(request.flavor) == null)
+    // A behavior with a thread state needs an ARM thread state flavor.
+    const behavior = exception_message.Behavior.parse(request.behavior) orelse return .{ .code = 4, .handler = null };
+    if (!arm or (behavior.state and armStateHeader(request.flavor) == null))
         return .{ .code = 46, .handler = null }; // KERN_NOT_SUPPORTED
     const port = task.local_ports.getPtr(request.name) orelse return .{ .code = 4, .handler = null };
     if ((port.kind != .receive and port.kind != .send) or port.refs == 0) return .{ .code = 4, .handler = null };
@@ -2014,7 +2019,7 @@ pub fn raiseMachException(processes: *TraceProcesses, words: *[scratch_slots]u32
     while (true) {
         const handlers = if (level == .thread) &state.thread_exception_handlers else &task.exception_handlers;
         if (handlers[exception.kind]) |handler| {
-            if (queueMachException(processes, words, handler, exception, registers)) |wait| {
+            if (queueMachException(processes, words, handler, exception, registers, thread, state)) |wait| {
                 state.mach_exception = wait;
                 state.mach_exception.?.level = level;
                 return true;
@@ -2025,9 +2030,9 @@ pub fn raiseMachException(processes: *TraceProcesses, words: *[scratch_slots]u32
     }
 }
 
-/// Queue a mach_exception_raise_state, or an exception_raise_state without
-/// MACH_EXCEPTION_CODES, as the kernel sends it.
-fn queueMachException(processes: *TraceProcesses, words: *[scratch_slots]u32, handler: MachExceptionHandler, exception: MachException, registers: Registers) ?MachExceptionWait {
+/// Queue the exception message of the handler behavior, as the kernel sends it.
+fn queueMachException(processes: *TraceProcesses, words: *[scratch_slots]u32, handler: MachExceptionHandler, exception: MachException, registers: Registers, thread: linux.pid_t, faulting: *TraceState) ?MachExceptionWait {
+    const behavior = exception_message.Behavior.parse(handler.behavior) orelse return null;
     const owner = machReceiveOwner(processes, handler.port) orelse return null;
     const receiver_task = processes.getPtr(owner.task).?;
     const port = receiver_task.local_ports.getPtr(owner.name).?;
@@ -2035,29 +2040,16 @@ fn queueMachException(processes: *TraceProcesses, words: *[scratch_slots]u32, ha
     const allocator = std.heap.page_allocator;
     port.reserveMessage(allocator) catch return null;
     var state_bytes: [arm_unified_count * 4]u8 = undefined;
-    const count = encodeArmState(registers, handler.flavor, &state_bytes) orelse return null;
-    const wide = handler.behavior & mach_exception_codes != 0;
-    const code_size: usize = if (wide) 8 else 4;
-    // NDR record, exception, code count, codes, flavor, state count and state.
-    const payload = allocator.alloc(u8, 16 + 2 * code_size + 8 + count * 4) catch return null;
-    @memset(payload, 0);
-    payload[4] = 1; // NDR little-endian integer representation.
-    std.mem.writeInt(u32, payload[8..12], exception.kind, .little);
-    std.mem.writeInt(u32, payload[12..16], exception.codes.len, .little);
-    var offset: usize = 16;
-    for (exception.codes) |code| {
-        if (wide)
-            std.mem.writeInt(u64, payload[offset..][0..8], code, .little)
-        else
-            std.mem.writeInt(u32, payload[offset..][0..4], @truncate(code), .little);
-        offset += code_size;
-    }
-    std.mem.writeInt(u32, payload[offset..][0..4], handler.flavor, .little);
-    std.mem.writeInt(u32, payload[offset + 4 ..][0..4], count, .little);
-    @memcpy(payload[offset + 8 ..], state_bytes[0 .. count * 4]);
+    const count = if (behavior.state) encodeArmState(registers, handler.flavor, &state_bytes) orelse return null else 0;
+    const group = faulting.thread_group orelse thread;
+    const rights: exception_message.Rights = if (owner.task == group)
+        .{ .thread = faulting.thread_port_name, .task = mach.task_port }
+    else
+        .{ .thread = trace_foreign_task.thread_name_prefix | @as(u32, @intCast(thread)), .task = mach.task_read_prefix | @as(u32, @intCast(group)) };
+    const payload = exception_message.encode(allocator, behavior, exception.kind, exception.codes, rights, handler.flavor, state_bytes[0 .. count * 4]) catch return null;
     next_exception_reply = (next_exception_reply + 1) % exception_reply_count;
     const reply = exception_reply_base + next_exception_reply;
-    const id: u32 = if (wide) 2406 else 2402;
+    const id = behavior.id();
     port.messages[(port.message_head + port.message_count) % port.messages.len] = .{
         .id = id,
         .sender = mach.Sender.kernel,
@@ -2065,10 +2057,11 @@ fn queueMachException(processes: *TraceProcesses, words: *[scratch_slots]u32, ha
         .reply_disposition = 18, // The handler gets a send-once right.
         .received_disposition = 17,
         .payload = payload,
+        .complex = behavior.identity,
     };
     port.message_count += 1;
     wakeMachReceivers(receiver_task, owner.task, owner.name, processes, words);
-    return .{ .reply = reply, .port = handler.port, .id = id, .level = .thread };
+    return .{ .reply = reply, .port = handler.port, .id = id, .level = .thread, .state = behavior.state };
 }
 
 fn machExceptionWait(processes: *TraceProcesses, reply: u32) ?struct { thread: linux.pid_t, wait: *MachExceptionWait } {
@@ -2094,7 +2087,12 @@ fn finishMachException(processes: *TraceProcesses, reply: u32, pid: linux.pid_t,
         return mach.invalid_data;
     const id = std.mem.readInt(u32, message[20..24], .little);
     const code = std.mem.readInt(u32, message[32..36], .little);
-    if (id != found.wait.id + 100 or code != 0 or sent_size < 44) return 0;
+    if (id != found.wait.id + 100 or code != 0) return 0;
+    if (!found.wait.state) {
+        found.wait.outcome = .handled;
+        return 0;
+    }
+    if (sent_size < 44) return 0;
     const flavor = std.mem.readInt(u32, message[36..40], .little);
     const count = std.mem.readInt(u32, message[40..44], .little);
     var registers: Registers = undefined;
@@ -2644,6 +2642,8 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         for (&task_state.exception_port_metadata, 0..) |*action, i| {
             if (request.mask & (@as(u32, 1) << @intCast(i)) != 0) action.* = .{ .behavior = request.behavior, .flavor = request.flavor };
         }
+        // Handlers that left may have held the last send right of a port.
+        deliverPortNotifications(processes, wake_words);
         return 0;
     } else if (destination == mach.task_port and message_id == mach.task_get_exception_ports_id) blk: {
         var body: [36]u8 = undefined;

@@ -30,3 +30,10 @@ returns a counter from the host `CLOCK_MONOTONIC`, thus `mach_absolute_time`
 gives the same nanoseconds as the AArch64 Mach time trap.
 
 [PureDarwin target status](https://puredarwin.org/handbook/targets.html)
+
+On ARM64, `task_set_exception_ports` and `thread_set_exception_ports` accept
+`EXCEPTION_DEFAULT`, `EXCEPTION_STATE` and `EXCEPTION_STATE_IDENTITY`, each
+with or without `MACH_EXCEPTION_CODES`. A handler that uses an identity
+behavior gets the faulting thread and its task as port descriptors. The task
+keeps a send right to each handler port, so a handler that waits for
+no-senders stays alive until the exception port is cleared.
