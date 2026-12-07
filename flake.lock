@@ -3,16 +3,19 @@
     "corecrypto-src": {
       "flake": false,
       "locked": {
-        "path": "./external/corecrypto",
-        "type": "path"
+        "lastModified": 1795112745,
+        "narHash": "sha256-hcW5BdOku+XFbCuvbmXA/LVS3dThpyhZewCMuk2FCX4=",
+        "owner": "Vali0004",
+        "repo": "corecrypto",
+        "rev": "fa94ec601f8d6b3a2a39b974f29c5acaf8a9fa2d",
+        "type": "github"
       },
       "original": {
-        "path": "./external/corecrypto",
-        "type": "path"
-      },
-      "parent": [
-        "puredarwin"
-      ]
+        "owner": "Vali0004",
+        "repo": "corecrypto",
+        "rev": "fa94ec601f8d6b3a2a39b974f29c5acaf8a9fa2d",
+        "type": "github"
+      }
     },
     "flakever": {
       "locked": {
@@ -148,16 +151,21 @@
     "pd-sb-key": {
       "flake": false,
       "locked": {
-        "path": "./nix/secureboot/no-key",
-        "type": "path"
+        "dir": "nix/secureboot/no-key",
+        "lastModified": 1795915119,
+        "narHash": "sha256-TC+1I6ksWKvVdhAq+prOFp1DVpwM+7PUz7nmfxGJr8U=",
+        "owner": "LilithSemi",
+        "repo": "PureDarwin",
+        "rev": "e54ebf05165d743bd803675ee652923f1f0bd5fa",
+        "type": "github"
       },
       "original": {
-        "path": "./nix/secureboot/no-key",
-        "type": "path"
-      },
-      "parent": [
-        "puredarwin"
-      ]
+        "dir": "nix/secureboot/no-key",
+        "owner": "LilithSemi",
+        "repo": "PureDarwin",
+        "rev": "e54ebf05165d743bd803675ee652923f1f0bd5fa",
+        "type": "github"
+      }
     },
     "puredarwin": {
       "inputs": {

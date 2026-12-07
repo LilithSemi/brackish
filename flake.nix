@@ -6,7 +6,18 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     flakever.url = "github:numinit/flakever";
-    puredarwin.url = "git+https://github.com/LilithSemi/PureDarwin.git?ref=chock-linux-brackish&submodules=1";
+    puredarwin = {
+      url = "git+https://github.com/LilithSemi/PureDarwin.git?ref=chock-linux-brackish&submodules=1";
+      # Keep these sources resolvable for CI.
+      inputs.corecrypto-src = {
+        url = "github:Vali0004/corecrypto/fa94ec601f8d6b3a2a39b974f29c5acaf8a9fa2d";
+        flake = false;
+      };
+      inputs.pd-sb-key = {
+        url = "github:LilithSemi/PureDarwin/e54ebf05165d743bd803675ee652923f1f0bd5fa?dir=nix/secureboot/no-key";
+        flake = false;
+      };
+    };
   };
 
   outputs =
@@ -26,7 +37,6 @@
       allSystems = [
         "x86_64-linux"
         "aarch64-linux"
-        "aarch64-darwin"
       ];
 
       flakeverConfig = flakever.lib.mkFlakever {
