@@ -203,6 +203,7 @@
                   ]
                   ++ lib.optional (pdArm ? nvk-vulkan) pdArm.nvk-vulkan
                   ++ lib.optional (pdArm ? mslc-pd) pdArm.mslc-pd
+                  ++ lib.optional (pdTools ? appinstall) pdTools.appinstall
                   ++ usbPackages
                   ++ x11Packages;
               })
@@ -213,6 +214,7 @@
                   ++ [
                     cursorTheme
                   ]
+                  ++ lib.optional (pdTools ? appinstall) pdTools.appinstall
                   ++ usbPackages
                   ++ x11Packages;
               });
