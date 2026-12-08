@@ -45,6 +45,18 @@ pub fn main(init: std.process.Init) !u8 {
             };
         }
     }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "dmg")) {
+        return @import("dmg.zig").run(init, args[2..]) catch |err| switch (err) {
+            error.InvalidRequest => {
+                guest_launch.writeDiagnostic(init.io, "usage: brackish dmg attach <name> <disk image>\n       brackish dmg detach <name> <mount point>\n", .{});
+                return 2;
+            },
+            else => {
+                guest_launch.writeDiagnostic(init.io, "brackish: dmg: {s}\n", .{@errorName(err)});
+                return 1;
+            },
+        };
+    }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "nix-builder")) {
         if (args.len != 4) {
             guest_launch.writeDiagnostic(init.io, "usage: brackish nix-builder <image, container-id, or absolute rootfs> <build.json>\n", .{});
@@ -65,7 +77,7 @@ pub fn main(init: std.process.Init) !u8 {
             guest_launch.writeDiagnostic(init.io, "brackish: window: {s}\n", .{@errorName(err)});
             return 1;
         };
-    guest_launch.writeDiagnostic(init.io, "usage: brackish desktop <container-id> [<absolute guest executable> [args...]]\n       brackish window <container-id> <absolute guest executable> [args...]\n       brackish daemon\n       brackish start [--usb <device>]... [-v|--volume <source>:<path>[:ro|:rw]]... [--cpus N|--cpuset LIST] [--cpu-quota F] [--memory SIZE] [name [image or rootfs]]\n       brackish update <name> [--cpus N|--cpuset LIST] [--cpu-quota F] [--memory SIZE]\n       brackish usb attach|detach <name> <device>\n       brackish usb list <name>\n       brackish volume create <name>\n       brackish volume ls\n       brackish volume rm <name>\n       brackish list\n       brackish ps [--all]\n       brackish dmesg [name]\n       brackish stop <name>\n       brackish rm <name>\n       brackish exec [--host-dotfiles] <name> [<absolute guest executable> [args...]]\n       brackish images\n       brackish rmi <image>\n       brackish import <disk image> [name]\n       brackish nix-builder <image, container-id, or absolute rootfs> <build.json>\n", .{});
+    guest_launch.writeDiagnostic(init.io, "usage: brackish desktop <container-id> [<absolute guest executable> [args...]]\n       brackish window <container-id> <absolute guest executable> [args...]\n       brackish daemon\n       brackish start [--usb <device>]... [-v|--volume <source>:<path>[:ro|:rw]]... [--cpus N|--cpuset LIST] [--cpu-quota F] [--memory SIZE] [name [image or rootfs]]\n       brackish update <name> [--cpus N|--cpuset LIST] [--cpu-quota F] [--memory SIZE]\n       brackish usb attach|detach <name> <device>\n       brackish usb list <name>\n       brackish dmg attach <name> <disk image>\n       brackish dmg detach <name> <mount point>\n       brackish volume create <name>\n       brackish volume ls\n       brackish volume rm <name>\n       brackish list\n       brackish ps [--all]\n       brackish dmesg [name]\n       brackish stop <name>\n       brackish rm <name>\n       brackish exec [--host-dotfiles] <name> [<absolute guest executable> [args...]]\n       brackish images\n       brackish rmi <image>\n       brackish import <disk image> [name]\n       brackish nix-builder <image, container-id, or absolute rootfs> <build.json>\n", .{});
     return 2;
 }
 

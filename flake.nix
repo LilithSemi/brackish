@@ -164,6 +164,7 @@
           guestTests = pkgs.callPackage ./nix/guest-tests.nix (
             {
               src = ./tests/guest;
+              testDmgs = pdTools.test-dmgs or null;
               inherit (pdTools)
                 darwinCrossToolchain
                 nativeLd
@@ -488,7 +489,7 @@
           puredarwin-test-rootfs =
             withDarwinPaths
               (minimal.override (old: {
-                extraPackages = old.extraPackages ++ [ guestTests ];
+                extraPackages = old.extraPackages ++ [ guestTests ] ++ lib.optional (pdTools ? appinstall) pdTools.appinstall;
               })).systemTree;
         }
         # NVK for NVIDIA GPUs on the open kernel module, when the PureDarwin input has it.

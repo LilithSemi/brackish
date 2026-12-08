@@ -55,6 +55,35 @@ if [ -n "${BRACKISH_TEST_USB:-}" ]; then
 	done
 	if [ $claimed -eq 1 ]; then echo "PASS usbhold claims the interface"; else echo "FAIL usbhold claims the interface"; fail=1; fi
 fi
+# Disk images: hdiutil in the guest unpacks the volume and mounts it read-only under /Volumes.
+imgdir=usr/local/share/brackish-test
+if [ -e "$ROOTFS/$imgdir/hfs.dmg" ]; then
+	# launchd does not load the daemon plist in a Brackish rootfs, so the test starts diskimagesd.
+	timeout 60 "$B" exec tests /usr/local/bin/hello_dmg start > "$OUT/hello_dmg-start.out" 2>&1 || echo "FAIL diskimagesd start"
+	for img in hfs.dmg apfs.dmg; do
+		timeout 180 "$B" exec tests /usr/local/bin/hello_dmg "/$imgdir/$img" > "$OUT/hello_dmg-$img.out" 2>&1
+		rc=$?
+		if [ $rc -eq 0 ]; then echo "PASS hello_dmg $img"; else echo "FAIL hello_dmg $img (exit $rc)"; fail=1; fi
+	done
+	# The same through the host command, which binds the host file into the guest first.
+	timeout 180 "$B" dmg attach tests "$ROOTFS/$imgdir/hfs.dmg" > "$OUT/dmg-attach.out" 2>&1
+	rc=$?
+	mnt=$(sed -n 's|^.*\t\(/Volumes/.*\)$|\1|p' "$OUT/dmg-attach.out" | head -n 1)
+	if [ $rc -eq 0 ] && [ -n "$mnt" ] && "$B" exec tests /bin/cat "$mnt/hello.txt" 2>&1 | grep -q "hello from the image"; then
+		echo "PASS dmg attach (host)"
+	else
+		echo "FAIL dmg attach (host, exit $rc)"; fail=1
+	fi
+	if [ -n "$mnt" ] && timeout 60 "$B" dmg detach tests "$mnt" >> "$OUT/dmg-attach.out" 2>&1 &&
+		! "$B" exec tests /bin/cat "$mnt/hello.txt" > /dev/null 2>&1; then
+		echo "PASS dmg detach (host)"
+	else
+		echo "FAIL dmg detach (host)"; fail=1
+	fi
+	"$B" exec tests /usr/local/bin/hello_dmg stop > /dev/null 2>&1
+else
+	echo "SKIP hello_dmg (rootfs has no test images)"
+fi
 # Limits need a delegated cgroup for the daemon and at least two CPUs.
 if [ "$(nproc)" -ge 2 ] && "$B" start limits "$ROOTFS" --cpus 2 --memory 2G > "$OUT/limits-start.log" 2>&1; then
 	sleep 10

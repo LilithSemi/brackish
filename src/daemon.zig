@@ -302,6 +302,8 @@ const Server = struct {
         const destination = fields.next() orelse return error.InvalidRequest;
         const mode = fields.next() orelse return error.InvalidRequest;
         const source = fields.next() orelse return error.InvalidRequest;
+        // A transient mount is not mounted again when the instance restarts.
+        const transient = if (fields.next()) |field| std.mem.eql(u8, field, "transient") else false;
         if (fields.next() != null) return error.InvalidRequest;
         if (!storage.validName(instance_name)) return error.InvalidInstance;
         const instance = self.instances.getPtr(instance_name) orelse return error.InstanceNotFound;
@@ -319,7 +321,7 @@ const Server = struct {
         };
         try requireCallerAccess(client, source_fd, std.mem.eql(u8, mode, "ro"));
         var line: [packet_capacity * 2]u8 = undefined;
-        try saveVolume(instance.workspace.lock, spec.format(&line) catch return error.InvalidVolume);
+        if (!transient) try saveVolume(instance.workspace.lock, spec.format(&line) catch return error.InvalidVolume);
         var forwarded: [packet_capacity]u8 = undefined;
         const message = std.fmt.bufPrint(&forwarded, "mount\x00{s}\x00{s}", .{ spec.destination, mode }) catch return error.InvalidVolume;
         try JobChannel.send(instance.jobs, message, &.{ source_fd, client, client, client });
@@ -912,7 +914,7 @@ pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8,
     }
     const name = if (args.len >= 2) args[1] else started_name[0..started_len];
     for (volume_lines) |line| {
-        const code = try runMountRequest(init, name, brackish.VolumeSpec.parse(line) catch return error.InvalidVolume);
+        const code = try runMountRequest(init, name, brackish.VolumeSpec.parse(line) catch return error.InvalidVolume, false);
         if (code != 0) return code;
     }
     if (usb_specs.items.len != 0) {
@@ -999,7 +1001,7 @@ fn savedVolumes(init: std.process.Init, name: []const u8) ![]const u8 {
 }
 
 /// Asks the daemon to mount one volume in a running instance. A host path goes over as a descriptor.
-fn runMountRequest(init: std.process.Init, instance: []const u8, spec: brackish.VolumeSpec) !u8 {
+pub fn runMountRequest(init: std.process.Init, instance: []const u8, spec: brackish.VolumeSpec, transient: bool) !u8 {
     const fd = try connectClient(init);
     defer _ = linux.close(fd);
     var source = fd;
@@ -1014,8 +1016,8 @@ fn runMountRequest(init: std.process.Init, instance: []const u8, spec: brackish.
         _ = linux.close(source);
     };
     var packet: [JobChannel.max_payload]u8 = undefined;
-    const text = std.fmt.bufPrint(&packet, "mount\x00{s}\x00{s}\x00{s}\x00{s}", .{
-        instance, spec.destination, if (spec.read_only) "ro" else "rw", spec.source,
+    const text = std.fmt.bufPrint(&packet, "mount\x00{s}\x00{s}\x00{s}\x00{s}{s}", .{
+        instance, spec.destination, if (spec.read_only) "ro" else "rw", spec.source, if (transient) "\x00transient" else "",
     }) catch return error.RequestTooLarge;
     try JobChannel.send(fd, text, &.{source});
     return awaitStatus(init, fd);

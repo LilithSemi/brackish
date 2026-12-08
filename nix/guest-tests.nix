@@ -8,6 +8,7 @@
   corefoundation,
   iokit,
   src,
+  testDmgs ? null,
   targetTriple ? "x86_64-apple-darwin20.4",
 }:
 
@@ -59,6 +60,7 @@ let
     "hello_volumes"
     "hello_nullfs"
     "hello_fileport"
+    "hello_dmg"
     "condstress"
   ];
   # They need a host device, so run.sh runs them only when BRACKISH_TEST_USB is set.
@@ -109,6 +111,10 @@ stdenv.mkDerivation {
     for t in ${toString (dynamics ++ statics ++ staticsE ++ usbTests)}; do
       install -Dm755 $t $out/usr/local/bin/$t
     done
+    ${lib.optionalString (testDmgs != null) ''
+      mkdir -p $out/usr/local/share/brackish-test
+      cp ${testDmgs}/*.dmg $out/usr/local/share/brackish-test/
+    ''}
     runHook postInstall
   '';
 
