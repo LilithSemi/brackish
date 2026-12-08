@@ -247,6 +247,63 @@ fn prepareSecurityDirectory(lower: [:0]const u8, upper: [:0]const u8) !void {
     try prepareWritableGuestPath(lower, upper, directory, &.{ directory, "/var/db", "/var", "/" }, 0o700);
 }
 
+const launch_overrides_directory = "/var/db/launchd/com.apple.launchd";
+const launch_overrides = "overrides.plist";
+// The desktop session starts with a desktop job. diskarbitrationd exits at once for a guest user, and a lookup
+// of its service would wait for it for ever.
+const launch_overrides_contents =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    \\<plist version="1.0">
+    \\<dict>
+    \\  <key>org.puredarwin.argon</key>
+    \\  <dict>
+    \\    <key>Disabled</key>
+    \\    <true/>
+    \\  </dict>
+    \\  <key>com.apple.diskarbitrationd</key>
+    \\  <dict>
+    \\    <key>Disabled</key>
+    \\    <true/>
+    \\  </dict>
+    \\</dict>
+    \\</plist>
+    \\
+;
+
+fn hasLaunchDaemons(lower: [:0]const u8) bool {
+    var buffer: [linux.PATH_MAX]u8 = undefined;
+    const plist = std.fmt.bufPrintSentinel(&buffer, "{s}/System/Library/LaunchDaemons/", .{lower}, 0) catch return false;
+    return linux.errno(linux.faccessat(linux.AT.FDCWD, plist, linux.F_OK, 0)) == .SUCCESS;
+}
+
+fn prepareLaunchOverrides(lower: [:0]const u8, upper: [:0]const u8) !void {
+    if (!hasLaunchDaemons(lower)) return;
+    const directory = launch_overrides_directory;
+    try prepareWritableGuestPath(lower, upper, directory, &.{ directory, "/var/db/launchd", "/var/db", "/var", "/" }, 0o755);
+}
+
+/// An existing overrides file stays as it is.
+fn writeLaunchOverrides(merged: [:0]const u8, lower: [:0]const u8) !void {
+    if (!hasLaunchDaemons(lower)) return;
+    const opened = linux.openat(linux.AT.FDCWD, merged, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return error.RuntimeDirectoryUnavailable;
+    const root: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(root);
+    const directory = try openGuestDirectory(root, launch_overrides_directory);
+    defer _ = linux.close(directory);
+    const created = linux.openat(directory, launch_overrides, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o644);
+    switch (linux.errno(created)) {
+        .SUCCESS => {},
+        .EXIST => return,
+        else => return error.OverlayDirectoryUnavailable,
+    }
+    const file: linux.fd_t = @intCast(created);
+    defer _ = linux.close(file);
+    if (linux.errno(linux.write(file, launch_overrides_contents.ptr, launch_overrides_contents.len)) != .SUCCESS)
+        return error.OverlayDirectoryUnavailable;
+}
+
 fn prepareWritableGuestPath(lower: [:0]const u8, upper: [:0]const u8, target: []const u8, prefixes: []const [:0]const u8, leaf_mode: linux.mode_t) !void {
     const flags: linux.O = .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
     const lower_opened = linux.openat(linux.AT.FDCWD, lower, flags, 0);
@@ -540,6 +597,7 @@ pub fn mount(lower_path: [:0]const u8, workspace_path: [:0]const u8, expose_host
     try prepareWritableGuestPath(lower, upper, "/var/tmp", &.{ "/var/tmp", "/var", "/" }, 0o1777);
     try prepareUserFolders(lower, upper);
     try prepareSecurityDirectory(lower, upper);
+    try prepareLaunchOverrides(lower, upper);
     var dev_buffer: [linux.PATH_MAX]u8 = undefined;
     const dev = try makeSharedDirectory(upper, "dev", &dev_buffer);
     var pts_buffer: [linux.PATH_MAX]u8 = undefined;
@@ -585,6 +643,7 @@ pub fn mount(lower_path: [:0]const u8, workspace_path: [:0]const u8, expose_host
     if (linux.errno(linux.mount("devpts", pts, "devpts", linux.MS.NOSUID | linux.MS.NOEXEC, @intFromPtr(pts_options.ptr))) != .SUCCESS)
         return error.PseudoterminalMountFailed;
     try mountRuntimeDirectory(merged);
+    try writeLaunchOverrides(merged, lower);
     try mountTemporaryDirectory(merged, filesystem.shared_memory_directory, 0);
     if (expose_host_store) try mountNixStore(merged);
     return merged;

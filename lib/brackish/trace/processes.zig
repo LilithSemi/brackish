@@ -1427,8 +1427,8 @@ fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wak
     generation.* = next_generation;
     processes.putAssumeCapacity(pid, .{
         .working_directory = working_directory,
-        // launchd clears its own bootstrap port, which would leave the job without a bootstrap server.
-        .bootstrap_port = if (launchd.bootstrap_port == .none) .builtin else launchd.bootstrap_port,
+        // launchd clears its own bootstrap port, so the job gets the root bootstrap that launchd serves.
+        .bootstrap_port = if (launchd.launchd_root_bootstrap) |bootstrap| .{ .endpoint = bootstrap } else if (launchd.bootstrap_port == .none) .builtin else launchd.bootstrap_port,
         .task_generation = next_generation,
         .namespace_pid = guest_process.nestedPid(pid),
         .job_client = fds[3],

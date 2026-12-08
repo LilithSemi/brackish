@@ -55,6 +55,7 @@ let
     "hello_mach_exception_identity"
     "hello_exception_handler"
     "hello_bootstrap_root"
+    "hello_keychain_lookup"
     "hello_volume_space"
     "hello_limits"
     "hello_volumes"

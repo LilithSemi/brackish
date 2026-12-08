@@ -9,6 +9,17 @@ tests="hello_a64 hello_jit_a64 hello_page_a64 hello_pac_a64 memobj_test memobj_s
 ipcedge syscalledge taskports attrbulk sandbox_test sigaltnest hello_restart hello_spawn_session rwstress lockstress tsdstress hello_dyld
 hello_threads hello_cond hello_dispatch hello_timer hello_ipc hello_pthread_exit hello_ucontext hello_mach_exception hello_mach_exception_identity hello_exception_handler hello_bootstrap_root hello_volume_space hello_nullfs hello_fileport condstress"
 mkdir -p "$OUT" "$BRACKISH_DAEMON_DIR"
+# The guest keychain bridge turns on when a session bus socket exists. A socket that nobody answers keeps the tests away from the host keyring.
+bus=
+if command -v socat > /dev/null 2>&1; then
+	busdir=$(mktemp -d)
+	socat UNIX-LISTEN:"$busdir/bus",fork /dev/null > /dev/null 2>&1 &
+	bus=$!
+	export DBUS_SESSION_BUS_ADDRESS=unix:path="$busdir/bus"
+else
+	unset DBUS_SESSION_BUS_ADDRESS
+fi
+unset XDG_RUNTIME_DIR
 "$B" daemon > "$OUT/daemon.log" 2>&1 &
 daemon=$!
 for _ in 1 2 3 4 5 6 7 8 9 10; do "$B" list > /dev/null 2>&1 && break; sleep 1; done
@@ -28,6 +39,13 @@ for t in $tests; do
 	[ "$t" = hello_dyld ] && want=3
 	if [ $rc -eq $want ]; then echo "PASS $t"; else echo "FAIL $t (exit $rc)"; fail=1; fi
 done
+if [ -n "$bus" ]; then
+	timeout 60 "$B" exec tests /usr/local/bin/hello_keychain_lookup > "$OUT/hello_keychain_lookup.out" 2>&1
+	rc=$?
+	if [ $rc -eq 0 ]; then echo "PASS hello_keychain_lookup"; else echo "FAIL hello_keychain_lookup (exit $rc)"; fail=1; fi
+else
+	echo "SKIP hello_keychain_lookup (no socat)"
+fi
 if [ -n "${BRACKISH_TEST_USB:-}" ]; then
 	for t in usbmatch usbftdi; do
 		timeout 60 "$B" exec tests "/usr/local/bin/$t" > "$OUT/$t.out" 2>&1
@@ -55,11 +73,9 @@ if [ -n "${BRACKISH_TEST_USB:-}" ]; then
 	done
 	if [ $claimed -eq 1 ]; then echo "PASS usbhold claims the interface"; else echo "FAIL usbhold claims the interface"; fail=1; fi
 fi
-# Disk images: hdiutil in the guest unpacks the volume and mounts it read-only under /Volumes.
+# Disk images: hdiutil in the guest unpacks the volume and mounts it read-only under /Volumes. The first attach starts diskimagesd on demand.
 imgdir=usr/local/share/brackish-test
 if [ -e "$ROOTFS/$imgdir/hfs.dmg" ]; then
-	# launchd does not load the daemon plist in a Brackish rootfs, so the test starts diskimagesd.
-	timeout 60 "$B" exec tests /usr/local/bin/hello_dmg start > "$OUT/hello_dmg-start.out" 2>&1 || echo "FAIL diskimagesd start"
 	for img in hfs.dmg apfs.dmg; do
 		timeout 180 "$B" exec tests /usr/local/bin/hello_dmg "/$imgdir/$img" > "$OUT/hello_dmg-$img.out" 2>&1
 		rc=$?
@@ -80,7 +96,6 @@ if [ -e "$ROOTFS/$imgdir/hfs.dmg" ]; then
 	else
 		echo "FAIL dmg detach (host)"; fail=1
 	fi
-	"$B" exec tests /usr/local/bin/hello_dmg stop > /dev/null 2>&1
 else
 	echo "SKIP hello_dmg (rootfs has no test images)"
 fi
@@ -160,4 +175,5 @@ if [ -n "${BRACKISH_TEST_USB:-}" ]; then
 fi
 "$B" rm tests > /dev/null 2>&1
 kill $daemon 2> /dev/null
+[ -n "$bus" ] && kill $bus 2> /dev/null
 exit $fail

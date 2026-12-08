@@ -1335,6 +1335,62 @@ fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, 
     return 0;
 }
 
+const lookup_secd_id = 404;
+
+/// True when a bootstrap look up must reach the host keychain bridge instead of launchd.
+fn hostKeychainLookup(host_keychain: bool, to_launchd_root: bool, id: u32, service: []const u8) bool {
+    return host_keychain and to_launchd_root and id == lookup_secd_id and std.mem.eql(u8, service, secd_service);
+}
+
+fn launchdRootBootstrap(processes: *TraceProcesses) ?mach.Endpoint {
+    var tasks = processes.valueIterator();
+    while (tasks.next()) |task| {
+        if (task.guest_init) if (task.launchd_root_bootstrap) |root| return root;
+    }
+    return null;
+}
+
+/// Answers a look up of the security service that goes to launchd. Returns null for every other message.
+fn launchdKeychainLookup(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, processes: *TraceProcesses, destination: u32, id: u32, address: usize, sent_size: usize, capacity: usize, kernel_log: *sysctl.KernelMessages) ?isize {
+    const right = task.local_ports.get(destination) orelse return null;
+    const target = right.target orelse return null;
+    const root = launchdRootBootstrap(processes) orelse return null;
+    var input: [188]u8 = undefined;
+    if (id != lookup_secd_id or sent_size != input.len or !readGuest(pid, address, &input)) return null;
+    const end = std.mem.indexOfScalar(u8, input[32..160], 0) orelse return null;
+    if (!hostKeychainLookup(true, sameEndpoint(target, root), id, input[32..][0..end])) return null;
+    var reply: [96]u8 = undefined;
+    if (task.guest_sandbox) |*policy| {
+        const asker = task.namespace_pid orelse task_pid;
+        const flags = std.mem.readInt(u64, input[180..188], .little);
+        const xpc_service: u64 = 1 << 8; // BOOTSTRAP_XPC_SERVICE
+        if (machLookupDenied(policy, secd_service, false, false, asker) and
+            (flags & xpc_service == 0 or machLookupDenied(policy, secd_service, false, true, asker)))
+        {
+            const result = mach.vmReply(id, null, null, 1100, &reply); // BOOTSTRAP_NOT_PRIVILEGED.
+            if (result.len > capacity) return mach.receive_too_large;
+            return if (writeGuest(pid, address, result)) 0 else mach.invalid_data;
+        }
+    }
+    if (capacity < 92) return mach.receive_too_large;
+    const port = allocateLocalPort(pid, null, .{ .kind = .send, .refs = 1, .target = host_keychain_endpoint }, task) orelse return mach.receive_vm_space;
+    const bytes = mach.bootstrapReply(id, port, host_keychain_endpoint.task, false, &reply);
+    if (!writeGuest(pid, address, bytes)) {
+        removeLocalPort(task, port);
+        return mach.invalid_data;
+    }
+    kernel_log.print("Keychain: pid {d} security service look up served by host bridge\n", .{task_pid});
+    return 0;
+}
+
+test "host keychain lookup decision" {
+    try std.testing.expect(hostKeychainLookup(true, true, 404, secd_service));
+    try std.testing.expect(!hostKeychainLookup(false, true, 404, secd_service));
+    try std.testing.expect(!hostKeychainLookup(true, false, 404, secd_service));
+    try std.testing.expect(!hostKeychainLookup(true, true, 402, secd_service));
+    try std.testing.expect(!hostKeychainLookup(true, true, 404, "com.apple.trustd"));
+}
+
 pub fn builtinSendRefs(task: *TraceState, processes: *TraceProcesses, group: linux.pid_t, name: u32) ?*u16 {
     if (name == mach.task_port) return &task.task_port_refs;
     if (name == mach.host_port) return &task.host_port_refs;
@@ -2174,6 +2230,9 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
     const task_pid = state.thread_group orelse pid;
     if (destination == mach.bootstrap_port and options & 3 == 3)
         return bootstrapMessage(pid, task_pid, task_state, bootstrap, processes, @truncate(message_id), address, sent_size, receive_size, config_pid, notify_pid, keychain_host != null);
+    if (keychain_host != null and options & 3 == 3 and message_id == lookup_secd_id) {
+        if (launchdKeychainLookup(pid, task_pid, task_state, processes, destination, @truncate(message_id), address, sent_size, receive_size, kernel_log)) |result| return result;
+    }
     if (options & 3 == 3 and message_id <= std.math.maxInt(u32)) {
         const id: u32 = @intCast(message_id);
         if (destination == mach.task_port and id == 3412)
@@ -2666,6 +2725,8 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const message = mach.vmReply(3410, null, null, 0, &reply);
         if (message.len > receive_size) return mach.receive_too_large;
         if (!writeGuest(pid, address, message)) return mach.invalid_data;
+        if (task_state.guest_init and replacement == .endpoint and task_state.launchd_root_bootstrap == null)
+            task_state.launchd_root_bootstrap = replacement.endpoint;
         task_state.bootstrap_port = replacement;
         deliverPortNotifications(processes, wake_words);
         return 0;

@@ -842,6 +842,8 @@ pub const TraceState = struct {
     thread_port_refs: u16 = 0,
     thread_port_name: u32 = mach.thread_port,
     bootstrap_port: union(enum) { builtin, none, endpoint: mach.Endpoint } = .builtin,
+    /// The bootstrap port of the first job that launchd started, which is its root bootstrap.
+    launchd_root_bootstrap: ?mach.Endpoint = null,
     registered_ports: [3]RegisteredPort = @splat(.none),
     special_ports: [mach.special_port_slots]?mach.Endpoint = @splat(null),
     port_memberships: std.ArrayList(struct { port: u32, set: u32 }) = .empty,

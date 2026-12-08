@@ -6,62 +6,11 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define PIDFILE "/private/tmp/diskimagesd.pid"
-
 static int failed;
-
-// launchd skips the daemon plist when the system tree is not owned by root, as in a Brackish rootfs,
-// so "start" runs the daemon here and "stop" ends it
-static int startDaemon(void)
-{
-	pid_t pid = fork();
-	if (pid < 0)
-		return 1;
-	if (pid == 0) {
-		setsid();
-		// the test user cannot write below /private/var/db
-		setenv("DISKIMAGESD_CACHE", "/private/tmp/diskimages", 1);
-		int null = open("/dev/null", O_RDWR);
-		int log = open("/private/tmp/diskimagesd.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-		dup2(null, 0);
-		dup2(null, 1);
-		dup2(log >= 0 ? log : null, 2);
-		execl("/usr/libexec/diskimagesd", "diskimagesd", (char *)NULL);
-		_exit(127);
-	}
-	FILE *f = fopen(PIDFILE, "w");
-	if (f != NULL) {
-		fprintf(f, "%d\n", (int)pid);
-		fclose(f);
-	}
-	for (int i = 0; i < 40; i++) {
-		if (system("/usr/bin/hdiutil info > /dev/null 2>&1") == 0)
-			return 0;
-		usleep(250000);
-	}
-	fprintf(stderr, "diskimagesd did not come up\n");
-	return 1;
-}
-
-static int stopDaemon(void)
-{
-	int pid = 0;
-	FILE *f = fopen(PIDFILE, "r");
-	if (f != NULL) {
-		if (fscanf(f, "%d", &pid) != 1)
-			pid = 0;
-		fclose(f);
-	}
-	if (pid > 1)
-		kill(pid, SIGTERM);
-	unlink(PIDFILE);
-	return 0;
-}
 
 static void check(int ok, const char *what)
 {
@@ -89,13 +38,9 @@ static int readFile(const char *dir, const char *name, char *out, size_t len)
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: hello_dmg start|stop|image\n");
+		fprintf(stderr, "usage: hello_dmg image\n");
 		return 2;
 	}
-	if (strcmp(argv[1], "start") == 0)
-		return startDaemon();
-	if (strcmp(argv[1], "stop") == 0)
-		return stopDaemon();
 	char cmd[PATH_MAX + 64], line[PATH_MAX + 128], mnt[PATH_MAX] = "";
 	snprintf(cmd, sizeof(cmd), "/usr/bin/hdiutil attach '%s' 2>&1", argv[1]);
 	FILE *p = popen(cmd, "r");
