@@ -1,6 +1,7 @@
 const std = @import("std");
 const brackish = @import("brackish");
 const linux = std.os.linux;
+const palisade = @import("palisade");
 
 /// Open audio after forking and before releasing the display socket gate.
 pub fn startAudio(init: std.process.Init, workspace: []const u8, audio: *brackish.AudioOutput) ?linux.fd_t {
@@ -141,6 +142,9 @@ pub fn makeWorkspaceDirectoriesWritable(init: std.process.Init, path: []const u8
     }
 }
 
+/// Where the forked instance runs: a cgroup directory to start in and the CPUs it may use.
+pub const Placement = struct { cgroup_dir: ?linux.fd_t = null, cpus: ?linux.cpu_set_t = null };
+
 pub const Child = struct {
     pid: linux.pid_t,
     startup_socket: ?linux.fd_t,
@@ -148,10 +152,10 @@ pub const Child = struct {
     /// Fork before initializing the desktop backend. The child waits for
     /// the socket path before mounting the guest root in its own namespace.
     pub fn start(init: std.process.Init, workspace: Workspace, args: []const [:0]const u8, with_wayland: bool, framebuffer_fd: ?linux.fd_t, present_fd: ?linux.fd_t, flip_queue: ?*brackish.Framebuffer.FlipQueue) !Child {
-        return startClosing(init, workspace, args, with_wayland, framebuffer_fd, present_fd, flip_queue, &.{}, null, null, null);
+        return startClosing(init, workspace, args, with_wayland, framebuffer_fd, present_fd, flip_queue, &.{}, null, null, null, .{});
     }
 
-    pub fn startClosing(init: std.process.Init, workspace: Workspace, args: []const [:0]const u8, with_wayland: bool, framebuffer_fd: ?linux.fd_t, present_fd: ?linux.fd_t, flip_queue: ?*brackish.Framebuffer.FlipQueue, close_in_child: []const linux.fd_t, child_signal_mask: ?*const linux.sigset_t, job_channel: ?linux.fd_t, console: ?linux.fd_t) !Child {
+    pub fn startClosing(init: std.process.Init, workspace: Workspace, args: []const [:0]const u8, with_wayland: bool, framebuffer_fd: ?linux.fd_t, present_fd: ?linux.fd_t, flip_queue: ?*brackish.Framebuffer.FlipQueue, close_in_child: []const linux.fd_t, child_signal_mask: ?*const linux.sigset_t, job_channel: ?linux.fd_t, console: ?linux.fd_t, placement: Placement) !Child {
         if (framebuffer_fd != null and !with_wayland) return error.GuestStartupChannelFailed;
         var sockets: [2]linux.fd_t = undefined;
         // A sequenced packet keeps the display path and geometry together and
@@ -162,9 +166,12 @@ pub const Child = struct {
             _ = linux.close(fd);
         };
         const parent = linux.getpid();
-        const result = linux.fork();
+        const result = if (placement.cgroup_dir) |dir| palisade.linux.cgroup.forkInto(dir) else linux.fork();
         if (linux.errno(result) != .SUCCESS) return error.GuestForkFailed;
         if (result == 0) {
+            if (placement.cpus) |set| {
+                linux.sched_setaffinity(0, &set) catch linux.exit(125);
+            }
             for (close_in_child) |fd| _ = linux.close(fd);
             if (child_signal_mask) |mask| {
                 if (linux.errno(linux.sigprocmask(linux.SIG.SETMASK, mask, null)) != .SUCCESS)

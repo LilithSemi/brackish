@@ -3,6 +3,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const process = @import("process.zig");
 const cpu = @import("cpu.zig");
+const Cgroup = @import("Cgroup.zig");
 const filesystem = @import("filesystem.zig");
 const sandbox_profile = @import("sandbox_profile.zig");
 
@@ -169,7 +170,8 @@ pub fn numeric(mib: [2]u32, topology: cpu.Topology, storage: *Storage) ?[]const 
             24 => blk: {
                 var info: linux.Sysinfo = undefined;
                 if (linux.errno(linux.sysinfo(&info)) != .SUCCESS) break :blk null;
-                std.mem.writeInt(u64, storage[0..8], @as(u64, info.totalram) * info.mem_unit, .little);
+                const host = @as(u64, info.totalram) * info.mem_unit;
+                std.mem.writeInt(u64, storage[0..8], @min(host, Cgroup.ownMemoryLimit() orelse host), .little);
                 break :blk storage[0..8];
             },
             else => null,

@@ -55,6 +55,7 @@ let
     "hello_exception_handler"
     "hello_bootstrap_root"
     "hello_volume_space"
+    "hello_limits"
     "condstress"
   ];
   # They need a host device, so run.sh runs them only when BRACKISH_TEST_USB is set.

@@ -17,6 +17,8 @@ pub fn build(b: *std.Build) void {
     runtime.addImport("chorus", chorus.module("chorus"));
     const dbus = b.dependency("dbus", .{ .target = target, .optimize = optimize });
     runtime.addImport("dbus", dbus.module("dbus"));
+    const palisade = b.dependency("palisade", .{ .target = target, .optimize = optimize });
+    runtime.addImport("palisade", palisade.module("palisade"));
 
     const exe = b.addExecutable(.{
         .name = "brackish",
@@ -24,7 +26,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "brackish", .module = runtime }},
+            .imports = &.{
+                .{ .name = "brackish", .module = runtime },
+                .{ .name = "palisade", .module = palisade.module("palisade") },
+            },
         }),
     });
 

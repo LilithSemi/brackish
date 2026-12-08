@@ -1376,7 +1376,7 @@ pub const SyscallContext = struct {
     scratch_size: usize,
     parked_stops: *usize,
     powering_off: *bool,
-    topology: cpu.Topology,
+    siblings: *const cpu.Siblings,
     open_descriptor: *?linux.fd_t,
     open_cloexec: *bool,
     open_cookie: *usize,
@@ -1405,7 +1405,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var profiles = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer profiles.deinit();
     const initial_policy = try GuestSandbox.restore(exec_policy_mask, exec_mach_wire, exec_profile_wire, profiles.allocator());
-    const topology = cpu.Topology.detect();
+    const siblings = cpu.Siblings.load();
     var gpu_storage: [128]filesystem.RenderDevice = undefined;
     const gpu_devices = guestRenderDevices(root_fd, &gpu_storage);
     const memory = try TraceMemory.init(scratch_slots);
@@ -1438,7 +1438,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         .executable = executable,
         .root_fd = root_fd,
         .wayland_socket = wayland_socket,
-        .topology = topology,
+        .topology = cpu.detectWith(&siblings),
     };
     // Keep the tracer in the host namespace and let launchd own guest PID 1.
     const fork_result = linux.clone(
@@ -2506,7 +2506,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             .scratch_size = scratch_size,
             .parked_stops = &parked_stops,
             .powering_off = &powering_off,
-            .topology = topology,
+            .siblings = &siblings,
             .open_descriptor = &open_descriptor,
             .open_cloexec = &open_cloexec,
             .open_cookie = &open_cookie,

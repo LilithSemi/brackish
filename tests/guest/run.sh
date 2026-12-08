@@ -55,6 +55,21 @@ if [ -n "${BRACKISH_TEST_USB:-}" ]; then
 	done
 	if [ $claimed -eq 1 ]; then echo "PASS usbhold claims the interface"; else echo "FAIL usbhold claims the interface"; fail=1; fi
 fi
+# Limits need a delegated cgroup for the daemon and at least two CPUs.
+if [ "$(nproc)" -ge 2 ] && "$B" start limits "$ROOTFS" --cpus 2 --memory 2G > "$OUT/limits-start.log" 2>&1; then
+	sleep 10
+	"$B" exec limits /usr/local/bin/hello_limits 2 2147483648 > "$OUT/hello_limits.out" 2>&1
+	first=$?
+	"$B" update limits --cpus 1 >> "$OUT/hello_limits.out" 2>&1
+	updated=$?
+	"$B" exec limits /usr/local/bin/hello_limits 1 2147483648 >> "$OUT/hello_limits.out" 2>&1
+	second=$?
+	if [ $first -eq 0 ] && [ $updated -eq 0 ] && [ $second -eq 0 ]; then echo "PASS hello_limits"; else echo "FAIL hello_limits (exit $first $updated $second)"; fail=1; fi
+	"$B" stop limits > /dev/null 2>&1
+	"$B" rm limits > /dev/null 2>&1
+else
+	echo "SKIP hello_limits ($(head -n 1 "$OUT/limits-start.log" 2> /dev/null))"
+fi
 # root_escape needs a root whose /etc holds links that point at host files: the system tree with an /etc of its own
 esc=$OUT/escape-root
 rm -rf "$esc"

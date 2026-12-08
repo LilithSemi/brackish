@@ -97,7 +97,6 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
     const mach_wake_words = ctx.mach_wake_words;
     const workloop_wake_words = ctx.workloop_wake_words;
     const scratch_address = ctx.scratch_address;
-    const topology = ctx.topology;
     const fatal_child_signals = ctx.fatal_child_signals;
     if (!state.pending) return error.UnexpectedSyscallStop;
     if (state.tty_signal_mask) |*mask| {
@@ -735,6 +734,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 std.heap.page_allocator.free(members);
                 state.mach_port_set_members = null;
             };
+            const topology = cpu.detectWith(ctx.siblings);
             var processor_info: [cpu.max_count]mach.ProcessorInfo = undefined;
             var ports: [@max(cpu.max_count, scratch_slots)]u32 = undefined;
             const bytes: []const u8 = switch (kind) {

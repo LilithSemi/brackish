@@ -4,8 +4,9 @@ const guest = @import("guest_launch.zig");
 const storage = @import("storage.zig");
 const brackish = @import("brackish");
 const JobChannel = @import("brackish").JobChannel;
+const cgroup_module = @import("palisade").linux.cgroup;
 
-const Command = enum { start, list, ps, stop, rm, exec, images, rmi, import, dmesg, desktop_input, build_root, usb };
+const Command = enum { start, update, list, ps, stop, rm, exec, images, rmi, import, dmesg, desktop_input, build_root, usb };
 const packet_capacity = linux.PATH_MAX + 128;
 
 const Instance = struct {
@@ -15,10 +16,17 @@ const Instance = struct {
     root: []const u8,
     jobs: linux.fd_t,
     audio: ?linux.fd_t,
+    limits: brackish.Limits,
+    cgroup: cgroup_module.Cgroup,
 
     fn deinit(self: *Instance) void {
         releaseUsb(self.jobs);
         self.child.deinit();
+        // Guest processes can need longer than one destroy call waits to exit.
+        for (0..10) |_| {
+            self.cgroup.destroy();
+            if (self.cgroup.failure() == null) break;
+        }
         _ = linux.close(self.jobs);
         if (self.audio) |fd| {
             _ = linux.close(fd);
@@ -51,6 +59,9 @@ const Server = struct {
     shutdown_fd: linux.fd_t,
     child_signal_mask: *const linux.sigset_t,
     instances: std.StringHashMapUnmanaged(Instance) = .empty,
+    cgroup_seed: u64 = 0,
+    detail: [128]u8 = undefined,
+    detail_len: usize = 0,
 
     fn reap(self: *Server) void {
         var entries = self.instances.iterator();
@@ -62,12 +73,25 @@ const Server = struct {
         }
     }
 
+    fn nextCgroupSeed(self: *Server) u64 {
+        self.cgroup_seed += 1;
+        return self.cgroup_seed;
+    }
+
+    fn cgroupFailure(self: *Server, group: cgroup_module.Cgroup) error{CgroupUnavailable} {
+        var writer: std.Io.Writer = .fixed(&self.detail);
+        writer.print("{f}", .{group.support}) catch {};
+        if (group.failure()) |diagnostic| writer.print(" ({f})", .{diagnostic}) catch {};
+        self.detail_len = writer.buffered().len;
+        return error.CgroupUnavailable;
+    }
+
     fn instancePath(self: *const Server, allocator: std.mem.Allocator, name: []const u8) ![:0]const u8 {
         if (!storage.validName(name)) return error.InvalidInstance;
         return std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ self.named, name }, 0);
     }
 
-    fn start(self: *Server, name: []const u8, requested_root: ?[]const u8, client: linux.fd_t) !void {
+    fn start(self: *Server, name: []const u8, requested_root: ?[]const u8, requested_limits: brackish.Limits, client: linux.fd_t) !void {
         if (!storage.validName(name)) return error.InvalidInstance;
         if (self.instances.contains(name)) return error.InstanceAlreadyRunning;
         var arena = std.heap.ArenaAllocator.init(self.init.gpa);
@@ -128,6 +152,7 @@ const Server = struct {
         while (instances.next()) |instance| {
             try inherited.appendSlice(allocator, &.{ instance.workspace.lock, instance.jobs });
             if (instance.audio) |fd| try inherited.append(allocator, fd);
+            if (instance.cgroup.dirFd() >= 0) try inherited.append(allocator, instance.cgroup.dirFd());
         }
         const console = try checkedFd(linux.openat(workspace.lock, "console.log", .{
             .ACCMODE = .WRONLY,
@@ -150,7 +175,22 @@ const Server = struct {
             _ = linux.unlinkat(workspace.lock, brackish.AudioOutput.socket_name, 0);
         };
         if (audio) |fd| try inherited.append(allocator, fd);
-        var child = try guest.Child.startClosing(init, workspace, &.{ owned_root, "/sbin/launchd" }, false, null, null, null, inherited.items, self.child_signal_mask, channel[1], console);
+        var limits = requested_limits;
+        var allowed: linux.cpu_set_t = undefined;
+        if (linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &allowed)) != .SUCCESS) return error.InvalidLimit;
+        try limits.resolve(allowed);
+        var cgroup = cgroup_module.Cgroup.create("brackish.", limits.memory_bytes, null, limits.quota_millis, self.nextCgroupSeed());
+        errdefer cgroup.destroy();
+        cgroup.closeProcsFd();
+        if (cgroup.support != .ok and (limits.quota_millis != null or limits.memory_bytes != null)) {
+            return self.cgroupFailure(cgroup);
+        }
+        if (cgroup.support == .ok) try inherited.append(allocator, cgroup.dirFd());
+        const placement: guest.Placement = .{
+            .cgroup_dir = if (cgroup.support == .ok) cgroup.dirFd() else null,
+            .cpus = limits.cpus,
+        };
+        var child = try guest.Child.startClosing(init, workspace, &.{ owned_root, "/sbin/launchd" }, false, null, null, null, inherited.items, self.child_signal_mask, channel[1], console, placement);
         errdefer child.deinit();
         _ = linux.close(channel[1]);
         child_channel_open = false;
@@ -166,7 +206,7 @@ const Server = struct {
             reportConsole(workspace.lock);
             return error.InstanceStartupFailed;
         }
-        self.instances.putAssumeCapacity(owned_name, .{ .arena = arena, .workspace = workspace, .child = child, .root = owned_root, .jobs = channel[0], .audio = audio });
+        self.instances.putAssumeCapacity(owned_name, .{ .arena = arena, .workspace = workspace, .child = child, .root = owned_root, .jobs = channel[0], .audio = audio, .limits = limits, .cgroup = cgroup });
     }
 
     fn generatedName(self: *Server, buffer: *[64]u8) ![]const u8 {
@@ -244,8 +284,16 @@ const Server = struct {
                 else => return err,
             };
             var line: [packet_capacity]u8 = undefined;
-            try send(client, try std.fmt.bufPrint(&line, "L{s}\t{s}\tstopped\n", .{ entry.name, root }));
+            try send(client, try std.fmt.bufPrint(&line, "L{s}\t{s}\tstopped\t-\n", .{ entry.name, root }));
         }
+    }
+
+    fn reportOom(self: *const Server, client: linux.fd_t, name: []const u8) !void {
+        const instance = self.instances.getPtr(name) orelse return;
+        const kills = instance.cgroup.readEvents().oom_kills;
+        if (kills == 0) return;
+        var line: [160]u8 = undefined;
+        try sendOutput(client, try std.fmt.bufPrint(&line, "{s}: memory limit reached, the kernel stopped {d} guest processes\n", .{ name, kills }));
     }
 
     fn showLogs(self: *const Server, client: linux.fd_t, name: ?[]const u8) !void {
@@ -255,6 +303,7 @@ const Server = struct {
         if (name) |instance| {
             if (!storage.validName(instance)) return error.InvalidInstance;
             try sendConsole(io, folder, client, instance, false);
+            try self.reportOom(client, instance);
             return;
         }
         var entries = folder.iterate();
@@ -264,6 +313,7 @@ const Server = struct {
                 error.FileNotFound => continue,
                 else => return err,
             };
+            try self.reportOom(client, entry.name);
         }
     }
 
@@ -273,7 +323,7 @@ const Server = struct {
         const name = fields.next();
         const root = fields.next();
         const extra = fields.next();
-        if (fields.next() != null or (extra != null and command != .usb)) return error.InvalidRequest;
+        if (fields.next() != null or (extra != null and command != .usb and command != .start)) return error.InvalidRequest;
         switch (command) {
             .exec => return error.InvalidRequest,
             .usb => return self.usbRequest(client, name orelse return error.InvalidRequest, root orelse return error.InvalidRequest, extra),
@@ -321,12 +371,13 @@ const Server = struct {
                     else => unreachable,
                 }
             },
-            .start => if (name) |instance_name| {
-                try self.start(instance_name, root, client);
+            .start => if (name != null and name.?.len != 0) {
+                const image = if (root != null and root.?.len != 0) root else null;
+                try self.start(name.?, image, brackish.Limits.decode(extra orelse "") catch return error.InvalidLimit, client);
             } else {
                 var generated: [64]u8 = undefined;
                 const instance_name = try self.generatedName(&generated);
-                try self.start(instance_name, null, client);
+                try self.start(instance_name, null, brackish.Limits.decode(extra orelse "") catch return error.InvalidLimit, client);
                 var response: [68]u8 = undefined;
                 try send(client, try std.fmt.bufPrint(&response, "L{s}\n", .{instance_name}));
             },
@@ -334,6 +385,26 @@ const Server = struct {
                 if (root != null) return error.InvalidRequest;
                 var stopped = (self.instances.fetchRemove(name orelse return error.InvalidRequest) orelse return error.InstanceNotFound).value;
                 stopped.deinit();
+            },
+            .update => {
+                const instance_name = name orelse return error.InvalidRequest;
+                const instance = self.instances.getPtr(instance_name) orelse return error.InstanceNotFound;
+                var change = brackish.Limits.decode(root orelse return error.InvalidRequest) catch return error.InvalidLimit;
+                if (change.isEmpty()) return error.InvalidRequest;
+                var allowed: linux.cpu_set_t = undefined;
+                if (linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &allowed)) != .SUCCESS) return error.InvalidLimit;
+                try change.resolve(allowed);
+                if (instance.cgroup.support != .ok) return self.cgroupFailure(instance.cgroup);
+                var next = instance.limits;
+                next.merge(change);
+                if (instance.cgroup.update(next.memory_bytes, null, next.quota_millis)) |diagnostic| {
+                    var writer: std.Io.Writer = .fixed(&self.detail);
+                    writer.print("{f}", .{diagnostic}) catch {};
+                    self.detail_len = writer.buffered().len;
+                    return error.CgroupUnavailable;
+                }
+                if (change.cpus) |set| try brackish.Cgroup.applyCpus(instance.cgroup.path(), set);
+                instance.limits = next;
             },
             .rm => {
                 if (root != null) return error.InvalidRequest;
@@ -360,8 +431,9 @@ const Server = struct {
                 var entries = self.instances.iterator();
                 var line: [packet_capacity]u8 = undefined;
                 while (entries.next()) |entry| {
-                    const record = try std.fmt.bufPrint(&line, "L{s}\t{s}{s}\n", .{
-                        entry.key_ptr.*, entry.value_ptr.root, if (all) "\trunning" else "",
+                    var limits_text: [160]u8 = undefined;
+                    const record = try std.fmt.bufPrint(&line, "L{s}\t{s}{s}\t{s}\n", .{
+                        entry.key_ptr.*, entry.value_ptr.root, if (all) "\trunning" else "", entry.value_ptr.limits.format(&limits_text),
                     });
                     try send(client, record);
                     if (command == .ps) try printProcesses(self.init, client, entry.value_ptr.child.pid, 1);
@@ -489,8 +561,10 @@ pub fn serve(init: std.process.Init) !void {
         .child_signal_mask = &previous,
     };
     defer {
-        var instances = server.instances.valueIterator();
-        while (instances.next()) |instance| instance.deinit();
+        var instances = server.instances.iterator();
+        while (instances.next()) |entry| {
+            entry.value_ptr.deinit();
+        }
         server.instances.deinit(init.gpa);
     }
 
@@ -524,7 +598,11 @@ pub fn serve(init: std.process.Init) !void {
         };
         result catch |err| {
             var response: [160]u8 = undefined;
-            const message = std.fmt.bufPrint(&response, "E{s}", .{@errorName(err)}) catch continue;
+            const message = if (err == error.CgroupUnavailable and server.detail_len != 0)
+                std.fmt.bufPrint(&response, "ECgroupUnavailable: {s}", .{server.detail[0..server.detail_len]}) catch continue
+            else
+                std.fmt.bufPrint(&response, "E{s}", .{@errorName(err)}) catch continue;
+            server.detail_len = 0;
             send(client, message) catch {};
         };
     }
@@ -555,7 +633,12 @@ pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8,
     } else given;
     const command = std.meta.stringToEnum(Command, command_args[0]) orelse return error.InvalidRequest;
     var usb_specs: std.ArrayList([:0]const u8) = .empty;
-    const args = if (command == .start) try splitUsbOptions(init.arena.allocator(), command_args, &usb_specs) else command_args;
+    var limits: brackish.Limits = .{};
+    const usb_stripped = if (command == .start) try splitUsbOptions(init.arena.allocator(), command_args, &usb_specs) else command_args;
+    const args = if (command == .start or command == .update)
+        try brackish.Limits.split(init.arena.allocator(), usb_stripped, &limits)
+    else
+        usb_stripped;
     var started_name: [64]u8 = undefined;
     var started_len: usize = 0;
     const expected: usize = switch (command) {
@@ -564,6 +647,7 @@ pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8,
         .dmesg => if (args.len == 2) 2 else 1,
         .ps => if (args.len == 2 and std.mem.eql(u8, args[1], "--all")) 2 else 1,
         .stop, .rm, .rmi => 2,
+        .update => 2,
         .import => if (args.len == 3) 3 else 2,
         .exec => 0,
         .desktop_input, .build_root => return error.InvalidRequest,
@@ -572,12 +656,20 @@ pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8,
     if (command == .exec) {
         if (args.len < 2 or !storage.validName(args[1]) or (args.len >= 3 and !std.fs.path.isAbsolute(args[2]))) return error.InvalidRequest;
     } else if (args.len != expected and !(command == .start and args.len < 3)) return error.InvalidRequest;
+    if (command == .update and limits.isEmpty()) return error.InvalidRequest;
     const fd = try connectClient(init);
     defer _ = linux.close(fd);
     var terminal = if (command == .exec) try @import("exec_terminal.zig").open() else null;
     defer if (terminal) |*tty| tty.close();
     const display_field = if (display) |value| value.field else null;
-    const fields = if (command == .exec and (terminal != null or args.len == 2 or display_field != null or host_dotfiles)) blk: {
+    const fields = if (command == .start or command == .update) blk: {
+        const allocator = init.arena.allocator();
+        var limits_buffer: [256]u8 = undefined;
+        const text = try allocator.dupeSentinel(u8, limits.encode(&limits_buffer) catch return error.RequestTooLarge, 0);
+        const named = if (args.len > 1) args[1] else "";
+        if (command == .update) break :blk try allocator.dupe([:0]const u8, &.{ args[0], named, text });
+        break :blk try allocator.dupe([:0]const u8, &.{ args[0], named, if (args.len > 2) args[2] else "", text });
+    } else if (command == .exec and (terminal != null or args.len == 2 or display_field != null or host_dotfiles)) blk: {
         const allocator = init.arena.allocator();
         var formatted: std.ArrayList([:0]const u8) = .empty;
         try formatted.appendSlice(allocator, args[0..2]);

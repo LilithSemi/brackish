@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const arm = builtin.cpu.arch == .aarch64;
+const cpu = @import("../cpu.zig");
 const GuestPages = @import("../GuestPages.zig");
 const commpage = @import("../commpage.zig");
 const guest_process = @import("../process.zig");
@@ -64,7 +65,6 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
     const mach_wake_words = ctx.mach_wake_words;
     const scratch_address = ctx.scratch_address;
     const parked_stops = ctx.parked_stops;
-    const topology = ctx.topology;
     const bootstrap = ctx.bootstrap;
     const desktop_job = ctx.desktop_job;
     const framebuffer_session = ctx.framebuffer_session;
@@ -288,7 +288,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         state.emulated_result = @bitCast(commpage.machNow());
     }
     if (number == machNumber(47) or number == machNumber(31)) {
-        const result = guestMachMessage(stopped_pid, regs, session, root_fd, state, task_state, topology, scratch_address, host_number, processes, mach_wake_words, bootstrap, if (desktop_job.*) |desktop| desktop.display else framebuffer_session, gpu_devices, ctx.usb, config_pid.*, notify_pid.*, kernel_log, keychain_host, keychain_job);
+        const result = guestMachMessage(stopped_pid, regs, session, root_fd, state, task_state, ctx.siblings, scratch_address, host_number, processes, mach_wake_words, bootstrap, if (desktop_job.*) |desktop| desktop.display else framebuffer_session, gpu_devices, ctx.usb, config_pid.*, notify_pid.*, kernel_log, keychain_host, keychain_job);
         if (result == defer_mach_mapping) {
             // Keep the tracee at this stop until fork has finished
             // taking its descriptor-table and mapping snapshots.
@@ -315,8 +315,8 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         } else if (state.mach_out_of_line) |kind| {
             const flags: linux.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true };
             const bytes = switch (kind) {
-                .processor_info => topology.logical * @sizeOf(mach.ProcessorInfo),
-                .processor_ports => topology.logical * @sizeOf(u32),
+                .processor_info => cpu.detectWith(ctx.siblings).logical * @sizeOf(mach.ProcessorInfo),
+                .processor_ports => cpu.detectWith(ctx.siblings).logical * @sizeOf(u32),
                 .task_threads => scratch_slots * @sizeOf(u32),
                 .iokit_property => state.iokit_property_data.len,
                 .port_set_members => state.mach_port_set_members.?.len * @sizeOf(u32),

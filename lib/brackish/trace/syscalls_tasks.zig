@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const arm = builtin.cpu.arch == .aarch64;
+const cpu = @import("../cpu.zig");
 const filesystem = @import("../filesystem.zig");
 const guest_process = @import("../process.zig");
 const mach = @import("../mach.zig");
@@ -103,7 +104,6 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
     const scratch_size = ctx.scratch_size;
     const parked_stops = ctx.parked_stops;
     const powering_off = ctx.powering_off;
-    const topology = ctx.topology;
     const number = syscall_entry.number;
     const args = syscall_entry.args;
     const host_number = syscall_entry.host_number;
@@ -672,7 +672,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 state.emulated_result = if (found) entry[0].parent else 0;
             }
         },
-        bsdNumber(202), bsdNumber(274) => state.emulated_result = guestSysctl(stopped_pid, if (starts_launchd) main_pid else session, session, processes, task_state, number, args, topology, gpu_devices, kernel_identity),
+        bsdNumber(202), bsdNumber(274) => state.emulated_result = guestSysctl(stopped_pid, if (starts_launchd) main_pid else session, session, processes, task_state, number, args, cpu.detectWith(ctx.siblings), gpu_devices, kernel_identity),
         bsdNumber(336) => {
             if (args[0] == 4) for (services) |item| {
                 if (item) |daemon| drainKernelLog(daemon.log, kernel_log);
@@ -1148,6 +1148,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 }
                 if (if (flags & realtime != 0) qos != 0 else qos == 0 or qos >= 7)
                     break :parallelism syscallError(.INVAL);
+                const topology = cpu.detectWith(ctx.siblings);
                 break :parallelism @intCast(if (flags & logical != 0) topology.logical else topology.physical);
             },
             else => syscallError(.NOSYS),

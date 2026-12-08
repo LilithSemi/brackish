@@ -2128,7 +2128,7 @@ fn machExceptionPending(processes: *TraceProcesses, state: *TraceState) bool {
     return false;
 }
 
-pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task_state: *TraceState, topology: cpu.Topology, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, usb: *trace_usb.Host, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages, keychain_host: ?SecretService.Host, keychain_job: *KeychainJob) isize {
+pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task_state: *TraceState, siblings: *const cpu.Siblings, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, usb: *trace_usb.Host, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages, keychain_host: ?SecretService.Host, keychain_job: *KeychainJob) isize {
     const retry_deadline = state.mach_send_deadline;
     state.mach_send_deadline = null;
     const msg2 = isMachMessage2(regs.*);
@@ -3076,7 +3076,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
     } else if (destination == mach.host_port and message_id == 200) blk: {
         if (sent_size < request_bytes.len or !readGuest(pid, address, &request_bytes))
             return mach.invalid_data;
-        break :blk mach.hostInfoReply(&request_bytes, topology, &reply);
+        break :blk mach.hostInfoReply(&request_bytes, cpu.detectWith(siblings), &reply);
     } else if (destination == mach.host_port and message_id == mach.host_kernel_version_id) blk: {
         if (sent_size != 24) return mach.invalid_data;
         break :blk mach.hostKernelVersionReply(&reply);
@@ -3084,7 +3084,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if (sent_size != 36 or !readGuest(pid, address, request_bytes[0..36])) return mach.invalid_data;
         const supported = std.mem.readInt(u32, request_bytes[32..36], .little) == 1;
         if (supported) out_of_line = .processor_info;
-        break :blk mach.hostProcessorInfoReply(if (supported) topology.logical else 0, &reply);
+        break :blk mach.hostProcessorInfoReply(if (supported) cpu.detectWith(siblings).logical else 0, &reply);
     } else if (destination == mach.host_port and message_id == mach.host_special_port_id) blk: {
         if (sent_size != 40 or !readGuest(pid, address, &request_bytes)) return mach.invalid_data;
         if (std.mem.readInt(i32, request_bytes[32..36], .little) != -1 or
@@ -3093,8 +3093,8 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
     } else if (destination == mach.host_priv_port and message_id == mach.host_processors_id) blk: {
         if (sent_size != 24) return mach.invalid_data;
         out_of_line = .processor_ports;
-        break :blk mach.hostProcessorsReply(topology.logical, &reply);
-    } else if (destination -% mach.processor_port_base < topology.logical and message_id == mach.processor_info_id) blk: {
+        break :blk mach.hostProcessorsReply(cpu.detectWith(siblings).logical, &reply);
+    } else if (message_id == mach.processor_info_id and destination -% mach.processor_port_base < cpu.detectWith(siblings).logical) blk: {
         if (sent_size != 40 or !readGuest(pid, address, &request_bytes)) return mach.invalid_data;
         if (std.mem.readInt(u32, request_bytes[32..36], .little) != 1 or
             std.mem.readInt(u32, request_bytes[36..40], .little) < @typeInfo(mach.ProcessorInfo).array.len) return mach.invalid_data;
@@ -3108,7 +3108,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         break :blk mach.portReply(mach.processor_set_default_id, mach.processor_set_port, &reply);
     } else if (destination == mach.processor_set_port and (message_id == mach.processor_set_info_id or message_id == mach.processor_set_statistics_id)) blk: {
         if (sent_size < request_bytes.len or !readGuest(pid, address, &request_bytes)) return mach.invalid_data;
-        const response = mach.processorSetReply(@intCast(message_id), &request_bytes, session, topology, &reply);
+        const response = mach.processorSetReply(@intCast(message_id), &request_bytes, session, cpu.detectWith(siblings), &reply);
         returns_host_port = response[3] & 0x80 != 0;
         break :blk response;
     } else if (destination == mach.host_port and message_id == 206) {

@@ -21,8 +21,8 @@
             .hash = "chorus-0.1.0-qNUYzAonSACOWL1Ld5NpREaDO6at4jnFSk9EZQh_TIid",
         },
         .palisade = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/palisade#e5fd39a1d48b7978cc0e1f2875a2ec1b98338788",
-            .hash = "palisade-0.1.0-kI7k7xGHCAA9RFUj0igON1aI3xNzK1333FrKjqPrrXI0",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/palisade#327e893282d05c8efa3c3583784dc04ea2dc1f59",
+            .hash = "palisade-0.1.0-kI7k70IFCQBy_74ooF1F88DS7Az0ltxn9NXYChWlOpm-",
         },
     },
     .paths = .{

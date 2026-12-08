@@ -1,5 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
+const Cgroup = @import("Cgroup.zig");
 
 // Darwin vm_statistics64, including the REV3 fields.
 pub const VmStatistics = extern struct {
@@ -71,5 +72,11 @@ pub fn vmStatistics() ?VmStatistics {
     }
     stats.external -|= shared;
     stats.internal +|= shared;
+    if (Cgroup.ownMemoryLimit()) |limit| {
+        if (Cgroup.ownMemoryCurrent()) |current| {
+            const room: u64 = (limit -| current) / std.heap.pageSize();
+            stats.free = @intCast(@min(stats.free, room));
+        }
+    }
     return stats;
 }
