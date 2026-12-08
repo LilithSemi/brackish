@@ -55,6 +55,7 @@ const trace_pages = @import("trace/pages.zig");
 const GuestPages = @import("GuestPages.zig");
 const trace_paths = @import("trace/paths.zig");
 const trace_processes = @import("trace/processes.zig");
+const volume_mount = @import("trace/volume_mount.zig");
 const trace_sockets = @import("trace/sockets.zig");
 const trace_syscall_exit = @import("trace/syscall_exit.zig");
 const trace_syscalls_events = @import("trace/syscalls_events.zig");
@@ -1355,6 +1356,7 @@ pub const SyscallContext = struct {
     raw_status: i32,
     next_sandbox_id: *u64,
     named_semaphores: *NamedSemaphores,
+    nullfs_mounts: *volume_mount.Nullfs,
     semaphore_sequence: *u64,
     socket_signal_options: *SocketSignalOptions,
     unix_bindings: *std.ArrayList(UnixBinding),
@@ -1507,6 +1509,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var bootstrap: BootstrapRegistry = .empty;
     var semaphore_sequence: u64 = 0;
     var named_semaphores: NamedSemaphores = .{};
+    var nullfs_mounts: volume_mount.Nullfs = .{};
     var signal_frames: std.AutoHashMapUnmanaged(linux.pid_t, std.ArrayList(GuestSignalFrame)) = .empty;
     var fatal_child_signals: std.AutoHashMapUnmanaged(linux.pid_t, u8) = .empty;
     var unix_bindings: std.ArrayList(UnixBinding) = .empty;
@@ -2485,6 +2488,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             .raw_status = raw_status,
             .next_sandbox_id = &next_sandbox_id,
             .named_semaphores = &named_semaphores,
+            .nullfs_mounts = &nullfs_mounts,
             .semaphore_sequence = &semaphore_sequence,
             .socket_signal_options = &socket_signal_options,
             .unix_bindings = &unix_bindings,
@@ -2721,8 +2725,6 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 };
                 // issetugid. Guests never run set-user-ID or set-group-ID.
                 if (number == bsdNumber(327)) state.emulated_result = 0;
-                // unmount. The guest cannot change the mounts of its root.
-                if (number == bsdNumber(159)) state.emulated_result = syscallError(.PERM);
                 const args = syscallArguments(regs);
                 // gethostuuid. The timeout does not apply because the UUID is always available.
                 if (number == bsdNumber(142)) state.emulated_result = guestGethostuuid(stopped_pid, args[0]);

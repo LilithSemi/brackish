@@ -1071,11 +1071,13 @@ pub fn guestPathconf(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, by_fd:
 fn nameVolume(stat: *filesystem.Statfs64, root: linux.fd_t, fd: linux.fd_t, guest_path: []const u8) void {
     stat.setGuestRoot();
     const prefix = mounts.volumePrefix(guest_path) orelse return;
-    var root_stat: filesystem.Stat64 = undefined;
-    var target: filesystem.Stat64 = undefined;
-    if (linux.errno(root_stat.read(root, "", linux.AT.EMPTY_PATH)) != .SUCCESS) return;
-    if (linux.errno(target.read(fd, "", linux.AT.EMPTY_PATH)) != .SUCCESS) return;
-    if (root_stat.dev == target.dev) return;
+    // A bind mount from the same filesystem keeps the device, so the mount ID tells the mounts apart.
+    var root_info: linux.Statx = undefined;
+    var target: linux.Statx = undefined;
+    const mask: linux.STATX = .{ .MNT_ID = true };
+    if (linux.errno(linux.statx(root, "", linux.AT.EMPTY_PATH, mask, &root_info)) != .SUCCESS) return;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &target)) != .SUCCESS) return;
+    if (root_info.mnt_id == target.mnt_id) return;
     stat.setGuestVolume(prefix);
 }
 

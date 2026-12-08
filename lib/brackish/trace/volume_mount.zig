@@ -34,9 +34,14 @@ fn mount(job: JobChannel.Request, root: linux.fd_t) !void {
 
     const source = try reopenSource(job.descriptors[0]);
     defer _ = linux.close(source.fd);
-    const point = try openMountPoint(root, destination, source.directory);
+    try bind(root, source.fd, source.directory, guest_path, read_only);
+}
+
+/// Binds the source over the guest destination. The destination is made when it is missing.
+pub fn bind(root: linux.fd_t, source: linux.fd_t, directory: bool, guest_path: [:0]const u8, read_only: bool) !void {
+    const point = try openMountPoint(root, guest_path, directory);
     var from_buffer: [32]u8 = undefined;
-    const from = std.fmt.bufPrintSentinel(&from_buffer, "/proc/self/fd/{d}", .{source.fd}, 0) catch unreachable;
+    const from = std.fmt.bufPrintSentinel(&from_buffer, "/proc/self/fd/{d}", .{source}, 0) catch unreachable;
     {
         defer _ = linux.close(point);
         var to_buffer: [32]u8 = undefined;
@@ -149,4 +154,91 @@ fn openOrCreate(parent: linux.fd_t, name: [:0]const u8, file: bool) !linux.fd_t 
         }
     }
     return error.VolumeDestinationUnavailable;
+}
+
+/// The mounts that a guest made with the nullfs type, so that only these can be unmounted.
+pub const Nullfs = struct {
+    const capacity = 16;
+    const name_limit = 255;
+    const parent = "/Volumes/";
+
+    const Entry = struct {
+        bytes: [parent.len + name_limit]u8 = undefined,
+        len: usize = 0,
+
+        fn path(self: *const Entry) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+
+    entries: [capacity]Entry = @splat(.{}),
+
+    /// The destination without a trailing slash when it is exactly /Volumes/NAME.
+    pub fn destinationName(destination: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, destination, parent)) return null;
+        const trimmed = std.mem.trimEnd(u8, destination, "/");
+        const name = trimmed[@min(parent.len, trimmed.len)..];
+        if (name.len == 0 or name.len > name_limit or std.mem.indexOfScalar(u8, name, '/') != null) return null;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return null;
+        return trimmed;
+    }
+
+    fn find(self: *const Nullfs, destination: []const u8) ?usize {
+        for (self.entries, 0..) |entry, index| {
+            if (entry.len != 0 and std.mem.eql(u8, entry.path(), destination)) return index;
+        }
+        return null;
+    }
+
+    /// Binds the lower directory read-only over /Volumes/NAME and records the mount.
+    pub fn mount(self: *Nullfs, root: linux.fd_t, lower: [:0]const u8, destination: []const u8) !void {
+        const point = destinationName(destination) orelse return error.InvalidDestination;
+        if (self.find(point) != null) return error.VolumeBusy;
+        const free = for (self.entries, 0..) |entry, index| {
+            if (entry.len == 0) break index;
+        } else return error.TooManyMounts;
+        const how: filesystem.OpenHow = .init(.{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true });
+        const opened = how.open(root, lower);
+        if (linux.errno(opened) != .SUCCESS) return error.LowerUnavailable;
+        const source: linux.fd_t = @intCast(opened);
+        defer _ = linux.close(source);
+        var guest_path: [parent.len + name_limit:0]u8 = undefined;
+        @memcpy(guest_path[0..point.len], point);
+        guest_path[point.len] = 0;
+        try bind(root, source, true, guest_path[0..point.len :0], true);
+        @memcpy(self.entries[free].bytes[0..point.len], point);
+        self.entries[free].len = point.len;
+    }
+
+    /// Detaches a mount that mount made and forgets it.
+    pub fn unmount(self: *Nullfs, root: linux.fd_t, destination: []const u8) !void {
+        const point = destinationName(destination) orelse return error.NotNullfsMount;
+        const index = self.find(point) orelse return error.NotNullfsMount;
+        var guest_path: [parent.len + name_limit:0]u8 = undefined;
+        @memcpy(guest_path[0..point.len], point);
+        guest_path[point.len] = 0;
+        const how: filesystem.OpenHow = .{
+            .flags = @as(u32, @bitCast(linux.O{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true })),
+            .resolve = 0x10 | 0x02 | filesystem.OpenHow.no_symlinks,
+        };
+        const opened = how.open(root, &guest_path);
+        if (linux.errno(opened) != .SUCCESS) return error.NotNullfsMount;
+        const fd: linux.fd_t = @intCast(opened);
+        defer _ = linux.close(fd);
+        var to_buffer: [32]u8 = undefined;
+        const to = std.fmt.bufPrintSentinel(&to_buffer, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
+        if (linux.errno(linux.umount2(to, linux.MNT.DETACH)) != .SUCCESS) return error.UnmountFailed;
+        self.entries[index].len = 0;
+    }
+};
+
+test "nullfs destinations are one component below /Volumes" {
+    try std.testing.expectEqualStrings("/Volumes/Disk", Nullfs.destinationName("/Volumes/Disk").?);
+    try std.testing.expectEqualStrings("/Volumes/Disk", Nullfs.destinationName("/Volumes/Disk/").?);
+    try std.testing.expect(Nullfs.destinationName("/Volumes") == null);
+    try std.testing.expect(Nullfs.destinationName("/Volumes/") == null);
+    try std.testing.expect(Nullfs.destinationName("/Volumes/a/b") == null);
+    try std.testing.expect(Nullfs.destinationName("/Volumes/..") == null);
+    try std.testing.expect(Nullfs.destinationName("/Volumes/.") == null);
+    try std.testing.expect(Nullfs.destinationName("/tmp/a") == null);
 }

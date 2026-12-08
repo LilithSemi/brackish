@@ -359,8 +359,16 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             host_number.* = @backingInt(linux.SYS.futex);
         },
         bsdNumber(50), bsdNumber(177), bsdNumber(179), bsdNumber(322), bsdNumber(332) => state.emulated_result = 0,
+        bsdNumber(167) => state.emulated_result = if (task_state.guest_sandbox != null)
+            syscallError(.PERM)
+        else
+            guestNullfsMount(ctx, args),
+        bsdNumber(159) => state.emulated_result = if (task_state.guest_sandbox != null)
+            syscallError(.PERM)
+        else
+            guestNullfsUnmount(ctx, args[0]),
         // The groups of the process stay as they are.
-        bsdNumber(80), bsdNumber(243), bsdNumber(167), bsdNumber(440), bsdNumber(483) => state.emulated_result = syscallError(.PERM),
+        bsdNumber(80), bsdNumber(243), bsdNumber(440), bsdNumber(483) => state.emulated_result = syscallError(.PERM),
         bsdNumber(126), bsdNumber(127) => host_number.* = if (number == bsdNumber(126)) @backingInt(linux.SYS.setreuid) else @backingInt(linux.SYS.setregid),
         bsdNumber(89) => {
             var limit: linux.rlimit = undefined;
@@ -1253,4 +1261,38 @@ test "machine identifier maps to uuid bytes" {
     try std.testing.expectEqualSlices(u8, &.{ 0x00, 0xff, 0x7a, 0x1c, 0x14, 0x15 }, uuid[0..6]);
     try std.testing.expectEqual(@as(u8, 0x1f), uuid[15]);
     try std.testing.expectEqual(@as(u8, 0x10), uuidFromMachineId("zz")[0]);
+}
+
+const nullfs_read_only = 0x1; // MNT_RDONLY
+
+/// mount(2) of the nullfs type. The data is a 64-bit flags word and then the NUL-terminated lower path.
+fn guestNullfsMount(ctx: *const SyscallContext, args: [6]usize) isize {
+    const pid = ctx.stopped_pid;
+    const cwd = ctx.task_state.working_directory.path();
+    var type_buffer: [16]u8 = undefined;
+    const fs_type = readGuestPath(pid, args[0], &type_buffer) catch return syscallError(.PERM);
+    if (!std.mem.eql(u8, fs_type, "nullfs") or @as(u32, @truncate(args[2])) & nullfs_read_only == 0)
+        return syscallError(.PERM);
+    var destination_buffer: [linux.PATH_MAX]u8 = undefined;
+    const destination = resolveGuestPath(pid, args[1], cwd, &destination_buffer) catch return syscallError(.PERM);
+    var lower_buffer: [linux.PATH_MAX]u8 = undefined;
+    const lower = readGuestPath(pid, std.math.add(usize, args[3], 8) catch return syscallError(.FAULT), &lower_buffer) catch |err| return switch (err) {
+        error.Fault => syscallError(.FAULT),
+        error.NameTooLong => syscallError(.NAMETOOLONG),
+    };
+    if (lower.len == 0 or lower[0] != '/') return syscallError(.INVAL);
+    ctx.nullfs_mounts.mount(ctx.root_fd, lower, destination) catch |err| return switch (err) {
+        error.VolumeBusy => syscallError(.BUSY),
+        error.LowerUnavailable => syscallError(.NOENT),
+        else => syscallError(.PERM),
+    };
+    return 0;
+}
+
+/// unmount(2) of a mount that guestNullfsMount made.
+fn guestNullfsUnmount(ctx: *const SyscallContext, input: usize) isize {
+    var buffer: [linux.PATH_MAX]u8 = undefined;
+    const path = resolveGuestPath(ctx.stopped_pid, input, ctx.task_state.working_directory.path(), &buffer) catch return syscallError(.PERM);
+    ctx.nullfs_mounts.unmount(ctx.root_fd, path) catch return syscallError(.PERM);
+    return 0;
 }

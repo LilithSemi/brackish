@@ -57,6 +57,7 @@ let
     "hello_volume_space"
     "hello_limits"
     "hello_volumes"
+    "hello_nullfs"
     "condstress"
   ];
   # They need a host device, so run.sh runs them only when BRACKISH_TEST_USB is set.
