@@ -547,9 +547,12 @@ pub fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, r
                     if (!writeGuest(pid, address, region.bytes)) return mach.invalid_data;
                     if (region.send_rights) |rights| {
                         for (rights, 0..) |right, index| {
-                            const endpoint = right orelse continue;
-                            const name = allocateLocalPort(pid, null, .{ .kind = .send, .refs = 1, .target = endpoint }, task) orelse
-                                return mach.receive_vm_space;
+                            const name = if (right) |endpoint|
+                                allocateLocalPort(pid, null, .{ .kind = .send, .refs = 1, .target = endpoint }, task) orelse return mach.receive_vm_space
+                            else if (region.memory_rights.?[index]) |memory|
+                                copyMachMemoryRight(task, memory) orelse return mach.receive_vm_space
+                            else
+                                continue;
                             installed[installed_count] = name;
                             installed_count += 1;
                             if (!writeGuest(pid, address + index * @sizeOf(u32), std.mem.asBytes(&name))) return mach.invalid_data;
@@ -1513,20 +1516,43 @@ fn copyMachOutOfLine(pid: linux.pid_t, allocator: std.mem.Allocator, payload: []
         if (port_array) {
             const sender = space orelse return error.InvalidDescriptor;
             const make_send = descriptor[10] == 20;
-            if (!make_send and descriptor[10] != 19) return error.InvalidDescriptor;
+            const move_send = descriptor[10] == 17;
+            if (!make_send and !move_send and descriptor[10] != 19) return error.InvalidDescriptor;
             const rights = try allocator.alloc(?mach.Endpoint, count);
             regions[used - 1].send_rights = rights;
             regions[used - 1].make_send = make_send;
+            regions[used - 1].move_send = move_send;
+            const memory_rights = try allocator.alloc(?mach.MemoryRight, count);
+            @memset(memory_rights, null);
+            regions[used - 1].memory_rights = memory_rights;
             for (rights, 0..) |*right, index| {
                 const name = std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little);
                 if (name == 0 or name == std.math.maxInt(u32)) {
                     right.* = null;
                     continue;
                 }
+                var moves: usize = 1;
+                if (move_send) for (0..index) |previous| {
+                    if (std.mem.readInt(u32, bytes[previous * 4 ..][0..4], .little) == name) moves += 1;
+                };
+                if (name >= mach.memory_port_base and name < mach.memory_port_limit) {
+                    if (make_send) return error.InvalidDescriptor;
+                    right.* = null;
+                    for (sender.task.memory_entries.items) |entry| {
+                        if (entry.port != name) continue;
+                        if (move_send and moves > entry.send_refs) return error.InvalidDescriptor;
+                        const duplicate = linux.fcntl(entry.object.fd, linux.F.DUPFD_CLOEXEC, 0);
+                        if (linux.errno(duplicate) != .SUCCESS) return error.OutOfMemory;
+                        memory_rights[index] = entry.object;
+                        memory_rights[index].?.fd = @intCast(duplicate);
+                        break;
+                    } else return error.InvalidDescriptor;
+                    continue;
+                }
                 const port = sender.task.local_ports.getPtr(name) orelse return error.InvalidDescriptor;
                 if (port.timer or port.semaphore_count != null or
                     (port.kind != .receive and (make_send or port.kind != .send)) or
-                    (!make_send and port.refs == 0)) return error.InvalidDescriptor;
+                    (!make_send and port.refs == 0) or (move_send and moves > port.refs)) return error.InvalidDescriptor;
                 right.* = port.target orelse port.receiveIdentity(.{ .task = sender.group, .name = name });
             }
             descriptor[10] = 17; // Copyout produces send rights.
@@ -2397,6 +2423,18 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                     if (right == null) continue;
                     const name = std.mem.readInt(u32, region.bytes[index * 4 ..][0..4], .little);
                     task_state.local_ports.getPtr(name).?.make_send_count +%= 1;
+                }
+            }
+            if (region.move_send) {
+                for (region.send_rights.?, region.memory_rights.?, 0..) |right, memory, index| {
+                    const name = std.mem.readInt(u32, region.bytes[index * 4 ..][0..4], .little);
+                    if (memory != null) {
+                        dropMachMemoryRight(task_state, name);
+                    } else if (right != null) {
+                        const held = task_state.local_ports.getPtr(name).?;
+                        held.refs -= 1;
+                        if (held.kind == .send and held.refs == 0) removeLocalPort(task_state, name);
+                    }
                 }
             }
         };

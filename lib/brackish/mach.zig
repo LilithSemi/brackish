@@ -167,11 +167,19 @@ pub const LocalMessage = struct {
         bytes: []u8,
         descriptor_offset: usize,
         send_rights: ?[]?Endpoint = null,
+        memory_rights: ?[]?MemoryRight = null,
         make_send: bool = false,
+        move_send: bool = false,
 
         pub fn deinit(self: OutOfLine, allocator: std.mem.Allocator) void {
             allocator.free(self.bytes);
             if (self.send_rights) |rights| allocator.free(rights);
+            if (self.memory_rights) |rights| {
+                for (rights) |right| if (right) |memory| {
+                    _ = std.os.linux.close(memory.fd);
+                };
+                allocator.free(rights);
+            }
         }
     };
 
