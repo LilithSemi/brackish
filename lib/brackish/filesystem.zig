@@ -398,6 +398,9 @@ pub const PinnedPath = struct {
     }
 };
 
+/// The ID that Linux shows for an ID that the user namespace does not map.
+const overflow_id = 65534;
+
 // Darwin's LP64 stat64 layout has 32-bit device numbers and 16-bit mode/link count.
 pub const Stat64 = extern struct {
     const Time = extern struct {
@@ -438,8 +441,8 @@ pub const Stat64 = extern struct {
             .mode = stat.mode,
             .nlink = @intCast(@min(stat.nlink, std.math.maxInt(u16))),
             .ino = stat.ino,
-            .uid = stat.uid,
-            .gid = stat.gid,
+            .uid = guestId(stat.uid),
+            .gid = guestId(stat.gid),
             .rdev = device(stat.rdev_major, stat.rdev_minor),
             .atime = .fromLinux(stat.atime),
             .mtime = .fromLinux(stat.mtime),
@@ -454,6 +457,12 @@ pub const Stat64 = extern struct {
 
     fn device(major: u32, minor: u32) u32 {
         return (major << 24) | (minor & 0xffffff);
+    }
+
+    /// An ID that the user namespace does not map is the overflow ID. Those
+    /// files belong to the host system image, so the guest sees root as owner.
+    fn guestId(id: u32) u32 {
+        return if (id == overflow_id) 0 else id;
     }
 };
 
@@ -634,4 +643,10 @@ test "nvidia node paths cover the control and GPU nodes but not modeset" {
     stat.rdev = nvidia_major << 24 | 255;
     stat.mode = linux.S.IFREG;
     try std.testing.expectEqual(null, nvidiaNodePath(stat, &buffer));
+}
+
+test "files of the host system image show root as owner" {
+    try std.testing.expectEqual(@as(u32, 0), Stat64.guestId(65534));
+    try std.testing.expectEqual(@as(u32, 1000), Stat64.guestId(1000));
+    try std.testing.expectEqual(@as(u32, 0), Stat64.guestId(0));
 }
