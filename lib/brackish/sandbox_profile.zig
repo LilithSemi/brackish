@@ -109,6 +109,12 @@ pub const Profile = struct {
         return self.decodeRule(index) catch unreachable;
     }
 
+    /// True when the profile allows the IOAccelerator connection that stands for the guest GPU.
+    pub fn permitsAccelerator(self: Profile) bool {
+        if (self.version < iokit_open_version) return false;
+        return self.permits(iokit_open_operation, .{ .iokit_connection = "IOAccelerator" }) catch false;
+    }
+
     pub fn permitsSignal(self: Profile, self_target: bool, same_sandbox: bool) bool {
         if (self.version < signal_version) return true;
         return self.permits(signal_operation, .{

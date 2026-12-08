@@ -137,8 +137,7 @@ fn registryClassName(kind: @FieldType(mach.LocalPort, "kind"), devices: []const 
 fn permitsGpuConnection(policy: ?GuestSandbox) bool {
     const sandbox = policy orelse return true;
     const profile = sandbox.iokit_policy orelse return false;
-    if (profile.version < sandbox_profile.iokit_open_version) return false;
-    return profile.permits(sandbox_profile.iokit_open_operation, .{ .iokit_connection = "IOAccelerator" }) catch false;
+    return profile.permitsAccelerator();
 }
 
 fn openGpuRenderNode(root_fd: linux.fd_t, minor: u8) ?linux.fd_t {

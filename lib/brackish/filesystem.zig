@@ -253,10 +253,13 @@ pub const PinnedPath = struct {
         const read_directory = kind == linux.S.IFDIR and requested.ACCMODE == .RDONLY and !requested.TRUNC;
         // The tracer must never wait for the other endpoint to open a FIFO.
         const nonblocking_fifo = kind == linux.S.IFIFO and requested.NONBLOCK and !requested.TRUNC;
-        if (kind != linux.S.IFREG and !read_directory and !nonblocking_fifo and !self.isGpuNode(root, info, requested))
+        const gpu_node = kind != linux.S.IFREG and self.isGpuNode(root, info, requested);
+        if (kind != linux.S.IFREG and !read_directory and !nonblocking_fifo and !gpu_node)
             return errnoResult(.OPNOTSUPP);
 
-        if (!self.permits(root, accessOperations(requested), policy))
+        // A profile that grants the IOAccelerator connection grants the GPU device nodes too.
+        const granted = gpu_node and (if (policy) |profile| profile.permitsAccelerator() else true);
+        if (!granted and !self.permits(root, accessOperations(requested), policy))
             return errnoResult(.PERM);
 
         var buffer: [64]u8 = undefined;
