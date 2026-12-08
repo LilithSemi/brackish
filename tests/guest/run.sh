@@ -3,7 +3,7 @@
 # The rootfs comes from the puredarwin-test-rootfs package.
 # BRACKISH_TEST_USB names one host device by bus-port, such as 1-1.1. It adds the USB tests, which need that device.
 set -u
-B=$1 ROOTFS=$2 OUT=$3
+B=$1 ROOTFS=$(readlink -f "$2") OUT=$3
 export BRACKISH_DAEMON_DIR=${4:-$(mktemp -d)}
 tests="hello_a64 hello_jit_a64 hello_page_a64 hello_pac_a64 memobj_test memobj_stress kqueue_race notifytest
 ipcedge syscalledge taskports attrbulk sandbox_test sigaltnest hello_restart hello_spawn_session rwstress lockstress tsdstress hello_dyld
