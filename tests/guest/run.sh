@@ -70,6 +70,40 @@ if [ "$(nproc)" -ge 2 ] && "$B" start limits "$ROOTFS" --cpus 2 --memory 2G > "$
 else
 	echo "SKIP hello_limits ($(head -n 1 "$OUT/limits-start.log" 2> /dev/null))"
 fi
+# Volumes: a host directory, a read-only host directory and a named volume. A restart without -v mounts them again.
+vols=$(cd "$OUT" && pwd)
+rm -rf "$vols/vol-rw" "$vols/vol-ro"
+mkdir -p "$vols/vol-rw" "$vols/vol-ro"
+echo seed > "$vols/vol-ro/seed"
+vrc=0
+vrun() {
+	"$B" exec volumes /usr/local/bin/hello_volumes /Volumes/rw /Volumes/ro /Volumes/named >> "$OUT/hello_volumes.out" 2>&1
+}
+: > "$OUT/hello_volumes.out"
+if "$B" start volumes "$ROOTFS" -v "$vols/vol-rw:/Volumes/rw" -v "$vols/vol-ro:/Volumes/ro:ro" -v named:/Volumes/named >> "$OUT/hello_volumes.out" 2>&1; then
+	sleep 10
+	vrun || vrc=1
+	[ -f "$vols/vol-rw/guest-file" ] || vrc=1
+	[ -e "$vols/vol-ro/denied" ] && vrc=1
+	"$B" volume ls 2>&1 | grep -qx named || vrc=1
+	"$B" volume rm named >> "$OUT/hello_volumes.out" 2>&1 && vrc=1
+	"$B" stop volumes > /dev/null 2>&1
+	rm -f "$vols/vol-rw/guest-file"
+	if "$B" start volumes "$ROOTFS" >> "$OUT/hello_volumes.out" 2>&1; then
+		sleep 10
+		vrun || vrc=1
+		[ -f "$vols/vol-rw/guest-file" ] || vrc=1
+	else
+		vrc=1
+	fi
+	"$B" stop volumes > /dev/null 2>&1
+	"$B" rm volumes > /dev/null 2>&1
+	"$B" volume rm named >> "$OUT/hello_volumes.out" 2>&1 || vrc=1
+else
+	vrc=1
+fi
+if [ $vrc -eq 0 ]; then echo "PASS hello_volumes"; else echo "FAIL hello_volumes"; fail=1; fi
+
 # root_escape needs a root whose /etc holds links that point at host files: the system tree with an /etc of its own
 esc=$OUT/escape-root
 rm -rf "$esc"

@@ -6,7 +6,7 @@ const brackish = @import("brackish");
 const JobChannel = @import("brackish").JobChannel;
 const cgroup_module = @import("palisade").linux.cgroup;
 
-const Command = enum { start, update, list, ps, stop, rm, exec, images, rmi, import, dmesg, desktop_input, build_root, usb };
+const Command = enum { start, update, list, ps, stop, rm, exec, images, rmi, import, dmesg, desktop_input, build_root, usb, mount, volume, volumes };
 const packet_capacity = linux.PATH_MAX + 128;
 
 const Instance = struct {
@@ -268,6 +268,140 @@ const Server = struct {
         try JobChannel.send(instance.jobs, text, &.{ client, client, client, client });
     }
 
+    /// Creates the volume folder when it is missing. A root daemon gives it to the caller.
+    fn ensureVolume(self: *const Server, name: []const u8, owner: Peer) !void {
+        const store = linux.mkdirat(self.folder, "volumes", 0o700);
+        if (linux.errno(store) != .SUCCESS and linux.errno(store) != .EXIST) return error.VolumeStoreUnavailable;
+        var path: [96]u8 = undefined;
+        const volume = std.fmt.bufPrintSentinel(&path, "volumes/{s}", .{name}, 0) catch return error.InvalidVolume;
+        const made = linux.mkdirat(self.folder, volume, 0o700);
+        if (linux.errno(made) == .EXIST) return;
+        if (linux.errno(made) != .SUCCESS) return error.VolumeStoreUnavailable;
+        if (linux.geteuid() == 0 and linux.errno(linux.fchownat(self.folder, volume, owner.uid, owner.gid, linux.AT.SYMLINK_NOFOLLOW)) != .SUCCESS) {
+            _ = linux.unlinkat(self.folder, volume, linux.AT.REMOVEDIR);
+            return error.VolumeStoreUnavailable;
+        }
+    }
+
+    fn openVolume(self: *const Server, name: []const u8, owner: Peer) !linux.fd_t {
+        if (!storage.validName(name)) return error.InvalidVolume;
+        try self.ensureVolume(name, owner);
+        var path: [96]u8 = undefined;
+        const volume = std.fmt.bufPrintSentinel(&path, "volumes/{s}", .{name}, 0) catch return error.InvalidVolume;
+        return checkedFd(linux.openat(self.folder, volume, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0));
+    }
+
+    /// Handles a mount request. The tracer of the instance answers on the client descriptor.
+    fn mountRequest(self: *Server, client: linux.fd_t) !void {
+        var packet: [JobChannel.max_payload]u8 = undefined;
+        const job = (try JobChannel.receive(client, &packet)) orelse return error.InvalidRequest;
+        defer job.deinit();
+        var fields = std.mem.splitScalar(u8, job.payload, 0);
+        if (!std.mem.eql(u8, fields.first(), "mount")) return error.InvalidRequest;
+        const instance_name = fields.next() orelse return error.InvalidRequest;
+        const destination = fields.next() orelse return error.InvalidRequest;
+        const mode = fields.next() orelse return error.InvalidRequest;
+        const source = fields.next() orelse return error.InvalidRequest;
+        if (fields.next() != null) return error.InvalidRequest;
+        if (!storage.validName(instance_name)) return error.InvalidInstance;
+        const instance = self.instances.getPtr(instance_name) orelse return error.InstanceNotFound;
+        var text: [packet_capacity * 2]u8 = undefined;
+        const joined = std.fmt.bufPrint(&text, "{s}:{s}:{s}", .{ source, destination, mode }) catch return error.InvalidVolume;
+        const spec = brackish.VolumeSpec.parse(joined) catch return error.InvalidVolume;
+        var named: ?linux.fd_t = null;
+        defer if (named) |fd| {
+            _ = linux.close(fd);
+        };
+        const source_fd = if (spec.isPath()) job.descriptors[0] else blk: {
+            const peer = peerCredentials(client) orelse return error.DaemonAccessDenied;
+            named = try self.openVolume(spec.source, peer);
+            break :blk named.?;
+        };
+        try requireCallerAccess(client, source_fd, std.mem.eql(u8, mode, "ro"));
+        var line: [packet_capacity * 2]u8 = undefined;
+        try saveVolume(instance.workspace.lock, spec.format(&line) catch return error.InvalidVolume);
+        var forwarded: [packet_capacity]u8 = undefined;
+        const message = std.fmt.bufPrint(&forwarded, "mount\x00{s}\x00{s}", .{ spec.destination, mode }) catch return error.InvalidVolume;
+        try JobChannel.send(instance.jobs, message, &.{ source_fd, client, client, client });
+    }
+
+    fn volumeRequest(self: *Server, client: linux.fd_t, subcommand: []const u8, name: ?[]const u8) !void {
+        if (std.mem.eql(u8, subcommand, "ls")) {
+            if (name != null) return error.InvalidRequest;
+            return self.listVolumes(client);
+        }
+        const volume = name orelse return error.InvalidRequest;
+        if (!storage.validName(volume)) return error.InvalidVolume;
+        if (std.mem.eql(u8, subcommand, "create")) {
+            const peer = peerCredentials(client) orelse return error.DaemonAccessDenied;
+            try self.ensureVolume(volume, peer);
+        } else if (std.mem.eql(u8, subcommand, "rm")) {
+            try self.removeVolume(volume, peerCredentials(client) orelse return error.DaemonAccessDenied);
+        } else return error.InvalidRequest;
+    }
+
+    fn listVolumes(self: *const Server, client: linux.fd_t) !void {
+        const io = self.init.io;
+        const store = std.Io.Dir.openDir(.{ .handle = self.folder }, io, "volumes", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer store.close(io);
+        var entries = store.iterate();
+        while (try entries.next(io)) |entry| {
+            if (entry.kind != .directory or !storage.validName(entry.name)) continue;
+            var line: [96]u8 = undefined;
+            try send(client, try std.fmt.bufPrint(&line, "L{s}\n", .{entry.name}));
+        }
+    }
+
+    fn removeVolume(self: *const Server, name: []const u8, caller: Peer) !void {
+        var instances = self.instances.valueIterator();
+        while (instances.next()) |instance| {
+            var saved: [saved_volumes_capacity]u8 = undefined;
+            var lines = std.mem.splitScalar(u8, try readSavedVolumes(instance.workspace.lock, &saved), '\n');
+            while (lines.next()) |line| {
+                const spec = brackish.VolumeSpec.parse(line) catch continue;
+                if (!spec.isPath() and std.mem.eql(u8, spec.source, name)) return error.VolumeInUse;
+            }
+        }
+        const io = self.init.io;
+        const store = std.Io.Dir.openDir(.{ .handle = self.folder }, io, "volumes", .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return error.VolumeNotFound,
+            else => return err,
+        };
+        defer store.close(io);
+        var path: [96]u8 = undefined;
+        const volume = std.fmt.bufPrintSentinel(&path, "{s}", .{name}, 0) catch return error.InvalidVolume;
+        var info: linux.Statx = undefined;
+        switch (linux.errno(linux.statx(store.handle, volume, linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true }, &info))) {
+            .SUCCESS => {},
+            .NOENT => return error.VolumeNotFound,
+            else => return error.VolumeStoreUnavailable,
+        }
+        // On a shared root daemon only the owner of a volume can remove it.
+        if (linux.geteuid() == 0 and caller.uid != 0 and info.uid != caller.uid) return error.VolumeAccessDenied;
+        try store.deleteTree(io, name);
+    }
+
+    /// Sends the volumes saved for an instance, one `L` line each.
+    fn sendSavedVolumes(self: *const Server, client: linux.fd_t, name: []const u8) !void {
+        if (!storage.validName(name)) return error.InvalidInstance;
+        var path: [linux.PATH_MAX]u8 = undefined;
+        const folder = try std.fmt.bufPrintSentinel(&path, "{s}/{s}", .{ self.named, name }, 0);
+        const opened = linux.openat(linux.AT.FDCWD, folder, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        if (linux.errno(opened) == .NOENT) return;
+        const directory = try checkedFd(opened);
+        defer _ = linux.close(directory);
+        var saved: [saved_volumes_capacity]u8 = undefined;
+        var lines = std.mem.splitScalar(u8, try readSavedVolumes(directory, &saved), '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            var reply: [packet_capacity * 2]u8 = undefined;
+            try send(client, try std.fmt.bufPrint(&reply, "L{s}\n", .{line}));
+        }
+    }
+
     fn printStopped(self: *const Server, client: linux.fd_t) !void {
         const io = self.init.io;
         const folder = try std.Io.Dir.openDirAbsolute(io, self.named, .{ .iterate = true, .follow_symlinks = false });
@@ -325,7 +459,12 @@ const Server = struct {
         const extra = fields.next();
         if (fields.next() != null or (extra != null and command != .usb and command != .start)) return error.InvalidRequest;
         switch (command) {
-            .exec => return error.InvalidRequest,
+            .exec, .mount => return error.InvalidRequest,
+            .volume => try self.volumeRequest(client, name orelse return error.InvalidRequest, root),
+            .volumes => {
+                if (root != null) return error.InvalidRequest;
+                try self.sendSavedVolumes(client, name orelse return error.InvalidRequest);
+            },
             .usb => return self.usbRequest(client, name orelse return error.InvalidRequest, root orelse return error.InvalidRequest, extra),
             .build_root => {
                 if (!sameOwner(client)) return error.NixBuilderAccessDenied;
@@ -444,6 +583,41 @@ const Server = struct {
         try send(client, "K");
     }
 };
+
+const saved_volumes_capacity = 16 * 1024;
+
+/// Reads the `volumes` file of an instance folder. A missing file is an empty list.
+fn readSavedVolumes(directory: linux.fd_t, buffer: *[saved_volumes_capacity]u8) ![]const u8 {
+    const opened = linux.openat(directory, "volumes", .{ .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (linux.errno(opened) == .NOENT) return buffer[0..0];
+    const fd = try checkedFd(opened);
+    defer _ = linux.close(fd);
+    var length: usize = 0;
+    while (length < buffer.len) {
+        const count = linux.read(fd, buffer[length..].ptr, buffer.len - length);
+        if (linux.errno(count) == .INTR) continue;
+        if (linux.errno(count) != .SUCCESS) return error.VolumeListUnavailable;
+        if (count == 0) return buffer[0..length];
+        length += count;
+    }
+    return error.VolumeListFull;
+}
+
+/// Appends a volume line to the `volumes` file of an instance folder unless it is there.
+fn saveVolume(directory: linux.fd_t, line: []const u8) !void {
+    var saved: [saved_volumes_capacity]u8 = undefined;
+    const current = try readSavedVolumes(directory, &saved);
+    var lines = std.mem.splitScalar(u8, current, '\n');
+    while (lines.next()) |existing| {
+        if (std.mem.eql(u8, existing, line)) return;
+    }
+    if (current.len + line.len + 1 > saved.len) return error.VolumeListFull;
+    const fd = try checkedFd(linux.openat(directory, "volumes", .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600));
+    defer _ = linux.close(fd);
+    var entry: [saved_volumes_capacity]u8 = undefined;
+    const text = std.fmt.bufPrint(&entry, "{s}\n", .{line}) catch return error.VolumeListFull;
+    if (linux.write(fd, text.ptr, text.len) != text.len) return error.VolumeListUnavailable;
+}
 
 fn sendConsole(io: std.Io, folder: std.Io.Dir, client: linux.fd_t, name: []const u8, header: bool) !void {
     const instance = try folder.openDir(io, name, .{ .follow_symlinks = false });
@@ -592,6 +766,8 @@ pub fn serve(init: std.process.Init) !void {
         if (linux.recvfrom(client, &first, 1, linux.MSG.PEEK, null, null) != 1) continue;
         const result = if (first[0] == 'e')
             server.exec(client)
+        else if (first[0] == 'm')
+            server.mountRequest(client)
         else blk: {
             const received = receive(client, &packet) catch continue;
             break :blk server.request(client, received);
@@ -633,12 +809,14 @@ pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8,
     } else given;
     const command = std.meta.stringToEnum(Command, command_args[0]) orelse return error.InvalidRequest;
     var usb_specs: std.ArrayList([:0]const u8) = .empty;
+    var volume_texts: std.ArrayList([:0]const u8) = .empty;
     var limits: brackish.Limits = .{};
     const usb_stripped = if (command == .start) try splitUsbOptions(init.arena.allocator(), command_args, &usb_specs) else command_args;
+    const volume_stripped = if (command == .start) try splitVolumeOptions(init.arena.allocator(), usb_stripped, &volume_texts) else usb_stripped;
     const args = if (command == .start or command == .update)
-        try brackish.Limits.split(init.arena.allocator(), usb_stripped, &limits)
+        try brackish.Limits.split(init.arena.allocator(), volume_stripped, &limits)
     else
-        usb_stripped;
+        volume_stripped;
     var started_name: [64]u8 = undefined;
     var started_len: usize = 0;
     const expected: usize = switch (command) {
@@ -650,13 +828,15 @@ pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8,
         .update => 2,
         .import => if (args.len == 3) 3 else 2,
         .exec => 0,
-        .desktop_input, .build_root => return error.InvalidRequest,
+        .desktop_input, .build_root, .mount, .volumes => return error.InvalidRequest,
+        .volume => if (args.len == 2 and std.mem.eql(u8, args[1], "ls")) 2 else 3,
         .usb => if (args.len == 3 and std.mem.eql(u8, args[1], "list")) 3 else 4,
     };
     if (command == .exec) {
         if (args.len < 2 or !storage.validName(args[1]) or (args.len >= 3 and !std.fs.path.isAbsolute(args[2]))) return error.InvalidRequest;
     } else if (args.len != expected and !(command == .start and args.len < 3)) return error.InvalidRequest;
     if (command == .update and limits.isEmpty()) return error.InvalidRequest;
+    const volume_lines = if (command == .start) try planVolumes(init, args, volume_texts.items) else &.{};
     const fd = try connectClient(init);
     defer _ = linux.close(fd);
     var terminal = if (command == .exec) try @import("exec_terminal.zig").open() else null;
@@ -730,8 +910,12 @@ pub fn runClientWithDisplay(init: std.process.Init, given: []const [:0]const u8,
             else => return error.InvalidDaemonResponse,
         }
     }
+    const name = if (args.len >= 2) args[1] else started_name[0..started_len];
+    for (volume_lines) |line| {
+        const code = try runMountRequest(init, name, brackish.VolumeSpec.parse(line) catch return error.InvalidVolume);
+        if (code != 0) return code;
+    }
     if (usb_specs.items.len != 0) {
-        const name = if (args.len >= 2) args[1] else started_name[0..started_len];
         for (usb_specs.items) |spec| {
             const code = try runUsbRequest(init, &.{ "usb", "attach", name, spec });
             if (code != 0) return code;
@@ -754,6 +938,89 @@ fn splitUsbOptions(allocator: std.mem.Allocator, args: []const [:0]const u8, spe
     return kept.items;
 }
 
+/// Takes the `-v <spec>` and `--volume <spec>` pairs out of a start command.
+fn splitVolumeOptions(allocator: std.mem.Allocator, args: []const [:0]const u8, specs: *std.ArrayList([:0]const u8)) ![]const [:0]const u8 {
+    var kept: std.ArrayList([:0]const u8) = .empty;
+    var index: usize = 0;
+    while (index < args.len) : (index += 1) {
+        if (std.mem.eql(u8, args[index], "-v") or std.mem.eql(u8, args[index], "--volume")) {
+            index += 1;
+            if (index == args.len) return error.InvalidRequest;
+            try specs.append(allocator, args[index]);
+        } else try kept.append(allocator, args[index]);
+    }
+    return kept.items;
+}
+
+/// The volume lines to mount after a start. Without `-v` an instance that was started before gets its saved volumes.
+fn planVolumes(init: std.process.Init, args: []const [:0]const u8, texts: []const [:0]const u8) ![]const []const u8 {
+    const allocator = init.arena.allocator();
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (texts) |text| {
+        const spec = brackish.VolumeSpec.parse(text) catch return error.InvalidVolume;
+        var buffer: [JobChannel.max_payload]u8 = undefined;
+        try lines.append(allocator, try allocator.dupe(u8, spec.format(&buffer) catch return error.InvalidVolume));
+    }
+    if (args.len < 2) return lines.items;
+    const saved = try savedVolumes(init, args[1]);
+    var previous: std.ArrayList([]const u8) = .empty;
+    var parts = std.mem.splitScalar(u8, saved, '\n');
+    while (parts.next()) |line| {
+        if (line.len != 0) try previous.append(allocator, line);
+    }
+    if (lines.items.len == 0) return previous.items;
+    if (previous.items.len == 0) return lines.items;
+    if (previous.items.len != lines.items.len) return error.InstanceVolumesMismatch;
+    for (previous.items, lines.items) |old, new| {
+        if (!std.mem.eql(u8, old, new)) return error.InstanceVolumesMismatch;
+    }
+    return lines.items;
+}
+
+/// Asks the daemon for the volume lines saved for an instance.
+fn savedVolumes(init: std.process.Init, name: []const u8) ![]const u8 {
+    const fd = try connectClient(init);
+    defer _ = linux.close(fd);
+    var packet: [JobChannel.max_payload]u8 = undefined;
+    try send(fd, std.fmt.bufPrint(&packet, "volumes\x00{s}", .{name}) catch return error.RequestTooLarge);
+    var text: std.ArrayList(u8) = .empty;
+    while (true) {
+        const response = try receive(fd, &packet);
+        switch (response[0]) {
+            'L' => try text.appendSlice(init.arena.allocator(), response[1..]),
+            'K' => return text.items,
+            'E' => {
+                guest.writeDiagnostic(init.io, "brackish: {s}\n", .{response[1..]});
+                return error.VolumeListUnavailable;
+            },
+            else => return error.InvalidDaemonResponse,
+        }
+    }
+}
+
+/// Asks the daemon to mount one volume in a running instance. A host path goes over as a descriptor.
+fn runMountRequest(init: std.process.Init, instance: []const u8, spec: brackish.VolumeSpec) !u8 {
+    const fd = try connectClient(init);
+    defer _ = linux.close(fd);
+    var source = fd;
+    if (spec.isPath()) {
+        var path: [linux.PATH_MAX:0]u8 = undefined;
+        if (spec.source.len >= path.len) return error.InvalidVolume;
+        @memcpy(path[0..spec.source.len], spec.source);
+        path[spec.source.len] = 0;
+        source = try checkedFd(linux.openat(linux.AT.FDCWD, &path, .{ .PATH = true, .CLOEXEC = true }, 0));
+    }
+    defer if (source != fd) {
+        _ = linux.close(source);
+    };
+    var packet: [JobChannel.max_payload]u8 = undefined;
+    const text = std.fmt.bufPrint(&packet, "mount\x00{s}\x00{s}\x00{s}\x00{s}", .{
+        instance, spec.destination, if (spec.read_only) "ro" else "rw", spec.source,
+    }) catch return error.RequestTooLarge;
+    try JobChannel.send(fd, text, &.{source});
+    return awaitStatus(init, fd);
+}
+
 fn runUsbRequest(init: std.process.Init, fields: []const []const u8) !u8 {
     const fd = try connectClient(init);
     defer _ = linux.close(fd);
@@ -769,6 +1036,12 @@ fn runUsbRequest(init: std.process.Init, fields: []const []const u8) !u8 {
         length += field.len;
     }
     try send(fd, packet[0..length]);
+    return awaitStatus(init, fd);
+}
+
+/// Prints the lines of a reply and returns the exit code that its last packet gives.
+fn awaitStatus(init: std.process.Init, fd: linux.fd_t) !u8 {
+    var packet: [JobChannel.max_payload]u8 = undefined;
     while (true) {
         const response = try receive(fd, &packet);
         switch (response[0]) {
@@ -1036,6 +1309,36 @@ fn peerCredentials(fd: linux.fd_t) ?Peer {
     if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&peer), &size)) != .SUCCESS or
         size != @sizeOf(Peer)) return null;
     return peer;
+}
+
+/// A root daemon mounts as root, so it checks the volume source with the caller's
+/// IDs and groups first. The checked IDs apply to this thread only.
+fn requireCallerAccess(client: linux.fd_t, source: linux.fd_t, read_only: bool) !void {
+    if (linux.geteuid() != 0) return;
+    const peer = peerCredentials(client) orelse return error.DaemonAccessDenied;
+    if (peer.uid == 0) return;
+    var groups: [256]linux.gid_t = undefined;
+    var size: linux.socklen_t = @sizeOf(@TypeOf(groups));
+    if (linux.errno(linux.getsockopt(client, linux.SOL.SOCKET, linux.SO.PEERGROUPS, std.mem.sliceAsBytes(&groups).ptr, &size)) != .SUCCESS)
+        return error.DaemonAccessDenied;
+    var saved: [256]linux.gid_t = undefined;
+    const saved_count = linux.getgroups(saved.len, &saved);
+    if (linux.errno(saved_count) != .SUCCESS) return error.DaemonAccessDenied;
+    var info: linux.Statx = undefined;
+    if (linux.errno(linux.statx(source, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &info)) != .SUCCESS)
+        return error.VolumeSourceUnavailable;
+    const directory = info.mode & linux.S.IFMT == linux.S.IFDIR;
+    const mode: linux.mode_t = linux.R_OK | @as(linux.mode_t, if (directory) linux.X_OK else 0) |
+        @as(linux.mode_t, if (read_only) 0 else linux.W_OK);
+
+    if (linux.errno(linux.setgroups(size / @sizeOf(linux.gid_t), &groups)) != .SUCCESS) return error.DaemonAccessDenied;
+    defer _ = linux.setgroups(saved_count, &saved);
+    _ = linux.syscall1(.setfsgid, peer.gid);
+    defer _ = linux.syscall1(.setfsgid, 0);
+    _ = linux.syscall1(.setfsuid, peer.uid);
+    defer _ = linux.syscall1(.setfsuid, 0);
+    const access_flags = 0x200 | linux.AT.EMPTY_PATH; // AT_EACCESS uses the fs IDs set above.
+    if (linux.errno(linux.faccessat(source, "", mode, access_flags)) != .SUCCESS) return error.VolumeAccessDenied;
 }
 
 fn peerIsUid(fd: linux.fd_t, uid: linux.uid_t) bool {

@@ -19,6 +19,7 @@ const trace_guest_memory = @import("guest_memory.zig");
 const trace_paths = @import("paths.zig");
 const trace_sockets = @import("sockets.zig");
 const trace_usb = @import("usb.zig");
+const volume_mount = @import("volume_mount.zig");
 const X11 = @import("../X11.zig");
 const Account = @import("../Account.zig");
 
@@ -1275,6 +1276,11 @@ pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, 
     if (std.mem.startsWith(u8, job.payload, "usb\x00") and job.files().len >= 4) {
         defer job.deinit();
         usbJob(job, usb);
+        return true;
+    }
+    if (std.mem.startsWith(u8, job.payload, volume_mount.prefix) and job.files().len >= 4) {
+        defer job.deinit();
+        volume_mount.handle(job, root);
         return true;
     }
     if (job.files().len != 4 and job.files().len != 5 and job.files().len != 7 and job.files().len != 11) {

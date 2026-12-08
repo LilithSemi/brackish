@@ -13,6 +13,7 @@ pub const X11 = @import("brackish/X11.zig");
 pub const Usb = @import("brackish/Usb.zig");
 pub const Limits = @import("brackish/Limits.zig");
 pub const Cgroup = @import("brackish/Cgroup.zig");
+pub const VolumeSpec = @import("brackish/VolumeSpec.zig");
 pub const exec_argv0 = @import("brackish/startup.zig").exec_argv0;
 pub const restoreExecTrace = @import("brackish/ExecHandoff.zig").restore;
 pub const enableTimestampCounter = @import("brackish/commpage.zig").enableTimestampCounter;
@@ -25,6 +26,7 @@ test {
     _ = Usb;
     _ = Limits;
     _ = Cgroup;
+    _ = VolumeSpec;
     _ = @import("brackish/tests.zig");
     _ = @import("brackish/ArmSha256.zig");
     _ = @import("brackish/Account.zig");
@@ -46,6 +48,7 @@ test {
     _ = @import("brackish/trace/paths.zig");
     _ = @import("brackish/trace/processes.zig");
     _ = @import("brackish/trace/usb.zig");
+    _ = @import("brackish/trace/volume_mount.zig");
     _ = @import("brackish/trace/sockets.zig");
     _ = @import("brackish/filesystem.zig");
     _ = @import("brackish/GuestPages.zig");

@@ -32,13 +32,7 @@ fn baseParent(init: std.process.Init) ![]const u8 {
     return userDirectory(init, "XDG_DATA_HOME", ".local/share");
 }
 
-pub fn validName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 64) return false;
-    for (name) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return false;
-    }
-    return true;
-}
+pub const validName = @import("brackish").VolumeSpec.validName;
 
 pub fn imageDirectory(init: std.process.Init) ![]const u8 {
     return std.fs.path.join(init.arena.allocator(), &.{ try baseParent(init), "images" });
