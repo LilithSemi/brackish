@@ -250,7 +250,8 @@ fn prepareSecurityDirectory(lower: [:0]const u8, upper: [:0]const u8) !void {
 const launch_overrides_directory = "/var/db/launchd/com.apple.launchd";
 const launch_overrides = "overrides.plist";
 // The desktop session starts with a desktop job. diskarbitrationd exits at once for a guest user, and a lookup
-// of its service would wait for it for ever.
+// of its service would wait for it for ever. sshd cannot make host keys as a guest user, and launchd starts it
+// again each time it exits.
 const launch_overrides_contents =
     \\<?xml version="1.0" encoding="UTF-8"?>
     \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -262,6 +263,11 @@ const launch_overrides_contents =
     \\    <true/>
     \\  </dict>
     \\  <key>com.apple.diskarbitrationd</key>
+    \\  <dict>
+    \\    <key>Disabled</key>
+    \\    <true/>
+    \\  </dict>
+    \\  <key>org.puredarwin.sshd</key>
     \\  <dict>
     \\    <key>Disabled</key>
     \\    <true/>
