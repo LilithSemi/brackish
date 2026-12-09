@@ -9,12 +9,12 @@
             .hash = "dbus-0.1.0-8F4MwMFwBAAaaz9m1Wqw7wR7EG9CDLAmHonix5BQXJvF",
         },
         .prism = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/prism#a08acd59f9c3e31969942fa6d617d69db4312a44",
-            .hash = "prism-0.1.0-PSE12EL1OwDKZ-4_gWmGlFwdG4EET44tdNYgvMGiTBQ2",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/prism#8ee32521534e2ba41b98e2bab608a7df25a10abf",
+            .hash = "prism-0.1.0-PSE12Ox6PACv-72qM-2soyXZmzOdICTnmu0dHaEf4WLA",
         },
         .lattice = .{
-            .url = "git+https://git.lilithsemi.com/LilithSemi/lattice#c361b2519124cfccd520000da8178a4e74ff4615",
-            .hash = "lattice-0.1.0-TdtxHBhtCwAjgvx_Yt3hYA_RI4hMz6qAG4rMhRpBU0Dc",
+            .url = "git+https://git.lilithsemi.com/LilithSemi/lattice#898ff34133d6b9de43b8d36abc52b87303f7771f",
+            .hash = "lattice-0.1.0-TdtxHHJ7CwCU8P32FIYPd-GFuB0RuF-_E4yItVT8bfv5",
         },
         .chorus = .{
             .url = "git+https://git.lilithsemi.com/LilithSemi/chorus#c3a5035f016539b0a1e6c1c7eb7a53e05425ad70",
