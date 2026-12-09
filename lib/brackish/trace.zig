@@ -20,6 +20,7 @@ const mdnsd_service = "com.apple.mDNSResponder";
 /// mdnsd has no Mach service. It is ready when its socket exists.
 const mdnsd_socket = "var/run/mDNSResponder";
 const SecretService = @import("SecretService.zig");
+const darwin_errno = @import("darwin_errno.zig");
 pub const host_keychain_endpoint: mach.Endpoint = .{ .task = 0, .name = 1 };
 // Outside the Linux syscall table. Only the tracer selects this number.
 const arm_argument_stop = 8192;
@@ -376,44 +377,7 @@ pub fn syscallError(err: linux.E) isize {
 }
 
 pub fn darwinErrno(err: linux.E) usize {
-    return switch (err) {
-        .SUCCESS => 0,
-        .NOSYS => 78,
-        .AGAIN => 35,
-        .DOM => 33,
-        .RANGE => 34,
-        .IDRM => 90,
-        .EXIST => 17,
-        .TIMEDOUT => 60,
-        .LOOP => 62,
-        .NAMETOOLONG => 63,
-        .STALE => 70,
-        .NOTEMPTY => 66,
-        .OVERFLOW => 84,
-        .NOTSOCK => 38,
-        .DESTADDRREQ => 39,
-        .MSGSIZE => 40,
-        .PROTOTYPE => 41,
-        .NOPROTOOPT => 42,
-        .PROTONOSUPPORT => 43,
-        .AFNOSUPPORT => 47,
-        .ADDRINUSE => 48,
-        .ADDRNOTAVAIL => 49,
-        .NETDOWN => 50,
-        .NETUNREACH => 51,
-        .CONNRESET => 54,
-        .ISCONN => 56,
-        .NOTCONN => 57,
-        .CONNREFUSED => 61,
-        .HOSTDOWN => 64,
-        .HOSTUNREACH => 65,
-        .ALREADY => 37,
-        .INPROGRESS => 36,
-        .OPNOTSUPP => 102,
-        .NODATA => 93, // ENOATTR
-        .INTR, .BADF, .FAULT, .INVAL, .PIPE, .IO, .NOMEM, .ACCES, .NOENT, .NOTDIR, .ISDIR, .PERM, .MFILE, .NFILE, .NOTTY, .CHILD, .SRCH, .BUSY, .ROFS, .NOSPC, .XDEV, .SPIPE, .FBIG, .NXIO, .@"2BIG" => @backingInt(err),
-        else => 5, // Darwin EIO for errors outside the bootstrap ABI.
-    };
+    return darwin_errno.fromLinux(@intCast(@backingInt(err)));
 }
 
 test "Darwin socket errors preserve network reachability failures" {
