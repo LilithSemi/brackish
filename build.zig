@@ -45,6 +45,39 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("wayland_protocol", lattice_module.import_table.get("wayland_protocol").?);
     b.installArtifact(exe);
 
+    const reexport_tool = b.addExecutable(.{
+        .name = "brackish-reexport",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/reexport.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    if (target.result.cpu.arch == .aarch64) {
+        const shim = b.addLibrary(.{
+            .name = "system_kernel",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("shim/libsystem_kernel.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos }),
+                .optimize = .ReleaseSmall,
+            }),
+        });
+        shim.root_module.addObjectFile(b.path("shim/original.tbd"));
+        shim.install_name = "/usr/lib/system/libsystem_kernel.dylib";
+        const run_reexport = b.addRunArtifact(reexport_tool);
+        run_reexport.addArtifactArg(shim);
+        run_reexport.addArg("/System/Library/Brackish/Original/usr/lib/system/libsystem_kernel.dylib");
+        const wrapped = run_reexport.addOutputFileArg("libsystem_kernel.dylib");
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(wrapped, .lib, "brackish/aarch64/usr/lib/system/libsystem_kernel.dylib").step);
+    }
+
     const unit_tests = b.addTest(.{ .root_module = runtime });
-    b.step("test", "Test Mach-O loading and Darwin process startup").dependOn(&b.addRunArtifact(unit_tests).step);
+    const reexport_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/reexport.zig"),
+        .target = b.graph.host,
+    }) });
+    const test_step = b.step("test", "Test Mach-O loading and Darwin process startup");
+    test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    test_step.dependOn(&b.addRunArtifact(reexport_tests).step);
 }
