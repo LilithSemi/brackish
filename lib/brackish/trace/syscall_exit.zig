@@ -75,6 +75,7 @@ const setArguments = trace.setArguments;
 const syscallArguments = trace.syscallArguments;
 const syscallError = trace.syscallError;
 const translateLibraryMapping = trace.translateLibraryMapping;
+const library_patches = trace.library_patches;
 const workloopWaitArguments = trace.workloopWaitArguments;
 const workqueueStackArguments = trace.workqueueStackArguments;
 const workqueue_event_capacity = trace.workqueue_event_capacity;
@@ -671,7 +672,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
     }
     if (state.restore_args) |args| {
         if (state.translate_mapping and linux.errno(@as(usize, @bitCast(result))) == .SUCCESS)
-            try translateLibraryMapping(stopped_pid, @bitCast(result), args[1]);
+            try translateLibraryMapping(stopped_pid, @bitCast(result), args[1], library_patches.identify(stopped_pid, args[4], args[5], args[1]), ctx.patch_cache, allocator);
         setArguments(regs, args);
         if (state.memory_call) |mapping| {
             state.memory_call = null;

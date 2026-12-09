@@ -54,6 +54,7 @@ test {
     _ = @import("brackish/GuestPages.zig");
     _ = @import("brackish/macho.zig");
     _ = @import("brackish/trace/pages.zig");
+    _ = @import("brackish/trace/library_patches.zig");
     _ = @import("brackish/commpage.zig");
     _ = JobChannel;
     _ = @import("brackish/sandbox_profile.zig");

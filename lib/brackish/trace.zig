@@ -52,6 +52,7 @@ const trace_mach_traps = @import("trace/mach_traps.zig");
 const trace_mach = @import("trace/mach.zig");
 const trace_foreign_task = @import("trace/foreign_task.zig");
 const trace_pages = @import("trace/pages.zig");
+pub const library_patches = @import("trace/library_patches.zig");
 const GuestPages = @import("GuestPages.zig");
 const trace_paths = @import("trace/paths.zig");
 const trace_processes = @import("trace/processes.zig");
@@ -1342,6 +1343,7 @@ const GuestBootstrap = struct {
 /// The run() state that the syscall handlers use at one syscall stop.
 pub const SyscallContext = struct {
     inotify_pool: *trace_events.InotifyPool,
+    patch_cache: *library_patches.Cache,
     state: *TraceState,
     task_state: *TraceState,
     stopped_pid: linux.pid_t,
@@ -1530,6 +1532,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var kernel_identity: GuestKernelIdentity = .{};
     const allocator = std.heap.page_allocator;
     defer named_semaphores.entries.deinit(allocator);
+    var patch_cache: library_patches.Cache = .{};
+    defer patch_cache.deinit(allocator);
     var keychain_job: KeychainJob = .{};
     var usb_host: trace_usb.Host = .{};
     defer usb_host.deinit();
@@ -2474,6 +2478,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         };
         const syscall_context: SyscallContext = .{
             .inotify_pool = &inotify_pool,
+            .patch_cache = &patch_cache,
             .state = state,
             .task_state = task_state,
             .stopped_pid = stopped_pid,
@@ -3247,7 +3252,14 @@ pub fn pageAllocation(pid: linux.pid_t, table: *?GuestPages, anywhere: bool, ori
     return trace_pages.planAllocation(pid, table, start, end - start, protection, overwrite);
 }
 
-pub fn translateLibraryMapping(pid: linux.pid_t, address: usize, length: usize) !void {
+/// A library mapping of `file` gets the patches of the first mapping of the same file.
+pub fn translateLibraryMapping(pid: linux.pid_t, address: usize, length: usize, file: ?library_patches.Key, cache: *library_patches.Cache, cache_allocator: std.mem.Allocator) !void {
+    if (file) |key| {
+        if (cache.get(key)) |patches| {
+            for (patches) |patch| try patchGuestInstruction(pid, address + patch.offset, patch.instruction);
+            return;
+        }
+    }
     const macho = std.macho;
     var header_bytes: [@sizeOf(macho.mach_header_64)]u8 = undefined;
     if (length < header_bytes.len) return;
@@ -3260,6 +3272,8 @@ pub fn translateLibraryMapping(pid: linux.pid_t, address: usize, length: usize) 
     defer allocator.free(table);
     if (table.len != 0 and !readGuest(pid, address + header_bytes.len, table)) return error.GuestMappingUnreadable;
 
+    var found: std.ArrayList(library_patches.Patch) = .empty;
+    defer found.deinit(cache_allocator);
     var commands: []const u8 = table;
     for (0..header.ncmds) |_| {
         if (commands.len < @sizeOf(macho.load_command)) return error.InvalidGuestLibrary;
@@ -3282,29 +3296,39 @@ pub fn translateLibraryMapping(pid: linux.pid_t, address: usize, length: usize) 
             const end = @as(usize, section.offset) + @min(section.size, length - section.offset);
             if (start >= end) continue;
             const size = std.mem.alignBackward(usize, end - start, 4);
-            try patchGuestTsd(pid, address + start, size);
+            try patchGuestTsd(pid, address, start, size, &found, cache_allocator);
         }
+    }
+    if (file) |key| {
+        const patches = try found.toOwnedSlice(cache_allocator);
+        errdefer cache_allocator.free(patches);
+        try cache.put(cache_allocator, key, patches);
     }
 }
 
-fn patchGuestTsd(pid: linux.pid_t, address: usize, length: usize) !void {
-    var buffer: [4096]u8 = undefined;
+fn patchGuestTsd(pid: linux.pid_t, base: usize, start: usize, length: usize, found: *std.ArrayList(library_patches.Patch), allocator: std.mem.Allocator) !void {
+    var buffer: [64 * 1024]u8 = undefined;
     var offset: usize = 0;
     while (offset < length) {
         const code = buffer[0..@min(buffer.len, length - offset)];
-        if (!readGuest(pid, address + offset, code)) return error.GuestMappingUnreadable;
+        if (!readGuest(pid, base + start + offset, code)) return error.GuestMappingUnreadable;
         var i: usize = 0;
         while (i < code.len) : (i += 4) {
             const replacement = loader.translatedArmInstruction(std.mem.readInt(u32, code[i..][0..4], .little)) orelse continue;
-            const target = address + offset + i;
-            const aligned = target & ~@as(usize, 7);
-            var word: [8]u8 = undefined;
-            if (!readGuest(pid, aligned, &word)) return error.GuestMappingUnreadable;
-            std.mem.writeInt(u32, word[(target & 7)..][0..4], replacement, .little);
-            try request(ptrace.POKETEXT, pid, aligned, std.mem.readInt(usize, &word, .little));
+            const relative = start + offset + i;
+            try patchGuestInstruction(pid, base + relative, replacement);
+            try found.append(allocator, .{ .offset = @intCast(relative), .instruction = replacement });
         }
         offset += code.len;
     }
+}
+
+fn patchGuestInstruction(pid: linux.pid_t, target: usize, replacement: u32) !void {
+    const aligned = target & ~@as(usize, 7);
+    var word: [8]u8 = undefined;
+    if (!readGuest(pid, aligned, &word)) return error.GuestMappingUnreadable;
+    std.mem.writeInt(u32, word[(target & 7)..][0..4], replacement, .little);
+    try request(ptrace.POKETEXT, pid, aligned, std.mem.readInt(usize, &word, .little));
 }
 
 const authenticated_mask: u64 = 0x0000ffffffffffff;
