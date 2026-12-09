@@ -1463,7 +1463,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     close_after_fork.* = null;
 
     const pid: linux.pid_t = @intCast(fork_result);
-    raiseTracerFileLimit();
+    raiseTracerFileLimit(pid);
     _ = linux.close(descriptor_channel[1]);
     descriptor_channel[1] = -1;
     _ = linux.close(gate[0]);
@@ -3000,13 +3000,18 @@ pub fn interruptThread(pid: linux.pid_t, state: *TraceState) void {
 /// tracer forks set it again before they exec.
 pub var guest_file_limit: ?linux.rlimit = null;
 
+/// launchd gives macOS processes this soft limit. Daemons such as sshd and
+/// dbus-daemon test each descriptor up to the soft limit when they start.
+const darwin_file_limit = 256;
+
 /// One tracer serves every process of a guest, and each kqueue file watch
-/// costs the tracer two descriptors. Raise the tracer's soft limit to its
-/// hard limit after the first guest has its own limit.
-fn raiseTracerFileLimit() void {
+/// costs the tracer two descriptors. Give the first guest its own limit, then
+/// raise the tracer's soft limit to its hard limit.
+fn raiseTracerFileLimit(guest: linux.pid_t) void {
     var limit: linux.rlimit = undefined;
     if (linux.errno(linux.prlimit(0, .NOFILE, null, &limit)) != .SUCCESS) return;
-    guest_file_limit = limit;
+    guest_file_limit = .{ .cur = @min(limit.cur, darwin_file_limit), .max = limit.max };
+    _ = linux.prlimit(guest, .NOFILE, &guest_file_limit.?, null);
     if (limit.cur >= limit.max) return;
     var raised = limit;
     raised.cur = limit.max;
