@@ -1630,45 +1630,52 @@ pub fn writeExecArguments(pid: linux.pid_t, root: linux.fd_t, session: linux.pid
     const encoded_policy = std.fmt.bufPrintSentinel(prefix[policy_offset..], "{d}", .{exec_policy_mask}, 0) catch return null;
     const argc_offset = policy_offset + encoded_policy.len + 1;
 
-    var pointers: [512]usize = undefined;
-    // Keep strings beyond the fixed-size argument vector.
-    const executable_at = scratch + prefix.len + @sizeOf(@TypeOf(pointers));
+    // Keep strings at the top so the argument vector can use the rest.
+    const strings_len = executable.len + cwd.len + named_mach.len + profile_wire.len + 4;
+    if (capacity < prefix.len + strings_len) return null;
+    const executable_at = scratch + capacity - strings_len;
     const cwd_at = executable_at + executable.len + 1;
     const named_mach_at = cwd_at + cwd.len + 1;
     const profile_at = named_mach_at + named_mach.len + 1;
-    if (profile_at - scratch + profile_wire.len + 1 > capacity) return null;
     if (!writeGuest(pid, executable_at, executable[0 .. executable.len + 1]) or
         !writeGuest(pid, cwd_at, cwd) or !writeGuest(pid, cwd_at + cwd.len, &.{0}) or
         !writeGuest(pid, named_mach_at, named_mach) or !writeGuest(pid, named_mach_at + named_mach.len, &.{0}) or
         !writeGuest(pid, profile_at, profile_wire) or !writeGuest(pid, profile_at + profile_wire.len, &.{0})) return null;
-    pointers[0..9].* = .{ scratch + marker_offset, scratch + root_offset, executable_at, scratch + session_offset, cwd_at, scratch + argc_offset, scratch + policy_offset, named_mach_at, profile_at };
-    const argc = appendExecVector(pid, argv, pointers[9 .. pointers.len - 2]) orelse return null;
+    const header: [9]usize = .{ scratch + marker_offset, scratch + root_offset, executable_at, scratch + session_offset, cwd_at, scratch + argc_offset, scratch + policy_offset, named_mach_at, profile_at };
+    const vector = scratch + prefix.len;
+    if (!writeGuest(pid, vector, std.mem.sliceAsBytes(&header))) return null;
+    const slots = (capacity - strings_len - prefix.len) / @sizeOf(usize);
+    if (slots < header.len + 2) return null;
+    var count: usize = header.len;
+    const argc = copyExecVector(pid, argv, vector, &count, slots - 2) orelse return null;
     _ = std.fmt.bufPrintSentinel(prefix[argc_offset..], "{d}", .{argc}, 0) catch return null;
     if (!writeGuest(pid, scratch, &prefix)) return null;
     // Pass guest environment strings as arguments to the loader. The Linux
     // execve environment stays empty, including during ELF initialization.
-    const env_count = appendExecVector(pid, envp, pointers[9 + argc .. pointers.len - 2]) orelse return null;
-    const count = 9 + argc + env_count;
-    pointers[count] = 0;
-    pointers[count + 1] = 0;
-    const args_bytes = std.mem.sliceAsBytes(pointers[0 .. count + 2]);
-    if (prefix.len + args_bytes.len > capacity) return null;
-    const vector = scratch + prefix.len;
-    if (!writeGuest(pid, vector, args_bytes)) return null;
+    _ = copyExecVector(pid, envp, vector, &count, slots - 2) orelse return null;
+    const terminators: [2]usize = .{ 0, 0 };
+    if (!writeGuest(pid, vector + count * @sizeOf(usize), std.mem.sliceAsBytes(&terminators))) return null;
     return .{ scratch, vector, vector + (count + 1) * @sizeOf(usize), 0, 0, 0 };
 }
 
-fn appendExecVector(pid: linux.pid_t, vector: usize, output: []usize) ?usize {
-    if (vector == 0) return 0;
-    for (0..output.len + 1) |index| {
-        var value: usize = undefined;
-        const address = std.math.add(usize, vector, index * @sizeOf(usize)) catch return null;
-        if (!readGuest(pid, address, std.mem.asBytes(&value))) return null;
-        if (value == 0) return index;
-        if (index == output.len) return null;
-        output[index] = value;
+/// Appends a null-terminated guest pointer vector at `destination[used..]` and returns its length.
+fn copyExecVector(pid: linux.pid_t, source: usize, destination: usize, used: *usize, limit: usize) ?usize {
+    if (source == 0) return 0;
+    var chunk: [512]usize = undefined;
+    var copied: usize = 0;
+    while (true) {
+        const address = std.math.add(usize, source, copied * @sizeOf(usize)) catch return null;
+        // Do not read past a page end. The vector can stop at the end of a mapping.
+        const page_left = (std.heap.pageSize() - address % std.heap.pageSize()) / @sizeOf(usize);
+        const length = @max(1, @min(chunk.len, page_left));
+        if (!readGuest(pid, address, std.mem.sliceAsBytes(chunk[0..length]))) return null;
+        const end = std.mem.indexOfScalar(usize, chunk[0..length], 0) orelse length;
+        if (used.* + end > limit) return null;
+        if (end != 0 and !writeGuest(pid, destination + used.* * @sizeOf(usize), std.mem.sliceAsBytes(chunk[0..end]))) return null;
+        used.* += end;
+        copied += end;
+        if (end < length) return copied;
     }
-    unreachable;
 }
 
 pub fn guestResourceLimit(pid: linux.pid_t, selector: usize, address: usize, set: bool) isize {

@@ -37,6 +37,7 @@ let
     "sigaltnest"
     "hello_restart"
     "hello_spawn_session"
+    "hello_exec_args"
     "rwstress"
     "lockstress"
     "tsdstress"

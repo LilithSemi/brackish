@@ -37,8 +37,8 @@ fn unmap(self: TraceMemory) void {
 }
 
 pub fn scratchSize() usize {
-    // Allow the same exec handoff on 4 KiB and 16 KiB hosts.
-    return @max(std.heap.pageSize() * 8, 128 * 1024);
+    // Hold the pointers of an exec at the guest argument limit on all host page sizes.
+    return @max(std.heap.pageSize() * 8, @import("process.zig").argument_limit * 2);
 }
 
 fn wakeSize(slots: usize) usize {
