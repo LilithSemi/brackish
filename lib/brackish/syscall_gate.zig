@@ -20,10 +20,10 @@ pub const gate_return: usize = gate_base + 4;
 pub const commpage_offset: usize = 0xff0;
 pub const descriptor_limit: usize = region_size * 8;
 
-/// read, write, pread64, pwrite64, lseek, futex, restart_syscall
+/// read, write, pread64, pwrite64, lseek, restart_syscall
 /// A timed futex wait that the tracer interrupts restarts through restart_syscall.
 /// It only continues the interrupted call of the same thread, so it adds no access.
-pub const allowed = [_]u32{ 63, 64, 67, 68, 62, 98, 128 };
+pub const allowed = [_]u32{ 63, 64, 67, 68, 62, 128 };
 
 const svc_zero: u32 = 0xd4000001;
 const ret: u32 = 0xd65f03c0;
@@ -70,37 +70,112 @@ pub fn markPlain(pid: linux.pid_t, fd: usize, plain: bool) void {
 pub const Instruction = extern struct { code: u16, yes: u8 = 0, no: u8 = 0, value: u32 };
 
 const load_word = 0x20;
+const jump_always = 0x05;
 const jump_equal = 0x15;
+const jump_at_least = 0x35;
 const return_constant = 0x06;
 const nr_offset = @offsetOf(linux.SECCOMP.data, "nr");
 const ip_offset = @offsetOf(linux.SECCOMP.data, "instruction_pointer");
+const args_offset = @offsetOf(linux.SECCOMP.data, "arg0");
 
-pub const filter_length = 10 + allowed.len;
+const sys_fcntl = 25;
+const sys_futex = 98;
+const sys_statx = 291;
+const at_empty_path = 0x1000;
+/// F_GETFD and F_GETFL. F_SETFD stays with the tracer, which keeps guarded descriptors.
+const fcntl_commands = [_]u32{ 1, 3 };
+/// FUTEX_WAIT_PRIVATE and FUTEX_WAKE_PRIVATE.
+const futex_operations = [_]u32{ 128, 129 };
+
+const dispatch_at = 5 + allowed.len;
+const statx_at = dispatch_at + 4;
+const statx_checks_at = statx_at + 4;
+const fcntl_at = statx_checks_at + 8;
+const futex_at = fcntl_at + 3 + fcntl_commands.len;
+const allow_at = futex_at + 3 + futex_operations.len;
+const base_at = allow_at + 1;
+
+pub const filter_length = base_at + 4;
+
+fn argument(index: usize, high: bool) u32 {
+    return @intCast(args_offset + index * 8 + @as(usize, @intFromBool(high)) * 4);
+}
+
+fn equal(at: usize, value: u32, yes: usize, no: usize) Instruction {
+    return .{ .code = jump_equal, .yes = @intCast(yes - at - 1), .no = @intCast(no - at - 1), .value = value };
+}
+
+fn atLeast(at: usize, value: u32, yes: usize, no: usize) Instruction {
+    return .{ .code = jump_at_least, .yes = @intCast(yes - at - 1), .no = @intCast(no - at - 1), .value = value };
+}
+
+/// Allow the call when argument 1 is one of `commands`, else leave it to the tracer.
+fn checkCommands(program: []Instruction, at: usize, comptime commands: []const u32) void {
+    program[at] = .{ .code = load_word, .value = argument(1, true) };
+    program[at + 1] = equal(at + 1, 0, at + 2, base_at);
+    program[at + 2] = .{ .code = load_word, .value = argument(1, false) };
+    for (commands, 0..) |command, index| {
+        const next = at + 3 + index;
+        program[next] = equal(next, command, allow_at, if (index == commands.len - 1) base_at else next + 1);
+    }
+}
 
 /// The filter allows `allowed` at the gate and stops every other syscall.
+/// statx at the gate takes a descriptor from 0 to INT_MAX, a null path and AT_EMPTY_PATH.
+/// fcntl at the gate takes the commands in `fcntl_commands`.
+/// futex at the gate takes the operations in `futex_operations`.
 /// `notify_number` is the one syscall that the notification filter decides.
 pub fn filter(comptime notify_number: u32) [filter_length]Instruction {
-    const base = 6 + allowed.len; // the program for calls outside the gate
     var program: [filter_length]Instruction = undefined;
     program[0] = .{ .code = load_word, .value = ip_offset };
-    program[1] = .{ .code = jump_equal, .no = @intCast(base - 2), .value = @truncate(gate_return) };
+    program[1] = equal(1, @truncate(gate_return), 2, base_at);
     program[2] = .{ .code = load_word, .value = ip_offset + 4 };
-    program[3] = .{ .code = jump_equal, .no = @intCast(base - 4), .value = @truncate(gate_return >> 32) };
+    program[3] = equal(3, @truncate(gate_return >> 32), 4, base_at);
     program[4] = .{ .code = load_word, .value = nr_offset };
-    for (allowed, 0..) |number, index|
-        program[5 + index] = .{ .code = jump_equal, .yes = @intCast(allowed.len - index - 1), .no = if (index == allowed.len - 1) 1 else 0, .value = number };
-    program[5 + allowed.len] = .{ .code = return_constant, .value = linux.SECCOMP.RET.ALLOW };
-    program[base] = .{ .code = load_word, .value = nr_offset };
-    program[base + 1] = .{ .code = jump_equal, .no = 1, .value = notify_number };
-    program[base + 2] = .{ .code = return_constant, .value = linux.SECCOMP.RET.ALLOW };
-    program[base + 3] = .{ .code = return_constant, .value = linux.SECCOMP.RET.TRACE };
+    for (allowed, 0..) |number, index| program[5 + index] = equal(5 + index, number, allow_at, 6 + index);
+    program[dispatch_at] = equal(dispatch_at, sys_statx, statx_at, dispatch_at + 1);
+    program[dispatch_at + 1] = equal(dispatch_at + 1, sys_fcntl, fcntl_at, dispatch_at + 2);
+    program[dispatch_at + 2] = equal(dispatch_at + 2, sys_futex, futex_at, dispatch_at + 3);
+    program[dispatch_at + 3] = .{ .code = jump_always, .value = @intCast(base_at - dispatch_at - 4) };
+    program[statx_at] = .{ .code = load_word, .value = argument(0, true) };
+    program[statx_at + 1] = equal(statx_at + 1, 0, statx_at + 2, base_at);
+    program[statx_at + 2] = .{ .code = load_word, .value = argument(0, false) };
+    program[statx_at + 3] = atLeast(statx_at + 3, 0x80000000, base_at, statx_checks_at);
+    const statx_checks = [_]struct { index: usize, high: bool, value: u32 }{
+        .{ .index = 1, .high = false, .value = 0 },
+        .{ .index = 1, .high = true, .value = 0 },
+        .{ .index = 2, .high = false, .value = at_empty_path },
+        .{ .index = 2, .high = true, .value = 0 },
+    };
+    for (statx_checks, 0..) |check, step| {
+        const at = statx_checks_at + step * 2;
+        program[at] = .{ .code = load_word, .value = argument(check.index, check.high) };
+        program[at + 1] = equal(at + 1, check.value, if (step == statx_checks.len - 1) allow_at else at + 2, base_at);
+    }
+    checkCommands(&program, fcntl_at, &fcntl_commands);
+    checkCommands(&program, futex_at, &futex_operations);
+    program[allow_at] = .{ .code = return_constant, .value = linux.SECCOMP.RET.ALLOW };
+    program[base_at] = .{ .code = load_word, .value = nr_offset };
+    program[base_at + 1] = .{ .code = jump_equal, .no = 1, .value = notify_number };
+    program[base_at + 2] = .{ .code = return_constant, .value = linux.SECCOMP.RET.ALLOW };
+    program[base_at + 3] = .{ .code = return_constant, .value = linux.SECCOMP.RET.TRACE };
     return program;
 }
 
 fn run(program: []const Instruction, number: u32, pc: u64) u32 {
+    return runWith(program, number, pc, .{ 0, 0, 0, 0, 0, 0 });
+}
+
+fn runWith(program: []const Instruction, number: u32, pc: u64, arguments: [6]u64) u32 {
     var data: linux.SECCOMP.data = std.mem.zeroes(linux.SECCOMP.data);
     data.nr = @intCast(number);
     data.instruction_pointer = pc;
+    data.arg0 = arguments[0];
+    data.arg1 = arguments[1];
+    data.arg2 = arguments[2];
+    data.arg3 = arguments[3];
+    data.arg4 = arguments[4];
+    data.arg5 = arguments[5];
     const bytes = std.mem.asBytes(&data);
     var accumulator: u32 = 0;
     var index: usize = 0;
@@ -109,7 +184,9 @@ fn run(program: []const Instruction, number: u32, pc: u64) u32 {
         index += 1;
         switch (instruction.code) {
             load_word => accumulator = std.mem.readInt(u32, bytes[instruction.value..][0..4], .little),
+            jump_always => index += instruction.value,
             jump_equal => index += if (accumulator == instruction.value) instruction.yes else instruction.no,
+            jump_at_least => index += if (accumulator >= instruction.value) instruction.yes else instruction.no,
             return_constant => return instruction.value,
             else => unreachable,
         }
@@ -129,4 +206,58 @@ test "the filter allows only the listed calls at the gate" {
     try std.testing.expectEqual(trace, run(&program, 63, gate_base));
     try std.testing.expectEqual(allow, run(&program, 8193, 0x1000));
     try std.testing.expectEqual(allow, run(&program, 8193, gate_return));
+}
+
+test "statx at the gate takes only a descriptor with an empty path" {
+    const program = filter(8193);
+    const allow = linux.SECCOMP.RET.ALLOW;
+    const trace = linux.SECCOMP.RET.TRACE;
+    const empty: [6]u64 = .{ 5, 0, at_empty_path, 0xfff, 0x1000, 0 };
+    try std.testing.expectEqual(allow, runWith(&program, sys_statx, gate_return, empty));
+    var path = empty;
+    path[1] = 0x1000;
+    try std.testing.expectEqual(trace, runWith(&program, sys_statx, gate_return, path));
+    path[1] = 1 << 32;
+    try std.testing.expectEqual(trace, runWith(&program, sys_statx, gate_return, path));
+    var flags = empty;
+    flags[2] = 0;
+    try std.testing.expectEqual(trace, runWith(&program, sys_statx, gate_return, flags));
+    flags[2] = at_empty_path | 0x100; // AT_SYMLINK_NOFOLLOW
+    try std.testing.expectEqual(trace, runWith(&program, sys_statx, gate_return, flags));
+    flags[2] = at_empty_path | (1 << 32);
+    try std.testing.expectEqual(trace, runWith(&program, sys_statx, gate_return, flags));
+    try std.testing.expectEqual(trace, runWith(&program, sys_statx, 0x1000, empty));
+    var cwd = empty;
+    cwd[0] = @as(u64, @bitCast(@as(i64, -100)));
+    try std.testing.expectEqual(trace, runWith(&program, sys_statx, gate_return, cwd));
+    cwd[0] = 0xffffff9c;
+    try std.testing.expectEqual(trace, runWith(&program, sys_statx, gate_return, cwd));
+    cwd[0] = 5 | (1 << 32);
+    try std.testing.expectEqual(trace, runWith(&program, sys_statx, gate_return, cwd));
+    cwd[0] = 0x7fffffff;
+    try std.testing.expectEqual(allow, runWith(&program, sys_statx, gate_return, cwd));
+}
+
+test "fcntl at the gate takes only the descriptor flag reads" {
+    const program = filter(8193);
+    const allow = linux.SECCOMP.RET.ALLOW;
+    const trace = linux.SECCOMP.RET.TRACE;
+    for ([_]u64{ 1, 3 }) |command|
+        try std.testing.expectEqual(allow, runWith(&program, sys_fcntl, gate_return, .{ 5, command, 0, 0, 0, 0 }));
+    // F_DUPFD, F_SETFD, F_SETFL, locks and F_DUPFD_CLOEXEC
+    for ([_]u64{ 0, 2, 4, 5, 6, 7, 12, 0x400, 1 << 32 | 1, 1 << 32 | 3 })
+        |command| try std.testing.expectEqual(trace, runWith(&program, sys_fcntl, gate_return, .{ 5, command, 0, 0, 0, 0 }));
+    try std.testing.expectEqual(trace, runWith(&program, sys_fcntl, 0x1000, .{ 5, 1, 0, 0, 0, 0 }));
+}
+
+test "futex at the gate takes only the private wait and wake" {
+    const program = filter(8193);
+    const allow = linux.SECCOMP.RET.ALLOW;
+    const trace = linux.SECCOMP.RET.TRACE;
+    for ([_]u64{ 128, 129 }) |operation|
+        try std.testing.expectEqual(allow, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
+    // FUTEX_WAIT, FUTEX_WAKE, FUTEX_REQUEUE, FUTEX_LOCK_PI, the shared forms and a wide operation
+    for ([_]u64{ 0, 1, 3, 6, 130, 1 << 32 | 128, 1 << 32 | 129 })
+        |operation| try std.testing.expectEqual(trace, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
+    try std.testing.expectEqual(trace, runWith(&program, sys_futex, 0x1000, .{ 0x1000, 128, 0, 0, 0, 0 }));
 }

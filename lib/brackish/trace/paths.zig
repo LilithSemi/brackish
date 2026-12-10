@@ -3,6 +3,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const filesystem = @import("../filesystem.zig");
+const darwin_stat = @import("../darwin_stat.zig");
 const guest_process = @import("../process.zig");
 const terminal = @import("../terminal.zig");
 const sysctl = @import("../sysctl.zig");
@@ -1113,14 +1114,7 @@ pub fn guestStatfs(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, input: u
 }
 
 pub fn darwinFileFlags(result: isize) isize {
-    const flags: linux.O = @bitCast(@as(u32, @intCast(result)));
-    return @as(isize, @backingInt(flags.ACCMODE)) |
-        (if (flags.NONBLOCK) @as(isize, 0x4) else 0) |
-        (if (flags.APPEND) @as(isize, 0x8) else 0) |
-        (if (flags.ASYNC) @as(isize, 0x40) else 0) |
-        (if (flags.SYNC) @as(isize, 0x80) else if (flags.DSYNC) @as(isize, 0x400000) else 0) |
-        (if (flags.NOFOLLOW) @as(isize, 0x100) else 0) |
-        (if (flags.DIRECTORY) @as(isize, 0x100000) else 0);
+    return darwin_stat.fileFlags(@bitCast(@as(u32, @intCast(result))));
 }
 
 pub fn guestOpenFlags(flags: u32) ?linux.O {

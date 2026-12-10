@@ -3,8 +3,10 @@
 
 const gate = @import("syscall_gate");
 const darwin_errno = @import("darwin_errno");
+const darwin_stat = @import("darwin_stat");
+const linux = @import("std").os.linux;
 
-export const brackish_shim_version: u32 = 3;
+export const brackish_shim_version: u32 = 4;
 
 const commpage_end: usize = 0x0000000fffffc000;
 const int_max: usize = 0x7fffffff;
@@ -25,6 +27,10 @@ fn plain(fd: c_int) bool {
 }
 
 fn linuxCall(number: usize, a: usize, b: usize, c: usize, d: usize) isize {
+    return linuxCall5(number, a, b, c, d, 0);
+}
+
+fn linuxCall5(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize) isize {
     var second: usize = undefined;
     return asm volatile ("blr %[gate]"
         : [ret] "={x0}" (-> isize),
@@ -35,6 +41,7 @@ fn linuxCall(number: usize, a: usize, b: usize, c: usize, d: usize) isize {
           [b] "{x1}" (b),
           [c] "{x2}" (c),
           [d] "{x3}" (d),
+          [e] "{x4}" (e),
         : .{ .x30 = true, .memory = true });
 }
 
@@ -166,4 +173,64 @@ export fn __ulock_wake(operation: u32, address: usize, value: u64) c_int {
     if (result > 0) return 0;
     if (result == 0) return @intCast(ulockResult(operation, -2));
     return @intCast(ulockResult(operation, result));
+}
+
+/// Linux before 6.11 refuses a null path in statx with EFAULT.
+const linux_efault: isize = 14;
+
+/// The caller passes the output buffer of a Darwin `struct stat`.
+fn fstatCall(fd: c_int, out: *darwin_stat.Stat64) c_int {
+    if (gateReady() and plain(fd)) {
+        var info: linux.Statx = undefined;
+        const result = linuxCall5(291, word(fd), 0, 0x1000, darwin_stat.statx_mask, @intFromPtr(&info));
+        if (result == 0) {
+            out.* = .fromStatx(&info);
+            return 0;
+        }
+        if (result != -linux_efault) return @intCast(darwinResult(result));
+    }
+    return @intCast(darwinTrap(false, 339, word(fd), @intFromPtr(out), 0, 0));
+}
+
+export fn fstat(fd: c_int, out: *darwin_stat.Stat64) c_int {
+    return fstatCall(fd, out);
+}
+
+export fn fstat64(fd: c_int, out: *darwin_stat.Stat64) c_int {
+    return fstatCall(fd, out);
+}
+
+/// Commands whose argument is a pointer. The original library reads the argument
+/// of any other command as a signed 32-bit integer.
+fn pointerCommand(command: c_int) bool {
+    return switch (command) {
+        7...10, 42...44, 49, 50, 52, 56, 57, 59, 61, 65, 66, 71, 72, 75, 78, 83, 90...105 => true,
+        else => false,
+    };
+}
+
+fn fcntlCall(comptime cancel: bool, fd: c_int, command: c_int, argument: usize) c_int {
+    if ((command == 1 or command == 3) and gateReady() and plain(fd)) {
+        const result = linuxCall(25, word(fd), @intCast(command), 0, 0);
+        if (command == 3 and result >= 0) {
+            const flags: linux.O = @bitCast(@as(u32, @intCast(result)));
+            return @intCast(darwin_stat.fileFlags(flags));
+        }
+        return @intCast(darwinResult(result));
+    }
+    return @intCast(darwinTrap(cancel, if (cancel) 92 else 406, word(fd), @bitCast(@as(isize, command)), argument, 0));
+}
+
+export fn fcntl(fd: c_int, command: c_int, ...) callconv(.c) c_int {
+    var arguments = @cVaStart();
+    defer @cVaEnd(&arguments);
+    const argument: usize = if (pointerCommand(command))
+        @cVaArg(&arguments, usize)
+    else
+        @bitCast(@as(isize, @cVaArg(&arguments, c_int)));
+    return fcntlCall(true, fd, command, argument);
+}
+
+export fn __fcntl_nocancel(fd: c_int, command: c_int, argument: usize) c_int {
+    return fcntlCall(false, fd, command, argument);
 }

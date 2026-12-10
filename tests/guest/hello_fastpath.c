@@ -7,7 +7,9 @@
 #include <time.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/event.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -86,7 +88,7 @@ int main(void) {
     errno = 0;
     if (read(queue, buffer, 1) != -1 || errno == 0) { printf("FAIL kqueue read\n"); return 1; }
     extern const unsigned int brackish_shim_version;
-    if (brackish_shim_version != 3) { printf("FAIL shim not loaded\n"); return 1; }
+    if (brackish_shim_version != 4) { printf("FAIL shim not loaded\n"); return 1; }
     pthread_t thread;
     pthread_create(&thread, NULL, waker, NULL);
     time_t start = time(NULL);
@@ -118,6 +120,36 @@ int main(void) {
     pthread_join(waiter, NULL);
     if (restart_bad) { printf("FAIL restart wait %d\n", restart_bad); return 1; }
     if (time(NULL) - start > 1) { printf("FAIL restart slow\n"); return 1; }
+    int info = open("/etc/hosts", O_RDONLY);
+    int slow = dup(info);
+    struct stat fast_stat, slow_stat, path_stat;
+    if (info < 0 || !plain(info) || plain(slow)) { printf("FAIL fstat setup\n"); return 1; }
+    if (fstat(info, &fast_stat) != 0 || fstat(slow, &slow_stat) != 0 || stat("/etc/hosts", &path_stat) != 0) { printf("FAIL fstat\n"); return 1; }
+    if (memcmp(&fast_stat, &slow_stat, sizeof fast_stat) != 0) { printf("FAIL fstat differs from traced\n"); return 1; }
+    if (fast_stat.st_size != path_stat.st_size || fast_stat.st_ino != path_stat.st_ino || fast_stat.st_mode != path_stat.st_mode ||
+        fast_stat.st_uid != path_stat.st_uid || fast_stat.st_gid != path_stat.st_gid || fast_stat.st_dev != path_stat.st_dev ||
+        fast_stat.st_mtimespec.tv_sec != path_stat.st_mtimespec.tv_sec || fast_stat.st_birthtimespec.tv_sec != path_stat.st_birthtimespec.tv_sec) {
+        printf("FAIL fstat fields\n");
+        return 1;
+    }
+    errno = 0;
+    if (fstat(9999, &fast_stat) != -1 || errno != EBADF) { printf("FAIL fstat badf %d\n", errno); return 1; }
+    if (fcntl(info, F_GETFD) != 0 || fcntl(slow, F_GETFD) != 0) { printf("FAIL getfd\n"); return 1; }
+    if (fcntl(info, F_SETFD, FD_CLOEXEC) != 0 || fcntl(info, F_GETFD) != FD_CLOEXEC) { printf("FAIL setfd\n"); return 1; }
+    if ((fcntl(info, F_GETFL) & O_ACCMODE) != O_RDONLY || fcntl(info, F_GETFL) != fcntl(slow, F_GETFL)) { printf("FAIL getfl\n"); return 1; }
+    int duplicate = fcntl(info, F_DUPFD, 50);
+    if (duplicate < 50 || plain(duplicate)) { printf("FAIL dupfd %d\n", duplicate); return 1; }
+    int writer = open("/tmp/fastpath_flags", O_RDWR | O_CREAT, 0600);
+    if (writer < 0 || !plain(writer) || (fcntl(writer, F_GETFL) & O_ACCMODE) != O_RDWR) { printf("FAIL rdwr flags\n"); return 1; }
+    fcntl(writer, F_SETFL, O_NONBLOCK);
+    if (!(fcntl(writer, F_GETFL) & O_NONBLOCK)) { printf("FAIL nonblock flag\n"); return 1; }
+    close(writer);
+    unlink("/tmp/fastpath_flags");
+    errno = 0;
+    if (fcntl(9999, F_GETFD) != -1 || errno != EBADF) { printf("FAIL getfd badf %d\n", errno); return 1; }
+    close(duplicate);
+    close(slow);
+    close(info);
     int shared = open("/etc/hosts", O_RDONLY);
     pid_t child = fork();
     if (child == 0) {
