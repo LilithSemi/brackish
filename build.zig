@@ -63,6 +63,8 @@ pub fn build(b: *std.Build) void {
                 .optimize = .ReleaseSmall,
             }),
         });
+        shim.root_module.addImport("syscall_gate", b.createModule(.{ .root_source_file = b.path("lib/brackish/syscall_gate.zig") }));
+        shim.root_module.addImport("darwin_errno", b.createModule(.{ .root_source_file = b.path("lib/brackish/darwin_errno.zig") }));
         shim.root_module.addObjectFile(b.path("shim/original.tbd"));
         shim.install_name = "/usr/lib/system/libsystem_kernel.dylib";
         const run_reexport = b.addRunArtifact(reexport_tool);

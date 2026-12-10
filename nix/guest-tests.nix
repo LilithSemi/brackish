@@ -89,7 +89,7 @@ stdenv.mkDerivation {
       $CC -isysroot $SDK -mmacosx-version-min=26.5 -O1 -Wall -I${libSystem}/usr/include \
         -fuse-ld=${nativeLd}/bin/ld -nostdlib \
         -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
-        -Wl,-platform_version,macos,26.5,26.5 -L${libSystem}/usr/lib \
+        -Wl,-platform_version,macos,26.5,26.5 -L${libSystem}/usr/lib -Wl,-U,_brackish_shim_version \
         $src/$t.c -lSystem -o $t
     done
     for t in ${toString usbTests}; do

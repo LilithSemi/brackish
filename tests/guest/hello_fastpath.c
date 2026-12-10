@@ -1,7 +1,10 @@
 // hello_fastpath.c - the tracer publishes the syscall gate and keeps the plain descriptor map
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/event.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define COMMPAGE_GATE ((volatile uint64_t *)(0x0000000fffffc000ULL + 0xff0))
@@ -40,6 +43,38 @@ int main(void) {
     int pipes[2];
     pipe(pipes);
     if (plain(pipes[0])) { printf("FAIL pipe marked\n"); return 1; }
+    char buffer[16];
+    int file = open("/etc/hosts", O_RDONLY);
+    if (pread(file, buffer, 4, 0) != 4) { printf("FAIL pread\n"); return 1; }
+    if (lseek(file, 0, SEEK_END) <= 0) { printf("FAIL lseek\n"); return 1; }
+    close(file);
+    errno = 0;
+    if (read(file, buffer, 1) != -1 || errno != EBADF) { printf("FAIL closed read errno %d\n", errno); return 1; }
+    int queue = kqueue();
+    errno = 0;
+    if (read(queue, buffer, 1) != -1 || errno == 0) { printf("FAIL kqueue read\n"); return 1; }
+    extern const unsigned int brackish_shim_version;
+    if (brackish_shim_version != 2) { printf("FAIL shim not loaded\n"); return 1; }
+    int shared = open("/etc/hosts", O_RDONLY);
+    pid_t child = fork();
+    if (child == 0) {
+        char head[4];
+        int good = shared >= 0 && plain(shared) && pread(shared, head, 4, 0) == 4 && lseek(shared, 0, SEEK_END) > 0;
+        _exit(good ? 0 : 1);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) { printf("FAIL fork child fast read\n"); return 1; }
+    close(shared);
+    int reused = open("/etc/hosts", O_RDONLY);
+    close(reused);
+    int reuse_pipe[2];
+    if (pipe(reuse_pipe) != 0 || reuse_pipe[0] != reused || plain(reused)) { printf("FAIL reuse setup %d\n", reuse_pipe[0]); return 1; }
+    if (write(reuse_pipe[1], "x", 1) != 1 || read(reuse_pipe[0], buffer, 1) != 1 || buffer[0] != 'x') { printf("FAIL reused pipe io\n"); return 1; }
+    close(reuse_pipe[0]);
+    close(reuse_pipe[1]);
+    int reuse_queue = kqueue();
+    if (reuse_queue != reused || plain(reuse_queue)) { printf("FAIL reuse kqueue %d\n", reuse_queue); return 1; }
+    close(reuse_queue);
     printf("PASS\n");
     return 0;
 }
