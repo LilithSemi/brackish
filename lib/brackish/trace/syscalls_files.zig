@@ -8,6 +8,8 @@ const arm = builtin.cpu.arch == .aarch64;
 const code_signature = @import("../CodeSignature.zig");
 const descriptor_notification = @import("../descriptor_notification.zig");
 const filesystem = @import("../filesystem.zig");
+const guest_process = @import("../process.zig");
+const library_overlay = @import("../library_overlay.zig");
 const memory_backing = @import("../MachMemoryBacking.zig");
 const routes = @import("../routes.zig");
 const sandbox_profile = @import("../sandbox_profile.zig");
@@ -972,9 +974,23 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             const flags: u32 = @truncate(args[1 + @as(usize, @intFromBool(at))]);
             const mode = args[2 + @as(usize, @intFromBool(at))];
             var lookup_buffer: [linux.PATH_MAX]u8 = undefined;
-            const raw_path = readGuestPath(stopped_pid, path_address, &lookup_buffer) catch |err| {
+            const read_path = readGuestPath(stopped_pid, path_address, &lookup_buffer) catch |err| {
                 state.emulated_result = syscallError(if (err == error.Fault) .FAULT else .NAMETOOLONG);
                 break :open_call;
+            };
+            // Only absolute names match the shipped libraries, so a relative
+            // name or a descriptor base never changes.
+            var rewritten: [linux.PATH_MAX]u8 = undefined;
+            const caller_is_dyld = ctx.shipped_libraries.contains(read_path) and callerIsDyld(stopped_pid, trace_processes.instructionPointer(regs.*));
+            const swapped = library_overlay.rewrite(ctx.shipped_libraries, read_path, caller_is_dyld, &rewritten);
+            const raw_path = if (swapped.kind == .none) read_path else blk: {
+                if (swapped.path.len >= lookup_buffer.len) {
+                    state.emulated_result = syscallError(.NAMETOOLONG);
+                    break :open_call;
+                }
+                std.mem.copyForwards(u8, lookup_buffer[0..swapped.path.len], swapped.path);
+                lookup_buffer[swapped.path.len] = 0;
+                break :blk lookup_buffer[0..swapped.path.len :0];
             };
             const first = raw_path[0];
             // Darwin O_SHLOCK and O_EXLOCK take a flock lock after the open.
@@ -1182,4 +1198,14 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         else => return null,
     }
     return .proceed;
+}
+
+/// The loader maps dyld from memory, so no file path names its code. dyld is
+/// the dynamic linker image that holds the program counter.
+fn callerIsDyld(pid: linux.pid_t, pc: usize) bool {
+    const region = guest_process.nextMapping(pid, pc) orelse return false;
+    if (region.start > pc) return false;
+    var header: std.macho.mach_header_64 = undefined;
+    if (!readGuest(pid, region.start, std.mem.asBytes(&header))) return false;
+    return header.magic == std.macho.MH_MAGIC_64 and header.filetype == std.macho.MH_DYLINKER;
 }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const filesystem = @import("filesystem.zig");
+const library_overlay = @import("library_overlay.zig");
 pub const guest_wayland_name = "wayland-brackish";
 pub const guest_dbus_name = "dbus-brackish";
 pub const guest_runtime_parent = "/var/run/user";
@@ -604,6 +605,8 @@ pub fn mount(lower_path: [:0]const u8, workspace_path: [:0]const u8, expose_host
     try prepareUserFolders(lower, upper);
     try prepareSecurityDirectory(lower, upper);
     try prepareLaunchOverrides(lower, upper);
+    try prepareWritableGuestPath(lower, upper, library_overlay.overlay_root, &.{ library_overlay.overlay_root, "/System/Library/Brackish", "/System/Library", "/System", "/" }, 0o755);
+    try prepareWritableGuestPath(lower, upper, library_overlay.original_root, &.{ library_overlay.original_root, "/System/Library/Brackish", "/System/Library", "/System", "/" }, 0o755);
     var dev_buffer: [linux.PATH_MAX]u8 = undefined;
     const dev = try makeSharedDirectory(upper, "dev", &dev_buffer);
     var pts_buffer: [linux.PATH_MAX]u8 = undefined;
@@ -650,6 +653,8 @@ pub fn mount(lower_path: [:0]const u8, workspace_path: [:0]const u8, expose_host
         return error.PseudoterminalMountFailed;
     try mountRuntimeDirectory(merged);
     try writeLaunchOverrides(merged, lower);
+    var shipped_buffer: [linux.PATH_MAX]u8 = undefined;
+    if (library_overlay.shippedDirectory(&shipped_buffer)) |shipped| try library_overlay.install(shipped, merged);
     try mountTemporaryDirectory(merged, filesystem.shared_memory_directory, 0);
     if (expose_host_store) try mountNixStore(merged);
     return merged;

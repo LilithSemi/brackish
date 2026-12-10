@@ -37,6 +37,7 @@ const memory_backing = @import("MachMemoryBacking.zig");
 const TraceMemory = @import("TraceMemory.zig");
 const exec_handoff = @import("ExecHandoff.zig");
 const guest_process = @import("process.zig");
+const library_overlay = @import("library_overlay.zig");
 const cpu = @import("cpu.zig");
 const sysctl = @import("sysctl.zig");
 const routes = @import("routes.zig");
@@ -1308,6 +1309,7 @@ const GuestBootstrap = struct {
 pub const SyscallContext = struct {
     inotify_pool: *trace_events.InotifyPool,
     patch_cache: *library_patches.Cache,
+    shipped_libraries: *const library_overlay.Table,
     state: *TraceState,
     task_state: *TraceState,
     stopped_pid: linux.pid_t,
@@ -1498,6 +1500,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     defer named_semaphores.entries.deinit(allocator);
     var patch_cache: library_patches.Cache = .{};
     defer patch_cache.deinit(allocator);
+    var shipped_libraries = try library_overlay.Table.load(allocator, root_fd);
+    defer shipped_libraries.deinit(allocator);
     var keychain_job: KeychainJob = .{};
     var usb_host: trace_usb.Host = .{};
     defer usb_host.deinit();
@@ -2443,6 +2447,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         const syscall_context: SyscallContext = .{
             .inotify_pool = &inotify_pool,
             .patch_cache = &patch_cache,
+            .shipped_libraries = &shipped_libraries,
             .state = state,
             .task_state = task_state,
             .stopped_pid = stopped_pid,
