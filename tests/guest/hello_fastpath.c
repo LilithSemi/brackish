@@ -1,6 +1,10 @@
 // hello_fastpath.c - the tracer publishes the syscall gate and keeps the plain descriptor map
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <signal.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/event.h>
@@ -18,6 +22,34 @@ static long gate_call(long number, long first) {
     register long x16 __asm__("x16") = 20;
     __asm__ volatile("blr %3" : "+r"(x0) : "r"(x8), "r"(x16), "r"(*COMMPAGE_GATE) : "x30", "memory", "cc");
     return x0;
+}
+
+extern int __ulock_wait(uint32_t, void *, uint64_t, uint32_t);
+extern int __ulock_wake(uint32_t, void *, uint64_t);
+
+static uint32_t ulock_word;
+
+static void *waker(void *arg) {
+    (void)arg;
+    usleep(50000);
+    ulock_word = 1;
+    __ulock_wake(1, &ulock_word, 0);
+    return NULL;
+}
+
+static volatile uint32_t restart_word;
+static volatile int restart_bad;
+
+static void ignore_signal(int number) { (void)number; }
+
+static void *restart_waiter(void *arg) {
+    (void)arg;
+    while (restart_word != 1) {
+        int result = __ulock_wait(1 | 0x01000000, (void *)&restart_word, 0, 2000000);
+        if (result != 0 && result != -4 && result != -60) restart_bad = result ? result : 1000;
+        if (restart_bad) break;
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -54,7 +86,38 @@ int main(void) {
     errno = 0;
     if (read(queue, buffer, 1) != -1 || errno == 0) { printf("FAIL kqueue read\n"); return 1; }
     extern const unsigned int brackish_shim_version;
-    if (brackish_shim_version != 2) { printf("FAIL shim not loaded\n"); return 1; }
+    if (brackish_shim_version != 3) { printf("FAIL shim not loaded\n"); return 1; }
+    pthread_t thread;
+    pthread_create(&thread, NULL, waker, NULL);
+    time_t start = time(NULL);
+    if (__ulock_wait(1, &ulock_word, 0, 0) != 0 || time(NULL) - start > 1) { printf("FAIL ulock wait\n"); return 1; }
+    pthread_join(thread, NULL);
+    errno = 0;
+    if (__ulock_wake(1, &ulock_word, 0) != -1 || errno != ENOENT) { printf("FAIL ulock wake errno %d\n", errno); return 1; }
+    if (__ulock_wake(1 | 0x01000000, &ulock_word, 0) != -ENOENT) { printf("FAIL ulock no errno\n"); return 1; }
+    if (__ulock_wait(1, &ulock_word, 1, 1000) != -1 || errno != ETIMEDOUT) { printf("FAIL ulock timeout %d\n", errno); return 1; }
+    if (__ulock_wait(1, &ulock_word, 7, 0) != 0) { printf("FAIL ulock value\n"); return 1; }
+    struct sigaction action = {0};
+    action.sa_handler = ignore_signal;
+    sigaction(SIGUSR1, &action, NULL);
+    pthread_t waiter;
+    pthread_create(&waiter, NULL, restart_waiter, NULL);
+    usleep(50000);
+    mach_port_t port = pthread_mach_thread_np(waiter);
+    for (int i = 0; i < 6; i++) {
+        pthread_kill(waiter, SIGUSR1);
+        usleep(20000);
+        thread_suspend(port);
+        usleep(20000);
+        thread_resume(port);
+        usleep(20000);
+    }
+    restart_word = 1;
+    __ulock_wake(1 | 0x01000000, (void *)&restart_word, 0);
+    start = time(NULL);
+    pthread_join(waiter, NULL);
+    if (restart_bad) { printf("FAIL restart wait %d\n", restart_bad); return 1; }
+    if (time(NULL) - start > 1) { printf("FAIL restart slow\n"); return 1; }
     int shared = open("/etc/hosts", O_RDONLY);
     pid_t child = fork();
     if (child == 0) {

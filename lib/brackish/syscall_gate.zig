@@ -20,8 +20,10 @@ pub const gate_return: usize = gate_base + 4;
 pub const commpage_offset: usize = 0xff0;
 pub const descriptor_limit: usize = region_size * 8;
 
-/// read, write, pread64, pwrite64, lseek, futex
-pub const allowed = [_]u32{ 63, 64, 67, 68, 62, 98 };
+/// read, write, pread64, pwrite64, lseek, futex, restart_syscall
+/// A timed futex wait that the tracer interrupts restarts through restart_syscall.
+/// It only continues the interrupted call of the same thread, so it adds no access.
+pub const allowed = [_]u32{ 63, 64, 67, 68, 62, 98, 128 };
 
 const svc_zero: u32 = 0xd4000001;
 const ret: u32 = 0xd65f03c0;
@@ -120,6 +122,8 @@ test "the filter allows only the listed calls at the gate" {
     const trace = linux.SECCOMP.RET.TRACE;
     for (allowed) |number| try std.testing.expectEqual(allow, run(&program, number, gate_return));
     try std.testing.expectEqual(trace, run(&program, 56, gate_return)); // openat
+    try std.testing.expectEqual(allow, run(&program, 128, gate_return)); // restart_syscall
+    try std.testing.expectEqual(trace, run(&program, 128, 0x1000));
     try std.testing.expectEqual(trace, run(&program, 63, 0x1000)); // read elsewhere
     try std.testing.expectEqual(trace, run(&program, 63, gate_return + (1 << 32)));
     try std.testing.expectEqual(trace, run(&program, 63, gate_base));

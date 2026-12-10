@@ -4,7 +4,7 @@
 const gate = @import("syscall_gate");
 const darwin_errno = @import("darwin_errno");
 
-export const brackish_shim_version: u32 = 2;
+export const brackish_shim_version: u32 = 3;
 
 const commpage_end: usize = 0x0000000fffffc000;
 const int_max: usize = 0x7fffffff;
@@ -122,4 +122,48 @@ export fn lseek(fd: c_int, offset: i64, whence: c_int) i64 {
     if (whence >= 0 and whence <= 2 and gateReady() and plain(fd))
         return darwinResult(linuxCall(62, word(fd), position, @intCast(whence), 0));
     return darwinTrap(true, 199, word(fd), position, @bitCast(@as(isize, whence)), 0);
+}
+
+const futex_wait_private: usize = 128;
+const futex_wake_private: usize = 129;
+const linux_eagain: isize = 11;
+const ulock_no_errno: u32 = 0x01000000;
+const ulock_wake_all: u32 = 0x100;
+const ulock_wait_flags: u32 = 0x20000;
+const ulock_unfair_wait_flags: u32 = 0x10000 | 0x40000;
+const ulock_non_owner: u32 = 0x400;
+
+/// The gate takes only the private 32-bit opcodes. Flag checks match the trap path,
+/// so every request that the trap path rejects goes to the trap path.
+fn ulockFast(operation: u32, address: usize, flags: u32) bool {
+    const opcode = operation & 0xff;
+    return gateReady() and (opcode == 1 or opcode == 2) and operation & ~(0xff | ulock_no_errno | flags) == 0 and
+        address != 0 and address % 4 == 0;
+}
+
+fn ulockResult(operation: u32, result: isize) isize {
+    if (operation & ulock_no_errno == 0) return darwinResult(result);
+    if (result >= 0 or result < -4095) return result;
+    return -@as(isize, darwin_errno.fromLinux(@intCast(-result)));
+}
+
+export fn __ulock_wait(operation: u32, address: usize, value: u64, timeout: u32) c_int {
+    if (!ulockFast(operation, address, ulock_wait_flags | if (operation & 0xff == 2) ulock_unfair_wait_flags else 0) or value > 0xffffffff)
+        return @intCast(darwinTrap(false, 515, operation, address, value, timeout));
+    var limit: [2]isize = .{ timeout / 1000000, timeout % 1000000 * 1000 };
+    const pointer: usize = if (timeout != 0) @intFromPtr(&limit) else 0;
+    var result = linuxCall(98, address, futex_wait_private, value, pointer);
+    if (result == -linux_eagain or result >= 0) return 0;
+    if (result <= -512 and result >= -516) result = -4;
+    return @intCast(ulockResult(operation, result));
+}
+
+export fn __ulock_wake(operation: u32, address: usize, value: u64) c_int {
+    if (!ulockFast(operation, address, ulock_wake_all | if (operation & 0xff == 2) ulock_non_owner else 0))
+        return @intCast(darwinTrap(false, 516, operation, address, value, 0));
+    const all = operation & 0xff == 2 or operation & ulock_wake_all != 0;
+    const result = linuxCall(98, address, futex_wake_private, if (all) int_max else 1, 0);
+    if (result > 0) return 0;
+    if (result == 0) return @intCast(ulockResult(operation, -2));
+    return @intCast(ulockResult(operation, result));
 }
