@@ -22,8 +22,6 @@ const mdnsd_socket = "var/run/mDNSResponder";
 const SecretService = @import("SecretService.zig");
 const darwin_errno = @import("darwin_errno.zig");
 pub const host_keychain_endpoint: mach.Endpoint = .{ .task = 0, .name = 1 };
-// Outside the Linux syscall table. Only the tracer selects this number.
-const arm_argument_stop = 8192;
 // x86_64 machine-dependent call 3, thread_fast_set_cthread_self64.
 const x86_set_tsd_base = 0x03000003;
 pub const pthread_clone_flags = linux.CLONE.VM | linux.CLONE.FS | linux.CLONE.FILES | linux.CLONE.SIGHAND | linux.CLONE.THREAD | linux.CLONE.SYSVSEM;
@@ -186,14 +184,31 @@ pub fn request(op: u32, pid: linux.pid_t, address: usize, data: usize) !void {
     }
 }
 
-pub fn installArmArgumentFilter() bool {
+/// Resume a stopped thread. On arm64 a seccomp stop reports each syscall
+/// entry, so only a thread inside a syscall asks for the exit stop. A thread
+/// in the native launcher is traced with syscall stops until it enters the guest.
+pub fn resumeTracee(pid: linux.pid_t, state: *const TraceState) !void {
+    try resumeWithSignal(pid, state, 0);
+}
+
+pub fn resumeWithSignal(pid: linux.pid_t, state: *const TraceState, signal: usize) !void {
+    const stop_at_exit = !arm or state.pending or state.loader_exec != null;
+    try request(if (stop_at_exit) ptrace.SYSCALL else ptrace.CONT, pid, 0, signal);
+}
+
+/// Resume a thread outside a syscall so that it stops at its next syscall entry.
+pub fn resumeToEntry(pid: linux.pid_t) !void {
+    try request(if (arm) ptrace.CONT else ptrace.SYSCALL, pid, 0, 0);
+}
+
+pub fn installArmTraceFilter() bool {
     const Instruction = extern struct { code: u16, yes: u8 = 0, no: u8 = 0, value: u32 };
     const Program = extern struct { length: u16, instructions: [*]const Instruction };
     const instructions = [_]Instruction{
         .{ .code = 0x20, .value = @offsetOf(linux.SECCOMP.data, "nr") }, // LD W ABS
-        .{ .code = 0x15, .no = 1, .value = arm_argument_stop }, // JMP JEQ K
+        .{ .code = 0x15, .no = 1, .value = descriptor_notification.syscall_number }, // JEQ 8193
+        .{ .code = 0x06, .value = linux.SECCOMP.RET.ALLOW }, // the notification filter decides
         .{ .code = 0x06, .value = linux.SECCOMP.RET.TRACE },
-        .{ .code = 0x06, .value = linux.SECCOMP.RET.ALLOW },
     };
     const program: Program = .{ .length = instructions.len, .instructions = &instructions };
     if (linux.errno(linux.prctl(38, 1, 0, 0, 0)) != .SUCCESS) return false; // PR_SET_NO_NEW_PRIVS
@@ -921,6 +936,8 @@ pub const TraceState = struct {
     spawned_exec_started: bool = false,
     newborn: bool = false,
     host_exec: bool = false,
+    /// True until the first seccomp stop of a launcher the tracer started.
+    launching: bool = false,
     writing_kernel_log: bool = false,
     job_client: ?linux.fd_t = null,
     /// The descriptor listener of a task that a job started. Other tasks use the main one.
@@ -1294,12 +1311,12 @@ const GuestBootstrap = struct {
         }
         const stack_top = @intFromPtr(&guest_bootstrap_stack) + guest_bootstrap_stack.len;
         commpage.install(self.topology, stack_top) catch linux.exit(125);
-        if (arm and !installArmArgumentFilter()) linux.exit(125);
         // A guest can install Seatbelt after loading. Its first restricted open
         // still needs a listener, which fork and exec preserve from this bootstrap.
         if (!descriptor_notification.announceListener(self.descriptor_channel[1])) linux.exit(125);
         _ = linux.close(self.descriptor_channel[1]);
         if (!exec_handoff.configureGuestPointerAuthentication()) linux.exit(125);
+        if (arm and !installArmTraceFilter()) linux.exit(125);
         if (linux.errno(linux.kill(linux.getpid(), .STOP)) != .SUCCESS) linux.exit(125);
         linux.exit(125);
     }
@@ -1455,7 +1472,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     }
     _ = linux.close(descriptor_channel[0]);
     descriptor_channel[0] = -1;
-    const initial_status = try wait(pid);
+    // The trace filter also reports the bootstrap calls that precede its stop.
+    var initial_status = try wait(pid);
+    while (arm and initial_status & 0xff == 0x7f and initial_status >> 16 == ptrace.EVENT.SECCOMP) {
+        try request(ptrace.CONT, pid, 0, 0);
+        initial_status = try wait(pid);
+    }
     child_alive = initial_status & 0xff == 0x7f;
     if (initial_status != ((@as(u32, @backingInt(linux.SIG.STOP)) << 8) | 0x7f))
         return error.GuestStartupFailed;
@@ -1623,7 +1645,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     for (services) |item| {
         const daemon = item orelse continue;
         next_task_generation += 1;
-        processes.putAssumeCapacity(daemon.pid, .{ .working_directory = service_directory, .task_generation = next_task_generation });
+        processes.putAssumeCapacity(daemon.pid, .{ .working_directory = service_directory, .task_generation = next_task_generation, .launching = true });
     }
     if (services[1]) |service| config_pid = service.pid;
     if (services[4]) |service| notify_pid = service.pid;
@@ -1672,7 +1694,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (!registered) break false;
             } else true;
             if (ready or monotonicTicks() >= deadline) {
-                try request(ptrace.SYSCALL, main_pid, 0, 0);
+                try resumeTracee(main_pid, processes.getPtr(main_pid) orelse return error.TraceeUnavailable);
                 service_deadline = null;
                 if (active_job_channel) |fd| JobChannel.reply(fd, "R");
             }
@@ -1839,6 +1861,17 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             request(ptrace.CONT, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             continue;
         }
+        if (state.host_exec and (status >> 16 == ptrace.EVENT.CLONE or status >> 16 == ptrace.EVENT.FORK or status >> 16 == ptrace.EVENT.VFORK)) {
+            // Children of a host program keep the trace filter, so they stay traced.
+            var new_pid: usize = 0;
+            request(ptrace.GETEVENTMSG, stopped_pid, 0, @intFromPtr(&new_pid)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+            const child: linux.pid_t = @intCast(new_pid);
+            const stopped_early = processes.contains(child);
+            try processes.put(allocator, child, .{ .host_exec = true, .working_directory = state.working_directory });
+            if (stopped_early) request(ptrace.CONT, child, 0, 0) catch |err| if (err != error.TraceeUnavailable) return err;
+            request(ptrace.CONT, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+            continue;
+        }
         if (status >> 16 == ptrace.EVENT.CLONE) {
             const launch = state.new_thread orelse return error.UnexpectedGuestClone;
             var new_pid: usize = 0;
@@ -1876,7 +1909,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             if (processes.getPtr(stopped_pid).?.workqueue_start) |*pending| {
                 pending.child_registered = true;
             }
-            request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+            resumeTracee(stopped_pid, processes.getPtr(stopped_pid).?) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             continue;
         }
         if (status >> 16 == ptrace.EVENT.FORK) {
@@ -1983,7 +2016,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.named_semaphore_handles = .empty;
             child_state.mach_mappings = .empty;
             child_state.registered_ports = @splat(.none);
-            request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+            resumeTracee(stopped_pid, processes.getPtr(stopped_pid).?) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             continue;
         }
         const stop_signal: u8 = @truncate(status >> 8);
@@ -2004,14 +2037,20 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     parked_stops += 1;
                     continue;
                 }
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             } else if (isJobStop(@fromBackingInt(@as(u32, stop_signal)))) {
                 // Keep the process group stopped, but let the kernel wake
                 // the tracer on SIGCONT from any permitted sender.
                 request(ptrace.LISTEN, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             } else {
-                try request(if (state.host_exec) ptrace.CONT else ptrace.SYSCALL, stopped_pid, 0, 0);
+                try if (state.host_exec) request(ptrace.CONT, stopped_pid, 0, 0) else resumeTracee(stopped_pid, state);
             }
+            continue;
+        }
+        if (arm and status >> 16 == ptrace.EVENT.SECCOMP and (state.host_exec or state.launching)) {
+            // The launcher exec and a host program also run under the trace filter.
+            state.launching = false;
+            request(ptrace.CONT, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             continue;
         }
         if (status >> 16 == ptrace.EVENT.EXEC or state.host_exec) {
@@ -2052,11 +2091,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     (!needs_new_listener or task_state.descriptor_listener != null or descriptor_listener != null))
                 {
                     state.loader_exec = .starting;
-                    try request(ptrace.SYSCALL, stopped_pid, 0, 0);
+                    try resumeTracee(stopped_pid, state);
                     continue;
                 }
                 try completeSpawn(&processes, stopped_pid, 0);
-                request(ptrace.SETOPTIONS, stopped_pid, 0, ptrace.O.EXITKILL | ptrace.O.TRACEEXIT) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                request(ptrace.SETOPTIONS, stopped_pid, 0, ptrace.O.EXITKILL | ptrace.O.TRACEEXIT | ptrace.O.TRACEFORK | ptrace.O.TRACECLONE | ptrace.O.TRACEVFORK | (if (arm) @as(u32, ptrace.O.TRACESECCOMP) else 0)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             }
             state.host_exec = true;
             request(ptrace.CONT, stopped_pid, 0, deliver) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
@@ -2064,7 +2103,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         }
         if (state.loader_exec) |phase| {
             if (stop_signal != (@backingInt(linux.SIG.TRAP) | 0x80)) {
-                try request(ptrace.SYSCALL, stopped_pid, 0, stop_signal);
+                const seccomp_stop = arm and status >> 16 == ptrace.EVENT.SECCOMP;
+                try resumeWithSignal(stopped_pid, state, if (seccomp_stop) 0 else stop_signal);
                 continue;
             }
             var native: SyscallInfo = undefined;
@@ -2157,38 +2197,38 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 }
                 deliverPortNotifications(&processes, mach_wake_words);
             }
-            try request(ptrace.SYSCALL, stopped_pid, 0, 0);
+            try resumeTracee(stopped_pid, state);
             continue;
         }
-        const argument_stop = arm and status >> 16 == ptrace.EVENT.SECCOMP;
-        if (!argument_stop and stop_signal != (@backingInt(linux.SIG.TRAP) | 0x80)) {
+        const seccomp_stop = arm and status >> 16 == ptrace.EVENT.SECCOMP;
+        if (!seccomp_stop and stop_signal != (@backingInt(linux.SIG.TRAP) | 0x80)) {
             if (state.mach_exception) |pending| {
                 // The exception handler set the thread state. The fault does
                 // not become a signal.
                 if (pending.outcome == .handled) {
                     state.mach_exception = null;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
             }
             if (arm and stop_signal == @backingInt(linux.SIG.ILL) and status >> 16 == 0 and !loader.hostHasPointerAuthentication()) {
                 const emulated = emulatePointerAuthentication(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 if (emulated) {
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
             }
             if (arm and stop_signal == @backingInt(linux.SIG.ILL) and status >> 16 == 0) {
                 const emulated = emulateMissingInstruction(stopped_pid, &state.jit_write_protect) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 if (emulated) {
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
             }
             if (!arm and stop_signal == @backingInt(linux.SIG.SEGV) and status >> 16 == 0) {
                 const emulated = emulateTimestampCounter(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 if (emulated) {
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
             }
@@ -2205,7 +2245,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         frame.applyMachineContext(stopped_pid);
                         frame.restore(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         state.event_batch = frame.event_batch;
-                        request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                        resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         continue;
                     }
                 }
@@ -2248,7 +2288,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     request(ptrace.GETSIGINFO, stopped_pid, 0, @intFromPtr(&info)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     if (info.code == @backingInt(linux.CLD.STOPPED) or info.code == @backingInt(linux.CLD.CONTINUED)) {
                         _ = restartInterruptedSyscall(stopped_pid, state, false, false) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                        request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                        resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         continue;
                     }
                 }
@@ -2291,17 +2331,17 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     state.suspend_mask = null;
                     if (action.flags & 4 != 0) action.* = .{}; // SA_RESETHAND
                     writeRegisters(stopped_pid, &handler) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 } else {
                     const deliver = if (signal_kind == .child or signal_kind == .resize or signal_kind == .information or action.handler == 1) 0 else stop_signal;
                     _ = restartInterruptedSyscall(stopped_pid, state, false, false) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                    request(ptrace.SYSCALL, stopped_pid, 0, deliver) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeWithSignal(stopped_pid, state, deliver) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 }
                 continue;
             }
             if (stop_signal == @backingInt(linux.SIG.CONT) or stop_signal == @backingInt(linux.SIG.STOP)) {
                 _ = restartInterruptedSyscall(stopped_pid, state, false, false) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, stop_signal) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                resumeWithSignal(stopped_pid, state, stop_signal) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 continue;
             }
             var fault_regs: Registers = undefined;
@@ -2369,8 +2409,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         // Read that event separately so its status is still reported.
         if (info.op == 0) continue;
         if (info.arch != (if (arm) @as(u32, 0xc00000b7) else 0xc000003e)) return error.UnexpectedSyscallArchitecture;
-        if (argument_stop) {
-            if (info.op != 3 or info.data[0] != arm_argument_stop) return error.UnexpectedSyscallStop;
+        if (seccomp_stop) {
+            if (info.op != 3) return error.UnexpectedSyscallStop;
             info.op = 1;
         }
         var regs: Registers = undefined;
@@ -2394,7 +2434,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 rewindForHostCall(&regs, .close, .{ @intCast(state.fork_descriptor_closes.items[state.fork_descriptor_closes.items.len - 1]), 0, 0, 0, 0, 0 });
                 try writeRegisters(stopped_pid, &regs);
             }
-            try request(ptrace.SYSCALL, stopped_pid, 0, 0);
+            try if (info.op == 1) request(ptrace.SYSCALL, stopped_pid, 0, 0) else resumeToEntry(stopped_pid);
             continue;
         }
         if (state.spawned_exec) |*plan| {
@@ -2435,7 +2475,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 },
                 else => return error.UnexpectedSyscallStop,
             }
-            request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+            (if (info.op == 1) request(ptrace.SYSCALL, stopped_pid, 0, 0) else resumeToEntry(stopped_pid)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             continue;
         }
         var open_descriptor: ?linux.fd_t = null;
@@ -2503,28 +2543,28 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     const mapping = state.mach_receive_mapping.?;
                     const call: linux.SYS = if (mapping.cleanup_result == null) .mmap else .munmap;
                     if (info.data[0] != @backingInt(call)) return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.pending and state.psynch_cond != null) {
                     if (info.data[0] != @backingInt(linux.SYS.futex)) return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.pending and state.open_lock != null) {
                     const call: linux.SYS = if (state.open_lock.?.stage == .lock) .flock else .close;
                     if (info.data[0] != @backingInt(call)) return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.pending and state.mmap_retry != null) {
                     if (info.data[0] != @backingInt(linux.SYS.mmap)) return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.timer_wait != null or state.mach_send_wait != null or (state.workloop_wait != null and state.workqueue_start == null)) {
                     if (info.data[0] != @backingInt(linux.SYS.futex)) return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.workqueue_start) |pending| {
@@ -2535,12 +2575,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         .cleanup => .munmap,
                     };
                     if (info.data[0] != @backingInt(call)) return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.terminating_thread and state.page_run == null) {
                     if (info.data[0] != @backingInt(linux.SYS.exit)) return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.memory_advice) |advice| {
@@ -2550,14 +2590,14 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         .cleanup => .munmap,
                     };
                     if (info.data[0] != @backingInt(expected)) return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.page_run != null) {
                     const call = info.data[0];
                     if (call != @backingInt(linux.SYS.mmap) and call != @backingInt(linux.SYS.mprotect) and call != @backingInt(linux.SYS.munmap))
                         return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.backing_map) |mapping| {
@@ -2569,7 +2609,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         .close_descriptor, .close_socket => .close,
                     };
                     if (info.data[0] != @backingInt(expected)) return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.positioned_write) |write| {
@@ -2579,7 +2619,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         .closing => .close,
                     };
                     if (info.data[0] != @backingInt(expected)) return error.UnexpectedSyscallStop;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 if (state.unix_socket_retry) |retry| {
@@ -2589,7 +2629,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         .close => .close,
                     };
                     if (info.data[0] != @backingInt(expected)) return error.UnexpectedSyscallStop;
-                    try request(ptrace.SYSCALL, stopped_pid, 0, 0);
+                    try resumeTracee(stopped_pid, state);
                     continue;
                 }
                 if (state.pending and !state.forking) return error.UnexpectedSyscallStop;
@@ -2605,19 +2645,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 const trap_number: usize = if (arm) @bitCast(@as(isize, @as(i32, @bitCast(@as(u32, @truncate(regs.x[16])))))) else regs.orig_rax;
                 const redirect = redirectCall(trap_number, syscallArguments(regs), if (trap_number == bsdNumber(0) or trap_number == bsdNumber(484)) seventhArgument(stopped_pid, regs) else 0);
                 const number = if (redirect) |call| call.number else trap_number;
-                if (arm and (number == machNumber(47) or number == bsdNumber(305) or number == bsdNumber(374) or number == bsdNumber(375)) and !argument_stop) {
-                    // The normal entry stop hides x7. A seccomp event after
-                    // entry exposes the original register before dispatch.
-                    if (restore_entry_x0) writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                    var marker: i32 = arm_argument_stop;
-                    var iov: std.posix.iovec = .{ .base = @ptrCast(&marker), .len = @sizeOf(i32) };
-                    request(ptrace.SETREGSET, stopped_pid, 0x404, @intFromPtr(&iov)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                    continue;
-                }
                 if (wantsStop(state)) {
                     holdSyscallEntry(stopped_pid, &regs, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                    request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
                 }
                 state.syscall_registers = regs;
@@ -2786,7 +2816,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             },
             else => return error.UnexpectedSyscallStop,
         }
-        request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+        resumeTracee(stopped_pid, processes.getPtr(stopped_pid) orelse continue :trace_events) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
         if (task_state.descriptor_listener orelse descriptor_listener) |listener| {
             if (open_descriptor) |fd| try descriptor_notification.complete(listener, stopped_pid, open_cookie, fd, open_cloexec, &kernel_log);
         }
@@ -2904,7 +2934,7 @@ fn startForkChild(pid: linux.pid_t, state: *TraceState) !void {
         regs.eflags &= ~@as(usize, 1);
     }
     try writeRegisters(pid, &regs);
-    try request(ptrace.SYSCALL, pid, 0, 0);
+    try resumeToEntry(pid);
 }
 
 pub fn startIdleEventWorker(processes: *TraceProcesses, pid: linux.pid_t, state: *TraceState, registration: PthreadRegistration, event: DarwinEventQos) ?usize {
@@ -3209,7 +3239,7 @@ fn startPthread(pid: linux.pid_t, port: u32, launch: PthreadStart) !void {
         regs.pc = machine.pc;
     } else setPthreadEntry(&regs, port, launch);
     try writeRegisters(pid, &regs);
-    try request(ptrace.SYSCALL, pid, 0, 0);
+    try resumeToEntry(pid);
 }
 
 pub fn pageAllocation(pid: linux.pid_t, table: *?GuestPages, anywhere: bool, original: usize, size: usize, mask: usize, protection: usize, overwrite: bool) ?trace_pages.Planned {

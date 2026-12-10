@@ -69,6 +69,7 @@ const monotonicTicks = trace.monotonicTicks;
 const pthread_clone_flags = trace.pthread_clone_flags;
 const readRegisters = trace.readRegisters;
 const request = trace.request;
+const resumeTracee = trace.resumeTracee;
 const rewindForHostCall = trace.rewindForHostCall;
 const scratch_slots = trace.scratch_slots;
 const setArguments = trace.setArguments;
@@ -120,7 +121,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         }
         rewindForHostCall(regs, call.number, call.args);
         writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-        request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+        resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
         return .next_event;
     }
     var result: isize = state.emulated_result orelse @bitCast(if (arm) regs.x[0] else regs.rax);
@@ -146,7 +147,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 state.psynch_cond = .wait;
                 rewindForHostCall(regs, .futex, wait_args);
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             },
         }
@@ -173,7 +174,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 }
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 state.pending = false;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             }
         }
@@ -192,7 +193,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             }
             writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
             state.pending = false;
-            request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+            resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
             return .next_event;
         }
     }
@@ -223,7 +224,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             if (use_arena or use_kernel) {
                 rewindForHostCall(regs, .mmap, retry.args);
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             }
         }
@@ -252,7 +253,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         const fd: usize = @intCast(lock.descriptor);
         rewindForHostCall(regs, next, .{ fd, if (next == .flock) lock.operation else 0, 0, 0, 0, 0 });
         writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-        request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+        resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
         return .next_event;
     }
     state.open_lock = null;
@@ -325,7 +326,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             },
         }
         writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-        request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+        resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
         return .next_event;
     }
     if (state.workloop_wait) |waiting| {
@@ -373,7 +374,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 };
                 rewindForHostCall(regs, .munmap, .{ receive.mapping_address, mapping.length, 0, 0, 0, 0 });
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             }
         }
@@ -392,7 +393,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             }
             state.pending = false;
             writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-            request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+            resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
             return .next_event;
         }
         result = if (result == syscallError(.TIMEDOUT)) 0x10000004 else 0x10000007;
@@ -407,7 +408,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 state.mach_receive_mapping = .{ .receive = receive, .length = length };
                 rewindForHostCall(regs, .mmap, machReceiveMappingArguments(length));
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             }
             if (result == mach.receive_too_large or task_state.notification_queue_full)
@@ -417,7 +418,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 state.timer_wait = receive;
                 rewindForHostCall(regs, .futex, wait_args);
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             }
         } else {
@@ -453,7 +454,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         if (call) |host_call| {
             rewindForHostCall(regs, host_call.number, host_call.args);
             writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-            request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+            resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
             return .next_event;
         }
         try task_state.guest_pages.?.commit(allocator, &page_run.plan);
@@ -468,7 +469,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         const call = state.memory_call;
         if (mapping.advance(stopped_pid, state.thread_group orelse stopped_pid, scratch_address, if (call) |value| value.size else 0, if (call) |value| value.protection else 0, result, regs, .{ .table = &task_state.guest_pages, .run = &state.page_run, .allocator = allocator })) {
             writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-            request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+            resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
             return .next_event;
         }
         result = mapping.mapping;
@@ -495,14 +496,14 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 const unmap: GuestPages.Range = if (call.planned) .{ .start = advice.address, .end = advice.address + advice.size } else advice.host;
                 rewindForHostCall(regs, .munmap, .{ unmap.start, unmap.len(), 0, 0, 0, 0 });
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             }
             if (result == 0 and advice.stage == .inheritance and call.protection != 3 and !call.planned) {
                 advice.stage = .protection;
                 rewindForHostCall(regs, .mprotect, .{ advice.host.start, advice.host.len(), call.protection, 0, 0, 0 });
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             }
             result = if (advice.stage == .cleanup) syscallError(.NOMEM) else @bitCast(advice.address);
@@ -518,7 +519,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 const advice: usize = if (call.inherit_on_fork) linux.MADV.DOFORK else linux.MADV.DONTFORK;
                 rewindForHostCall(regs, .madvise, .{ host.start, host.len(), advice, 0, 0, 0 });
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             }
         }
@@ -531,7 +532,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 write.stage = .writing;
                 rewindForHostCall(regs, .pwritev, write.args);
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             },
             .writing => {
@@ -539,7 +540,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 write.stage = .closing;
                 rewindForHostCall(regs, .close, .{ write.descriptor, 0, 0, 0, 0, 0 });
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-                request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+                resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             },
             .closing => result = write.result,
@@ -607,7 +608,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         if (call) |next| {
             rewindForHostCall(regs, next.number, next.args);
             try writeRegisters(stopped_pid, regs);
-            try request(ptrace.SYSCALL, stopped_pid, 0, 0);
+            try resumeTracee(stopped_pid, state);
             return .next_event;
         }
         if (retry.stage == .close) result = retry.result;
@@ -633,7 +634,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             };
             rewindForHostCall(regs, .openat2, .{ @intCast(root_fd), path_address, scratch_address, @sizeOf(filesystem.OpenHow), 0, 0 });
             try writeRegisters(stopped_pid, regs);
-            try request(ptrace.SYSCALL, stopped_pid, 0, 0);
+            try resumeTracee(stopped_pid, state);
             return .next_event;
         }
         // Keep a bound socket's alias unique and reversible for this tracer.
@@ -901,7 +902,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             }
             writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
             state.pending = false;
-            request(ptrace.SYSCALL, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+            resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
             return .next_event;
         }
         if (result == 0) result = @intCast(batch.output_count);

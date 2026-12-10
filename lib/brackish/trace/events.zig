@@ -29,6 +29,7 @@ const bsdNumber = trace.bsdNumber;
 const darwinErrno = trace.darwinErrno;
 const readRegisters = trace.readRegisters;
 const request = trace.request;
+const resumeTracee = trace.resumeTracee;
 const scratch_slots = trace.scratch_slots;
 const setPthreadEntry = trace.setPthreadEntry;
 const syscallError = trace.syscallError;
@@ -1469,7 +1470,7 @@ pub fn resumeWorkqueueWorker(pid: linux.pid_t, state: *TraceState, event: ?Darwi
     state.workqueue_retiring = event == null;
     state.bound_workloop = workloop_id;
     if (trace.wantsStop(state)) trace.interruptThread(pid, state);
-    try request(ptrace.SYSCALL, pid, 0, 0);
+    try resumeTracee(pid, state);
 }
 
 fn supportsMachReceiveEvent(flags: u32) bool {

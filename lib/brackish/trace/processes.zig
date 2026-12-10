@@ -43,10 +43,11 @@ const Registers = trace.Registers;
 const TraceProcesses = trace.TraceProcesses;
 const TraceState = trace.TraceState;
 const darwinErrno = trace.darwinErrno;
-const installArmArgumentFilter = trace.installArmArgumentFilter;
+const installArmTraceFilter = trace.installArmTraceFilter;
 const killAndReap = trace.killAndReap;
 const readRegisters = trace.readRegisters;
 const request = trace.request;
+const resumeTracee = trace.resumeTracee;
 const syscallError = trace.syscallError;
 const trace_options = trace.trace_options;
 const writeRegisters = trace.writeRegisters;
@@ -1219,7 +1220,6 @@ fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t
         }
         _ = linux.close(gate[0]);
         if (ready != 0 or linux.errno(linux.fcntl(root, linux.F.SETFD, 0)) != .SUCCESS) linux.exit(125);
-        if (arm and !installArmArgumentFilter()) linux.exit(125);
         _ = linux.close(listener_channel[0]);
         if (!descriptor_notification.announceListener(listener_channel[1])) linux.exit(125);
         // The guest gets the descriptor limit that it had before the tracer raised its own.
@@ -1232,6 +1232,8 @@ fn startTracedLoader(root: linux.fd_t, session: linux.pid_t, wake_fd: linux.fd_t
                 linux.errno(linux.setresuid(caller.uid, caller.uid, caller.uid)) != .SUCCESS)
                 linux.exit(125);
         }
+        // The filter comes last so that the setup calls above run untraced.
+        if (arm and !installArmTraceFilter()) linux.exit(125);
         _ = linux.execve("/proc/self/exe", @ptrCast(&argv), &.{null});
         linux.exit(125);
     }
@@ -1426,6 +1428,7 @@ fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wak
     if (display) |value| desktop.* = .{ .pid = pid, .display = value };
     generation.* = next_generation;
     processes.putAssumeCapacity(pid, .{
+        .launching = true,
         .working_directory = working_directory,
         // launchd clears its own bootstrap port, so the job gets the root bootstrap that launchd serves.
         .bootstrap_port = if (launchd.launchd_root_bootstrap) |bootstrap| .{ .endpoint = bootstrap } else if (launchd.bootstrap_port == .none) .builtin else launchd.bootstrap_port,
@@ -1468,7 +1471,7 @@ pub fn completeSpawn(processes: *TraceProcesses, child: linux.pid_t, outcome: is
         regs.eflags = (regs.eflags & ~@as(usize, 1)) | @intFromBool(result < 0);
     }
     writeRegisters(parent, &regs) catch |err| return if (err == error.TraceeUnavailable) {} else err;
-    request(ptrace.SYSCALL, parent, 0, 0) catch |err| if (err != error.TraceeUnavailable) return err;
+    resumeTracee(parent, parent_state) catch |err| if (err != error.TraceeUnavailable) return err;
 }
 
 pub fn setDarwinEntry(regs: *Registers, entry: usize, stack: usize) void {
