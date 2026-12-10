@@ -11,6 +11,7 @@ const cpu = @import("../cpu.zig");
 const filesystem = @import("../filesystem.zig");
 const guest_process = @import("../process.zig");
 const mach = @import("../mach.zig");
+const syscall_gate = @import("../syscall_gate.zig");
 const trace = @import("../trace.zig");
 const trace_events = @import("events.zig");
 const trace_gpu = @import("gpu.zig");
@@ -257,6 +258,11 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         return .next_event;
     }
     state.open_lock = null;
+    if (state.mark_plain_open) {
+        state.mark_plain_open = false;
+        if (result >= 0 and isRegularDescriptor(stopped_pid, @intCast(result)))
+            syscall_gate.markPlain(stopped_pid, @intCast(result), true);
+    }
     if (state.workqueue_return) {
         state.workqueue_return = false;
         if (state.workqueue_return_event) |event| {
@@ -1042,4 +1048,12 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
     writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
     state.pending = false;
     return .proceed;
+}
+
+fn isRegularDescriptor(pid: linux.pid_t, fd: usize) bool {
+    var path: [48:0]u8 = undefined;
+    _ = std.fmt.bufPrintSentinel(&path, "/proc/{d}/fd/{d}", .{ pid, fd }, 0) catch return false;
+    var stat: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, &path, 0, .{ .TYPE = true }, &stat)) != .SUCCESS) return false;
+    return stat.mode & linux.S.IFMT == linux.S.IFREG;
 }

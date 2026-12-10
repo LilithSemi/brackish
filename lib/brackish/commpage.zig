@@ -2,7 +2,7 @@ const std = @import("std");
 const linux = std.os.linux;
 
 const arm = @import("builtin").cpu.arch == .aarch64;
-const base = if (arm) 0x0000000fffffc000 else 0x00007fffffe00000;
+pub const base = if (arm) 0x0000000fffffc000 else 0x00007fffffe00000;
 const readonly_base = if (arm) 0x0000000fffff4000 else base;
 
 /// Stack bytes below the installer frame that the caller can still use.
@@ -64,6 +64,10 @@ pub fn install(topology: @import("cpu.zig").Topology, live_stack_top: ?usize) !v
             std.mem.writeInt(u64, standard[offset..][0..8], @intCast(boot_time), .little);
             if (arm) std.mem.writeInt(u64, readonly[offset..][0..8], @intCast(boot_time), .little);
         }
+    }
+    if (arm) {
+        const gate = @import("syscall_gate.zig");
+        gate.install(@ptrCast(&standard[gate.commpage_offset]));
     }
     if (linux.errno(linux.mprotect(address, end - start, .{ .READ = true })) != .SUCCESS)
         return error.CommpageProtectFailed;

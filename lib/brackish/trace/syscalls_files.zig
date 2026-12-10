@@ -11,6 +11,7 @@ const filesystem = @import("../filesystem.zig");
 const guest_process = @import("../process.zig");
 const library_overlay = @import("../library_overlay.zig");
 const memory_backing = @import("../MachMemoryBacking.zig");
+const syscall_gate = @import("../syscall_gate.zig");
 const routes = @import("../routes.zig");
 const sandbox_profile = @import("../sandbox_profile.zig");
 const trace = @import("../trace.zig");
@@ -754,6 +755,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                         .APPEND = args[2] & 0x8 != 0,
                         .ASYNC = args[2] & 0x40 != 0,
                     };
+                    if (flags.APPEND) syscall_gate.markPlain(stopped_pid, @intCast(fd), false);
                     setArguments(regs, .{ args[0], linux.F.SETFL, @as(u32, @bitCast(flags)), 0, 0, 0 });
                     state.restore_args = args;
                     host_number.* = @backingInt(linux.SYS.fcntl);
@@ -1006,6 +1008,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 },
             };
             if (guestOpenFlags(flags & ~lock_flags)) |translated_flags| {
+                state.mark_plain_open = !translated_flags.PATH and !translated_flags.APPEND;
                 var open_flags = translated_flags;
                 var base_buffer: [linux.PATH_MAX]u8 = undefined;
                 const base = guestPathBase(stopped_pid, root_fd, task_state.working_directory.path(), dirfd, first, &base_buffer) catch |err| {
@@ -1162,6 +1165,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     host_number.* = @backingInt(linux.SYS.fcntl);
                     state.return_dup_target = to;
                 } else {
+                    syscall_gate.markPlain(stopped_pid, to, false);
                     state.duplicate_descriptor = @bitCast(from);
                     setArguments(regs, .{ from, to, 0, 0, 0, 0 });
                     host_number.* = @backingInt(linux.SYS.dup3);
@@ -1190,6 +1194,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     state.emulated_result = syscallError(.PERM);
                     break :close_call;
                 }
+                if (fd >= 0) syscall_gate.markPlain(stopped_pid, @intCast(fd), false);
                 task_state.workqueue.closeDescriptorSources(fd);
                 closeEventDescriptor(task_state, fd);
                 host_number.* = @backingInt(linux.SYS.close);

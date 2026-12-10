@@ -40,6 +40,7 @@ const cpu = @import("cpu.zig");
 const sysctl = @import("sysctl.zig");
 const routes = @import("routes.zig");
 const commpage = @import("commpage.zig");
+const syscall_gate = @import("syscall_gate.zig");
 
 const descriptor_notification = @import("descriptor_notification.zig");
 const sandbox_profile = @import("sandbox_profile.zig");
@@ -202,14 +203,8 @@ pub fn resumeToEntry(pid: linux.pid_t) !void {
 }
 
 pub fn installArmTraceFilter() bool {
-    const Instruction = extern struct { code: u16, yes: u8 = 0, no: u8 = 0, value: u32 };
-    const Program = extern struct { length: u16, instructions: [*]const Instruction };
-    const instructions = [_]Instruction{
-        .{ .code = 0x20, .value = @offsetOf(linux.SECCOMP.data, "nr") }, // LD W ABS
-        .{ .code = 0x15, .no = 1, .value = descriptor_notification.syscall_number }, // JEQ 8193
-        .{ .code = 0x06, .value = linux.SECCOMP.RET.ALLOW }, // the notification filter decides
-        .{ .code = 0x06, .value = linux.SECCOMP.RET.TRACE },
-    };
+    const Program = extern struct { length: u16, instructions: [*]const syscall_gate.Instruction };
+    const instructions = syscall_gate.filter(descriptor_notification.syscall_number);
     const program: Program = .{ .length = instructions.len, .instructions = &instructions };
     if (linux.errno(linux.prctl(38, 1, 0, 0, 0)) != .SUCCESS) return false; // PR_SET_NO_NEW_PRIVS
     return linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)) == .SUCCESS;
@@ -788,6 +783,8 @@ pub const TraceState = struct {
         result: isize = 0,
     } = null,
     pthread_registration: ?PthreadRegistration = null,
+    // Set when the open that is running can give a plain descriptor.
+    mark_plain_open: bool = false,
     workqueue: Workqueue = .{},
     semaphore_wait: ?SemaphoreWait = null,
     destroyed_semaphore: ?u32 = null,
@@ -2411,6 +2408,19 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         if (info.arch != (if (arm) @as(u32, 0xc00000b7) else 0xc000003e)) return error.UnexpectedSyscallArchitecture;
         if (seccomp_stop) {
             if (info.op != 3) return error.UnexpectedSyscallStop;
+            if (info.instruction_pointer == syscall_gate.gate_return) {
+                // The gate allows only fixed calls. Any other call there gets ENOSYS.
+                // A skipped call keeps x0, so set the result first.
+                var gate_regs: Registers = undefined;
+                readRegisters(stopped_pid, &gate_regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                gate_regs.x[0] = @bitCast(@as(isize, -@as(isize, @intFromEnum(linux.E.NOSYS))));
+                writeRegisters(stopped_pid, &gate_regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                var skip: i32 = -1;
+                var iov: std.posix.iovec = .{ .base = @ptrCast(&skip), .len = @sizeOf(i32) };
+                request(ptrace.SETREGSET, stopped_pid, 0x404, @intFromPtr(&iov)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err; // NT_ARM_SYSTEM_CALL
+                request(ptrace.CONT, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                continue;
+            }
             info.op = 1;
         }
         var regs: Registers = undefined;
@@ -2419,6 +2429,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (info.data[0] != @backingInt(linux.SYS.close)) return error.UnexpectedSyscallStop;
                 state.fork_close_started = true;
             } else if (info.op == 2 and state.fork_close_started) {
+                syscall_gate.markPlain(stopped_pid, @intCast(state.fork_descriptor_closes.items[state.fork_descriptor_closes.items.len - 1]), false);
                 _ = state.fork_descriptor_closes.pop();
                 if (state.fork_descriptor_closes.items.len == 0) {
                     state.fork_descriptor_closes.deinit(allocator);
@@ -2781,6 +2792,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     .metadata_policy = metadata_policy,
                     .filesystem_policy = filesystem_policy,
                 };
+                state.mark_plain_open = false;
                 const handled = try trace_syscalls_files.dispatch(&syscall_context, &syscall_entry) orelse
                     try trace_syscalls_tasks.dispatch(&syscall_context, &syscall_entry) orelse
                     try trace_syscalls_events.dispatch(&syscall_context, &syscall_entry) orelse

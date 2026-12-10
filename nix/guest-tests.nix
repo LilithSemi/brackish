@@ -58,6 +58,7 @@ let
     "hello_bootstrap_root"
     "hello_keychain_lookup"
     "hello_volume_space"
+    "hello_fastpath"
     "hello_limits"
     "hello_volumes"
     "hello_nullfs"
