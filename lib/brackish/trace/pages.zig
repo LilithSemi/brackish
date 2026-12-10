@@ -13,13 +13,13 @@ pub const HostMaps = struct {
     pid: linux.pid_t,
 
     pub fn hostProtection(self: HostMaps, page: usize) ?GuestPages.Protection {
-        const mapping = guest_process.nextMapping(self.pid, page) orelse return null;
+        const mapping = guest_process.mappingSpan(self.pid, page) orelse return null;
         if (mapping.start > page) return null;
-        return @intCast(mapping.protection & 7);
+        return @intCast(mapping.protection);
     }
 
     pub fn hostVacant(self: HostMaps, range: GuestPages.Range) bool {
-        const mapping = guest_process.nextMapping(self.pid, range.start) orelse return true;
+        const mapping = guest_process.mappingSpan(self.pid, range.start) orelse return true;
         return mapping.start >= range.end;
     }
 };

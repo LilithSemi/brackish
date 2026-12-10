@@ -459,3 +459,22 @@ test "a range is vacant only when every guest page in it is unmapped" {
     try testing.expect(!try pages.vacant(0xd000c000, 2 * host_size, lookup));
     try testing.expect(!try pages.vacant(0xd002c000, guest_size, lookup));
 }
+
+test "unmapping the edge of an untracked host_size page asks the host once per edge" {
+    const Counting = struct {
+        calls: *usize,
+
+        pub fn hostProtection(self: @This(), page: usize) ?Protection {
+            self.calls.* += 1;
+            return if (page == 0xe0000000 or page == 0xe0010000) read_write else null;
+        }
+    };
+    var calls: usize = 0;
+    const pages = init(guest_size, host_size);
+    const plan = try pages.planUnmap(0xe000c000, host_size, Counting{ .calls = &calls });
+    try expectSteps(&.{}, plan);
+    try testing.expectEqual(2, calls);
+    try testing.expectEqual(0xe0000000, plan.updates[0].?.page);
+    try testing.expectEqual(0xe0010000, plan.updates[1].?.page);
+    try testing.expectEqual(unmapped, plan.updates[0].?.slots[3]);
+}

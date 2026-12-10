@@ -443,6 +443,47 @@ pub fn mappedImage(pid: linux.pid_t, address: usize, buffer: []u8) ?struct { nam
     return .{ .name = std.fs.path.basename(region.path), .offset = region.offset + (address - region.start) };
 }
 
+const MapQuery = extern struct {
+    size: u64 = @sizeOf(MapQuery),
+    query_flags: u64 = covering_or_next,
+    query_addr: u64,
+    vma_start: u64 = 0,
+    vma_end: u64 = 0,
+    vma_flags: u64 = 0,
+    vma_page_size: u64 = 0,
+    vma_offset: u64 = 0,
+    inode: u64 = 0,
+    dev_major: u32 = 0,
+    dev_minor: u32 = 0,
+    vma_name_size: u32 = 0,
+    build_id_size: u32 = 0,
+    vma_name_addr: u64 = 0,
+    build_id_addr: u64 = 0,
+
+    const covering_or_next = 0x10;
+};
+
+pub const Span = struct { start: usize, end: usize, protection: u32 };
+
+/// Return the mapping that holds `address`, or else the next one above it. One ioctl on the maps
+/// file finds it. A kernel without that ioctl gets the result from a scan of the file.
+pub fn mappingSpan(pid: linux.pid_t, address: usize) ?Span {
+    var path: [64]u8 = undefined;
+    const maps = std.fmt.bufPrintSentinel(&path, "/proc/{d}/maps", .{pid}, 0) catch unreachable;
+    const opened = linux.openat(linux.AT.FDCWD, maps.ptr, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    var query: MapQuery = .{ .query_addr = address };
+    switch (linux.errno(linux.ioctl(fd, linux.IOCTL.IOWR('f', 17, MapQuery), @intFromPtr(&query)))) {
+        .SUCCESS => return .{ .start = query.vma_start, .end = query.vma_end, .protection = @intCast(query.vma_flags & 7) },
+        .NOENT => return null,
+        else => {},
+    }
+    const mapping = nextMapping(pid, address) orelse return null;
+    return .{ .start = mapping.start, .end = mapping.end, .protection = mapping.protection & 7 };
+}
+
 pub const Mapping = struct {
     start: usize,
     end: usize,
@@ -666,4 +707,18 @@ fn parseStat(pid: linux.pid_t, guest_parent: u32, stat: []const u8, boot_us: ?i6
     const guest_name = comm[name_prefix.len..];
     @memcpy(entry.name[0..guest_name.len], guest_name);
     return entry;
+}
+
+test "mappingSpan matches the scanned mapping" {
+    const pid = linux.getpid();
+    const page = std.heap.pageSize();
+    const probe = std.mem.alignBackward(usize, @intFromPtr(&pid), page);
+    const span = mappingSpan(pid, probe) orelse return error.TestUnexpectedResult;
+    const scanned = nextMapping(pid, probe) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(scanned.start, span.start);
+    try std.testing.expectEqual(scanned.end, span.end);
+    try std.testing.expectEqual(scanned.protection & 7, span.protection);
+    const gap = mappingSpan(pid, span.end - 1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(span.start, gap.start);
+    try std.testing.expectEqual(null, mappingSpan(pid, std.math.maxInt(usize) - page + 1));
 }
