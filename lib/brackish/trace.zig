@@ -1262,6 +1262,9 @@ fn configdIdentity(root: linux.fd_t) ?[32]u8 {
     return identity;
 }
 
+/// Time that launchd has to publish its root bootstrap port. The daemon waits 10 s for the start reply.
+const launchd_bootstrap_timeout = 8 * std.time.ns_per_s;
+
 // The guest child starts on this stack. Then the x86_64 commpage can replace
 // the host main stack, which can contain the commpage address.
 var guest_bootstrap_stack: [256 * 1024]u8 align(16) = undefined;
@@ -1647,6 +1650,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     if (services[1]) |service| config_pid = service.pid;
     if (services[4]) |service| notify_pid = service.pid;
     var service_deadline: ?u64 = monotonicTicks() +| 2 * std.time.ns_per_s;
+    var launchd_deadline: ?u64 = null;
     // SIGCHLD can be delivered to a sibling host thread in embedded callers.
     const notification = if (dedicated_tracer) TraceStopNotification.init() else null;
     defer if (notification) |stop| stop.deinit();
@@ -1693,17 +1697,25 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             if (ready or monotonicTicks() >= deadline) {
                 try resumeTracee(main_pid, processes.getPtr(main_pid) orelse return error.TraceeUnavailable);
                 service_deadline = null;
-                if (active_job_channel) |fd| JobChannel.reply(fd, "R");
+                if (active_job_channel != null) launchd_deadline = monotonicTicks() +| launchd_bootstrap_timeout;
+            }
+        }
+        if (launchd_deadline) |deadline| {
+            const known = if (processes.get(main_pid)) |launchd| launchd.launchd_root_bootstrap != null else true;
+            if (known or monotonicTicks() >= deadline) {
+                launchd_deadline = null;
+                if (active_job_channel) |fd| JobChannel.reply(fd, if (known) "R" else "ELaunchdBootstrapTimedOut");
             }
         }
         var raw_status: i32 = undefined;
         const ready = if (parked_stops != 0) readyParkedStop(&processes, &raw_status) else null;
+        const pending_deadline = service_deadline orelse launchd_deadline;
         const base_deadline = if (keychain_job.future != null)
-            @min(service_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 10 * std.time.ns_per_ms)
+            @min(pending_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 10 * std.time.ns_per_ms)
         else if (desktop_job != null)
-            @min(service_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 100 * std.time.ns_per_ms)
+            @min(pending_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 100 * std.time.ns_per_ms)
         else
-            service_deadline;
+            pending_deadline;
         const trace_deadline = if (usb_host.needsPolling())
             @min(base_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 20 * std.time.ns_per_ms)
         else
