@@ -46,6 +46,7 @@ let
   ++ lib.optionals arm64 [
     "hello_dyld"
     "hello_threads"
+    "hello_fair"
     "hello_cond"
     "hello_dispatch"
     "hello_timer"

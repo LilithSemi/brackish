@@ -1123,28 +1123,63 @@ const TraceStopNotification = struct {
     }
 };
 
-fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, jobs: ?linux.fd_t, stops_since_scan: *u8) !?linux.pid_t {
+/// Stops that the kernel reported and the tracer has not served yet. The
+/// kernel reports stopped threads in a fixed order, so a thread that stops very
+/// often would hide the stops of older threads. Collecting every pending stop
+/// before serving any of them gives each stopped thread one turn per round.
+const StopQueue = struct {
+    const Entry = struct { pid: linux.pid_t, status: i32 };
+
+    entries: [256]Entry = undefined,
+    head: usize = 0,
+    len: usize = 0,
+    served_since_scan: u8 = 0,
+
+    fn pop(self: *StopQueue) ?Entry {
+        if (self.len == 0) return null;
+        const entry = self.entries[self.head];
+        self.head = (self.head + 1) % self.entries.len;
+        self.len -= 1;
+        return entry;
+    }
+
+    fn fill(self: *StopQueue, flags: u32) !void {
+        while (self.len < self.entries.len) {
+            var status: i32 = undefined;
+            const waited = linux.waitpid(-1, &status, flags | 1);
+            switch (linux.errno(waited)) {
+                .SUCCESS => {
+                    if (waited == 0) return;
+                    self.entries[(self.head + self.len) % self.entries.len] = .{ .pid = @intCast(waited), .status = status };
+                    self.len += 1;
+                },
+                .INTR => {},
+                else => return if (self.len != 0) {} else error.WaitFailed,
+            }
+        }
+    }
+};
+
+fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, jobs: ?linux.fd_t, queue: *StopQueue) !?linux.pid_t {
     // __WALL includes ptrace stops. __WNOTHREAD keeps the wait local to
     // this host thread when the library is used concurrently.
     // While an event worker is parked at syscall exit, check its event sources
     // between ptrace stops so it can run even when the guest is idle.
     const trace_wait_flags = 0x60000000;
     while (true) {
-        // Drain a bounded batch of queued stops before scanning all workers.
+        // Serve a bounded batch of queued stops before scanning all workers.
         // Scan immediately when the queue empties, before blocking.
-        if (stops_since_scan.* < 16) {
-            const queued = linux.waitpid(-1, status, trace_wait_flags | 1);
-            switch (linux.errno(queued)) {
-                .SUCCESS => if (queued != 0) {
-                    stops_since_scan.* += 1;
-                    return @intCast(queued);
-                },
-                .INTR => continue,
-                else => return error.WaitFailed,
+        if (queue.served_since_scan < 16) {
+            if (queue.len == 0) try queue.fill(trace_wait_flags);
+            if (queue.pop()) |entry| {
+                queue.served_since_scan += 1;
+                status.* = entry.status;
+                return entry.pid;
             }
         }
-        stops_since_scan.* = 0;
+        queue.served_since_scan = 0;
         const parked = try serviceWorkqueueSources(processes, mach_words);
+        if (queue.len != 0) continue;
         const result = linux.waitpid(-1, status, trace_wait_flags | @as(u32, if (parked or deadline != null or jobs != null) 1 else 0));
         switch (linux.errno(result)) {
             .SUCCESS => {
@@ -1663,7 +1698,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     } else null;
     defer if (keychain_host) |host| keychain_job.cancel(host.io);
     var parked_stops: usize = 0;
-    var stops_since_workqueue_scan: u8 = 0;
+    var stop_queue: StopQueue = .{};
     var active_job_channel = if (starts_launchd) job_channel else null;
     var joined_job_namespace = false;
     var desktop_job: ?DesktopJob = null;
@@ -1720,7 +1755,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             @min(base_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 20 * std.time.ns_per_ms)
         else
             base_deadline;
-        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stops_since_workqueue_scan)) orelse continue;
+        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stop_queue)) orelse continue;
         const status: u32 = @bitCast(raw_status);
         const state = processes.getPtr(stopped_pid) orelse {
             // The automatically attached child can report its initial stop
@@ -2220,15 +2255,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     continue;
                 }
             }
-            if (arm and stop_signal == @backingInt(linux.SIG.ILL) and status >> 16 == 0 and !loader.hostHasPointerAuthentication()) {
-                const emulated = emulatePointerAuthentication(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                if (emulated) {
-                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                    continue;
-                }
-            }
             if (arm and stop_signal == @backingInt(linux.SIG.ILL) and status >> 16 == 0) {
-                const emulated = emulateMissingInstruction(stopped_pid, &state.jit_write_protect) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                const emulated = emulateIllegalInstruction(stopped_pid, &state.jit_write_protect) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 if (emulated) {
                     resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     continue;
@@ -3356,9 +3384,7 @@ fn patchGuestInstruction(pid: linux.pid_t, target: usize, replacement: u32) !voi
 
 const authenticated_mask: u64 = 0x0000ffffffffffff;
 
-/// The x86_64 guest runs with rdtsc disabled. Complete a faulting rdtsc or
-/// rdtscp with a counter that the commpage converts to CLOCK_MONOTONIC.
-fn emulatePointerAuthentication(pid: linux.pid_t) !bool {
+fn emulateIllegalInstruction(pid: linux.pid_t, jit_write_protect: *u64) !bool {
     var info: linux.siginfo_t = undefined;
     try request(ptrace.GETSIGINFO, pid, 0, @intFromPtr(&info));
     if (info.code <= 0) return false; // Sent by a process, not raised by an instruction.
@@ -3366,6 +3392,11 @@ fn emulatePointerAuthentication(pid: linux.pid_t) !bool {
     try readRegisters(pid, &regs);
     var instruction: u32 = undefined;
     if (!readGuest(pid, regs.pc, std.mem.asBytes(&instruction))) return false;
+    if (!loader.hostHasPointerAuthentication() and try emulatePointerAuthentication(pid, &regs, instruction)) return true;
+    return emulateMissingInstruction(pid, &regs, instruction, jit_write_protect);
+}
+
+fn emulatePointerAuthentication(pid: linux.pid_t, regs: *Registers, instruction: u32) !bool {
     const emulation = loader.emulatedPointerAuthentication(instruction) orelse return false;
     const next = regs.pc + 4;
     switch (emulation) {
@@ -3395,25 +3426,19 @@ fn emulatePointerAuthentication(pid: linux.pid_t) !bool {
             regs.pc = next;
         },
     }
-    try writeRegisters(pid, &regs);
+    try writeRegisters(pid, regs);
     return true;
 }
 
-fn emulateMissingInstruction(pid: linux.pid_t, jit_write_protect: *u64) !bool {
+fn emulateMissingInstruction(pid: linux.pid_t, regs: *Registers, instruction: u32, jit_write_protect: *u64) !bool {
     const enabled = ArmEmulation.Features.missingOnHost();
-    var info: linux.siginfo_t = undefined;
-    try request(ptrace.GETSIGINFO, pid, 0, @intFromPtr(&info));
-    if (info.code <= 0) return false; // Sent by a process, not raised by an instruction.
-    var regs: Registers = undefined;
-    try readRegisters(pid, &regs);
-    var instruction: u32 = undefined;
-    if (!readGuest(pid, regs.pc, std.mem.asBytes(&instruction))) return false;
     if (!ArmEmulation.recognizes(instruction, enabled)) return false;
 
     var fp: ArmEmulation.FpState = undefined;
     var iov: std.posix.iovec = .{ .base = @ptrCast(&fp), .len = @sizeOf(ArmEmulation.FpState) };
     try request(ptrace.GETREGSET, pid, nt_prfpreg, @intFromPtr(&iov));
     if (iov.len != @sizeOf(ArmEmulation.FpState)) return error.UnexpectedRegisters;
+    const loaded = fp;
     var state: ArmEmulation.State = .{
         .x = regs.x,
         .sp = regs.sp,
@@ -3447,12 +3472,16 @@ fn emulateMissingInstruction(pid: linux.pid_t, jit_write_protect: *u64) !bool {
     fp.v = state.v;
     fp.fpsr = state.fpsr;
     jit_write_protect.* = state.jit_write_protect;
-    iov.len = @sizeOf(ArmEmulation.FpState);
-    try request(ptrace.SETREGSET, pid, nt_prfpreg, @intFromPtr(&iov));
-    try writeRegisters(pid, &regs);
+    if (!std.mem.eql(u8, std.mem.asBytes(&fp), std.mem.asBytes(&loaded))) {
+        iov.len = @sizeOf(ArmEmulation.FpState);
+        try request(ptrace.SETREGSET, pid, nt_prfpreg, @intFromPtr(&iov));
+    }
+    try writeRegisters(pid, regs);
     return true;
 }
 
+/// The x86_64 guest runs with rdtsc disabled. Complete a faulting rdtsc or
+/// rdtscp with a counter that the commpage converts to CLOCK_MONOTONIC.
 fn emulateTimestampCounter(pid: linux.pid_t) !bool {
     var regs: Registers = undefined;
     try readRegisters(pid, &regs);
