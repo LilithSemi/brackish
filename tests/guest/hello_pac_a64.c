@@ -107,6 +107,34 @@ void start_c(long *sp)
 		((fn4)mem)(0, (u64)buf, 0, 0);
 		check("eor3 (SHA3)", buf[0] == (0x0f0full ^ 0x3333ull ^ 0x00ffull) && buf[1] == (0xf0f0ull ^ 0x5555ull ^ 0xff00ull));
 	}
+	{
+		// sha512h q0, q1, v2.2d and sha512su0 v0.2d, v1.2d: the host may lack the SHA512 words
+		u32 code[] = { 0x3dc00020 /* ldr q0,[x1] */, 0x3dc00421 /* ldr q1,[x1,#16] */, 0x3dc00822 /* ldr q2,[x1,#32] */,
+		               0xce628020 /* sha512h q0, q1, v2.2d */, 0x3d800020 /* str q0,[x1] */, 0xd65f03c0 };
+		u64 buf[6] = { 0x0123456789abcdefull, 0xfedcba9876543210ull, 0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull,
+		               0x3c6ef372fe94f82bull, 0xa54ff53a5f1d36f1ull };
+		for (unsigned i = 0; i < sizeof(code) / 4; i++)
+			mem[i] = code[i];
+		__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0\n\tdsb ish\n\tisb" : : "r"(mem) : "memory");
+		((fn4)mem)(0, (u64)buf, 0, 0);
+		check("sha512h (SHA512)", buf[0] == 0x2203e83c3f48b86aull && buf[1] == 0x445c1c379ba7ff63ull);
+		code[3] = 0xcec08020;
+		buf[0] = 0x0123456789abcdefull, buf[1] = 0xfedcba9876543210ull;
+		for (unsigned i = 0; i < sizeof(code) / 4; i++)
+			mem[i] = code[i];
+		__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0\n\tdsb ish\n\tisb" : : "r"(mem) : "memory");
+		((fn4)mem)(0, (u64)buf, 0, 0);
+		check("sha512su0 (SHA512)", buf[0] == 0x6f907deb1d5cb34dull && buf[1] == 0x3c97a3b1c81ed3efull);
+	}
+	{
+		// fmov d1, x0 then fjcvtzs w0, d1: 4294967301.0 is 5 modulo 2^32
+		u32 code[] = { 0x9e670001, 0x1e7e0020, 0xd65f03c0 };
+		union { double d; u64 u; } v = { .d = 4294967301.0 };
+		for (unsigned i = 0; i < sizeof(code) / 4; i++)
+			mem[i] = code[i];
+		__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0\n\tdsb ish\n\tisb" : : "r"(mem) : "memory");
+		check("fjcvtzs (JSCVT)", (((fn4)mem)(v.u, 0, 0, 0) & 0xffffffffull) == 5);
+	}
 	darwin_call(1, 0, 0, 0, 0, 0, 0);
 }
 

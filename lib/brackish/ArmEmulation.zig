@@ -1,4 +1,4 @@
-//! Emulation of arm64 instructions that the host CPU may lack: SHA3, FEAT_LSE
+//! Emulation of arm64 instructions that the host CPU may lack: SHA3, SHA512, FJCVTZS, FEAT_LSE
 //! atomics, FEAT_LRCPC LDAPR, FEAT_LRCPC2 LDAPUR and STLUR, FEAT_DotProd and half-precision FCMP and FMOV.
 //! The decoder works on a register snapshot and a memory interface, so it
 //! does not depend on the tracer.
@@ -10,22 +10,26 @@ comptime {
     std.debug.assert(builtin.cpu.arch.endian() == .little);
 }
 
-pub const Family = enum { sha3, lse, lrcpc, lrcpc2, dotprod, fp16 };
+pub const Family = enum { sha3, sha512, jscvt, lse, lrcpc, lrcpc2, dotprod, fp16 };
 
 /// Families that the caller wants emulated.
 pub const Features = struct {
     sha3: bool = false,
+    sha512: bool = false,
+    jscvt: bool = false,
     lse: bool = false,
     lrcpc: bool = false,
     lrcpc2: bool = false,
     dotprod: bool = false,
     fp16: bool = false,
 
-    pub const all: Features = .{ .sha3 = true, .lse = true, .lrcpc = true, .lrcpc2 = true, .dotprod = true, .fp16 = true };
+    pub const all: Features = .{ .sha3 = true, .sha512 = true, .jscvt = true, .lse = true, .lrcpc = true, .lrcpc2 = true, .dotprod = true, .fp16 = true };
 
     pub fn has(self: Features, kind: Family) bool {
         return switch (kind) {
             .sha3 => self.sha3,
+            .sha512 => self.sha512,
+            .jscvt => self.jscvt,
             .lse => self.lse,
             .lrcpc => self.lrcpc,
             .lrcpc2 => self.lrcpc2,
@@ -46,9 +50,13 @@ pub const Features = struct {
         const lrcpc = 1 << 15;
         const ilrcpc = 1 << 26;
         const sha3 = 1 << 17;
+        const sha512 = 1 << 21;
+        const jscvt = 1 << 13;
         const asimddp = 1 << 20;
         return .{
             .sha3 = hwcap & sha3 == 0,
+            .sha512 = hwcap & sha512 == 0,
+            .jscvt = hwcap & jscvt == 0,
             .lse = hwcap & atomics == 0,
             .lrcpc = hwcap & lrcpc == 0,
             .lrcpc2 = hwcap & ilrcpc == 0,
@@ -58,7 +66,7 @@ pub const Features = struct {
     }
 
     pub fn any(self: Features) bool {
-        return self.sha3 or self.lse or self.lrcpc or self.lrcpc2 or self.dotprod or self.fp16;
+        return self.sha3 or self.sha512 or self.jscvt or self.lse or self.lrcpc or self.lrcpc2 or self.dotprod or self.fp16;
     }
 };
 
@@ -91,6 +99,8 @@ pub const Outcome = enum { unhandled, done, fault };
 /// The family an instruction belongs to, or null when no family matches.
 pub fn family(instruction: u32) ?Family {
     if (isSha3(instruction)) return .sha3;
+    if (isSha512(instruction)) return .sha512;
+    if (isJscvt(instruction)) return .jscvt;
     if (isFp16(instruction)) return .fp16;
     if (isDotProduct(instruction)) return .dotprod;
     if (isLoadAcquirePc(instruction)) return .lrcpc;
@@ -125,6 +135,8 @@ pub fn emulate(state: *State, instruction: u32, memory: Memory, enabled: Feature
     if (!enabled.has(found)) return .unhandled;
     const outcome: Outcome = switch (found) {
         .sha3 => emulateSha3(state, instruction),
+        .sha512 => emulateSha512(state, instruction),
+        .jscvt => emulateJscvt(state, instruction),
         .fp16 => emulateFp16(state, instruction),
         .dotprod => emulateDotProduct(state, instruction),
         .lrcpc => emulateLoadAcquirePc(state, instruction, memory),
@@ -145,6 +157,17 @@ fn isSha3(instruction: u32) bool {
         instruction & 0xFFE08000 == 0xCE200000 or // BCAX
         instruction & 0xFFE0FC00 == 0xCE608C00 or // RAX1
         instruction & 0xFFE00000 == 0xCE800000; // XAR
+}
+
+fn isSha512(instruction: u32) bool {
+    return instruction & 0xFFE0FC00 == 0xCE608000 or // SHA512H
+        instruction & 0xFFE0FC00 == 0xCE608400 or // SHA512H2
+        instruction & 0xFFE0FC00 == 0xCE608800 or // SHA512SU1
+        instruction & 0xFFFFFC00 == 0xCEC08000; // SHA512SU0
+}
+
+fn isJscvt(instruction: u32) bool {
+    return instruction & 0xFFFFFC00 == 0x1E7E0000;
 }
 
 fn isFp16(instruction: u32) bool {
@@ -201,6 +224,95 @@ fn emulateSha3(state: *State, instruction: u32) Outcome {
         const rotated: [2]u64 = .{ std.math.rotr(u64, lanes[0], amount), std.math.rotr(u64, lanes[1], amount) };
         state.v[rd] = @bitCast(rotated);
     }
+    return .done;
+}
+
+fn bigSigma0(x: u64) u64 {
+    return std.math.rotr(u64, x, 28) ^ std.math.rotr(u64, x, 34) ^ std.math.rotr(u64, x, 39);
+}
+
+fn bigSigma1(x: u64) u64 {
+    return std.math.rotr(u64, x, 14) ^ std.math.rotr(u64, x, 18) ^ std.math.rotr(u64, x, 41);
+}
+
+fn smallSigma0(x: u64) u64 {
+    return std.math.rotr(u64, x, 1) ^ std.math.rotr(u64, x, 8) ^ (x >> 7);
+}
+
+fn smallSigma1(x: u64) u64 {
+    return std.math.rotr(u64, x, 19) ^ std.math.rotr(u64, x, 61) ^ (x >> 6);
+}
+
+fn choose(x: u64, y: u64, z: u64) u64 {
+    return (x & y) ^ (~x & z);
+}
+
+fn majority(x: u64, y: u64, z: u64) u64 {
+    return (x & y) ^ (x & z) ^ (y & z);
+}
+
+fn emulateSha512(state: *State, instruction: u32) Outcome {
+    const rd = instruction & 0x1F;
+    const rn = instruction >> 5 & 0x1F;
+    const rm = instruction >> 16 & 0x1F;
+    var d: [2]u64 = @bitCast(state.v[rd]);
+    const n: [2]u64 = @bitCast(state.v[rn]);
+    const m: [2]u64 = @bitCast(state.v[rm]);
+    switch (instruction & 0xFFE0FC00) {
+        0xCE608000 => { // SHA512H
+            d[1] +%= bigSigma1(m[1]) +% choose(m[1], n[0], n[1]);
+            const e = m[0] +% d[1];
+            d[0] +%= bigSigma1(e) +% choose(e, m[1], n[0]);
+        },
+        0xCE608400 => { // SHA512H2
+            d[1] +%= bigSigma0(m[0]) +% majority(n[0], m[1], m[0]);
+            d[0] +%= bigSigma0(d[1]) +% majority(d[1], m[0], m[1]);
+        },
+        0xCE608800 => { // SHA512SU1
+            d[0] +%= smallSigma1(n[0]) +% m[0];
+            d[1] +%= smallSigma1(n[1]) +% m[1];
+        },
+        else => { // SHA512SU0
+            d[0] +%= smallSigma0(d[1]);
+            d[1] +%= smallSigma0(n[0]);
+        },
+    }
+    state.v[rd] = @bitCast(d);
+    return .done;
+}
+
+/// FJCVTZS: JavaScript double to int32 conversion with NZCV set to 0Z00.
+fn emulateJscvt(state: *State, instruction: u32) Outcome {
+    const rd = instruction & 0x1F;
+    const rn = instruction >> 5 & 0x1F;
+    const bits: u64 = @truncate(state.v[rn]);
+    const exponent: i32 = @as(i32, @intCast(bits >> 52 & 0x7FF)) - 1023;
+    const negative = bits >> 63 == 1;
+    const value: f64 = @bitCast(bits);
+    var result: u32 = 0;
+    var exact = true;
+    if (exponent == 1024) {
+        exact = false;
+        state.fpsr |= 1;
+    } else if (exponent >= 0) {
+        const mantissa: u64 = bits & ((1 << 52) - 1) | (1 << 52);
+        const wide: u64 = if (exponent >= 52)
+            (if (exponent - 52 < 64) mantissa << @intCast(exponent - 52) else 0)
+        else
+            mantissa >> @intCast(52 - exponent);
+        result = @truncate(wide);
+        if (negative) result = 0 -% result;
+        const in_range = @as(f64, @floatFromInt(@as(i32, @bitCast(result)))) == @trunc(value);
+        exact = in_range and @trunc(value) == value;
+        if (!in_range) state.fpsr |= 1 else if (@trunc(value) != value) state.fpsr |= 0x10;
+    } else if (value != 0) {
+        exact = false;
+        state.fpsr |= 0x10;
+    } else if (negative) {
+        exact = false;
+    }
+    if (rd != 31) state.x[rd] = result;
+    state.pstate = state.pstate & ~(@as(u64, 0xF) << 28) | @as(u64, @intFromBool(exact)) << 30;
     return .done;
 }
 
@@ -456,8 +568,8 @@ test "unrelated instructions and disabled families are left alone" {
 
 test "host capability bits select the missing families" {
     const none = Features.missing(0);
-    try std.testing.expect(none.sha3 and none.lse and none.lrcpc and none.lrcpc2 and none.dotprod and none.fp16);
-    const full = Features.missing((1 << 8) | (1 << 9) | (1 << 15) | (1 << 17) | (1 << 20) | (1 << 26));
+    try std.testing.expect(none.sha3 and none.sha512 and none.jscvt and none.lse and none.lrcpc and none.lrcpc2 and none.dotprod and none.fp16);
+    const full = Features.missing((1 << 8) | (1 << 9) | (1 << 13) | (1 << 15) | (1 << 17) | (1 << 20) | (1 << 21) | (1 << 26));
     try std.testing.expect(!full.any());
     try std.testing.expect(Features.missing(1 << 8).sha3);
     try std.testing.expect(!Features.missing(1 << 8).lse);
@@ -740,4 +852,47 @@ test "jit write protect register keeps the written value" {
     state.x[0] = 0;
     try std.testing.expectEqual(Outcome.done, emulate(&state, 0xd53ef1a0, memory, .{}));
     try std.testing.expectEqual(@as(u64, 1), state.x[0]);
+}
+
+test "sha512 instructions match the architecture reference" {
+    var memory: TestMemory = .{};
+    const cases = [_]struct { instruction: u32, result: u128 }{
+        .{ .instruction = 0xce628020, .result = pair(0x445c1c379ba7ff63, 0x2203e83c3f48b86a) }, // sha512h q0, q1, v2.2d
+        .{ .instruction = 0xce628420, .result = pair(0xde444754d57d804e, 0x889fdcd937336a70) }, // sha512h2
+        .{ .instruction = 0xce628820, .result = pair(0x31644dcd9b080cd9, 0x065852c1c7250b2a) }, // sha512su1
+        .{ .instruction = 0xcec08020, .result = pair(0x3c97a3b1c81ed3ef, 0x6f907deb1d5cb34d) }, // sha512su0
+    };
+    for (cases) |case| {
+        var state = testState();
+        state.v[0] = pair(0xfedcba9876543210, 0x0123456789abcdef);
+        state.v[1] = pair(0xbb67ae8584caa73b, 0x6a09e667f3bcc908);
+        state.v[2] = pair(0xa54ff53a5f1d36f1, 0x3c6ef372fe94f82b);
+        try std.testing.expectEqual(Outcome.done, run(&state, case.instruction, &memory));
+        try std.testing.expectEqual(case.result, state.v[0]);
+        try std.testing.expectEqual(@as(u64, 0x4004), state.pc);
+    }
+}
+
+test "fjcvtzs converts like JavaScript and sets Z for exact results" {
+    var memory: TestMemory = .{};
+    const cases = [_]struct { input: f64, result: u32, nzcv: u64, fpsr: u32 }{
+        .{ .input = 3.0, .result = 3, .nzcv = 0x4, .fpsr = 0 },
+        .{ .input = -2.0, .result = 0xFFFFFFFE, .nzcv = 0x4, .fpsr = 0 },
+        .{ .input = 3.75, .result = 3, .nzcv = 0, .fpsr = 0x10 },
+        .{ .input = 0.5, .result = 0, .nzcv = 0, .fpsr = 0x10 },
+        .{ .input = -0.0, .result = 0, .nzcv = 0, .fpsr = 0 },
+        .{ .input = 2147483648.0, .result = 0x80000000, .nzcv = 0, .fpsr = 1 },
+        .{ .input = 4294967296.0, .result = 0, .nzcv = 0, .fpsr = 1 },
+        .{ .input = std.math.inf(f64), .result = 0, .nzcv = 0, .fpsr = 1 },
+        .{ .input = std.math.nan(f64), .result = 0, .nzcv = 0, .fpsr = 1 },
+    };
+    for (cases) |case| {
+        var state = testState();
+        state.v[1] = @as(u64, @bitCast(case.input));
+        state.pstate = 0xF << 28;
+        try std.testing.expectEqual(Outcome.done, run(&state, 0x1e7e0020, &memory)); // fjcvtzs w0, d1
+        try std.testing.expectEqual(case.result, @as(u32, @truncate(state.x[0])));
+        try std.testing.expectEqual(case.nzcv, state.pstate >> 28 & 0xF);
+        try std.testing.expectEqual(case.fpsr, state.fpsr);
+    }
 }
