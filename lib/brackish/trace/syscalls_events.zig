@@ -6,6 +6,7 @@ const linux = std.os.linux;
 const arm = builtin.cpu.arch == .aarch64;
 const filesystem = @import("../filesystem.zig");
 const sandbox_profile = @import("../sandbox_profile.zig");
+const overlay = @import("../overlay.zig");
 const trace = @import("../trace.zig");
 const trace_events = @import("events.zig");
 const trace_guest_memory = @import("guest_memory.zig");
@@ -71,6 +72,27 @@ const workloopWaitArguments = trace.workloopWaitArguments;
 const workqueueStackArguments = trace.workqueueStackArguments;
 const workqueue_event_capacity = trace.workqueue_event_capacity;
 const workqueue_stack_size = trace.workqueue_stack_size;
+
+/// True for the session Wayland socket, with or without the /private prefix.
+fn isDisplaySocket(path: []const u8) bool {
+    const runtime_path = if (std.mem.startsWith(u8, path, "/private/")) path["/private".len..] else path;
+    if (!std.mem.startsWith(u8, runtime_path, overlay.guest_runtime_parent ++ "/")) return false;
+    return std.mem.startsWith(u8, std.Io.Dir.path.basename(path), "wayland-");
+}
+
+// A process that may look up the window server also uses the display socket and shared memory.
+fn reachesWindowServer(sandbox: ?GuestSandbox, pid: linux.pid_t) bool {
+    const policy = sandbox orelse return false;
+    return !trace_processes.machLookupDenied(&policy, "com.apple.windowserver.active", false, false, pid);
+}
+
+test "display socket paths" {
+    try std.testing.expect(isDisplaySocket("/private/var/run/user/1000/wayland-0"));
+    try std.testing.expect(isDisplaySocket("/var/run/user/1000/wayland-1"));
+    try std.testing.expect(!isDisplaySocket("/var/run/user/1000/other"));
+    try std.testing.expect(!isDisplaySocket("/tmp/wayland-0"));
+    try std.testing.expect(!isDisplaySocket("/private/tmp/wayland-0"));
+}
 
 /// Return null when no arm handles the syscall number.
 pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) !?SyscallOutcome {
@@ -868,8 +890,9 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 const pinned: filesystem.PinnedPath = .{ .fd = target };
                 var path_buffer: [linux.PATH_MAX]u8 = undefined;
                 const path = pinned.guestPath(root_fd, &path_buffer) catch break :address_socket;
+                const display_socket = isDisplaySocket(path) and reachesWindowServer(task_state.guest_sandbox, stopped_pid);
                 if (!pinned.permits(root_fd, sandbox_profile.file_read_metadata, filesystem_policy) or
-                    !(profile.permits(sandbox_profile.network_outbound, .{ .unix_socket = path }) catch false))
+                    !(display_socket or (profile.permits(sandbox_profile.network_outbound, .{ .unix_socket = path }) catch false)))
                 {
                     kernel_log.print("Seatbelt: pid {d} connect {s} denied\n", .{ state.thread_group orelse stopped_pid, path });
                     break :address_socket;
@@ -942,7 +965,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         bsdNumber(266), bsdNumber(267) => shm_call: {
             // Shared memory currently maps to files under the root.
             // Avoid opening those files through unchecked guest arguments.
-            if (filesystem_policy != null) {
+            if (filesystem_policy != null and !reachesWindowServer(task_state.guest_sandbox, stopped_pid)) {
                 state.emulated_result = syscallError(.OPNOTSUPP);
                 break :shm_call;
             }

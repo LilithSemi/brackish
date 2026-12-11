@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -100,12 +101,39 @@ static int xpc_child(void)
 	return 0;
 }
 
+// shared memory under a file policy is refused unless the profile lets the process look up the window server
+static int shm_child(int lookup)
+{
+	static const char name[] = "/sbtest-shm";
+	const char *profile = lookup ?
+	    "(version 1) (allow default) (deny file-write*)" :
+	    "(version 1) (allow default) (deny file-write*) (deny mach-lookup (global-name \"com.apple.windowserver.active\"))";
+	char *err = NULL;
+	int fd;
+
+	if (sandbox_init(profile, 0, &err) != 0)
+		return 2;
+	if (check("mach-lookup", 2, "com.apple.windowserver.active") != (uint64_t)!lookup)
+		return 3;
+	fd = shm_open(name, O_RDWR | O_CREAT, 0600);
+	if (!lookup)
+		return fd == -1 && errno == EOPNOTSUPP ? 0 : 4;
+	if (fd < 0 || ftruncate(fd, 4096) != 0)
+		return 5;
+	close(fd);
+	return shm_unlink(name) == 0 ? 0 : 6;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "mach"))
 		return mach_child();
 	if (argc > 1 && !strcmp(argv[1], "xpc"))
 		return xpc_child();
+	if (argc > 1 && !strcmp(argv[1], "shm_open"))
+		return shm_child(1);
+	if (argc > 1 && !strcmp(argv[1], "shm_refused"))
+		return shm_child(0);
 	// a child with a version 3 profile answers its own mach-lookup checks
 	pid_t mpid;
 	int mstatus = -1;
@@ -119,6 +147,18 @@ int main(int argc, char **argv)
 		waitpid(mpid, &mstatus, 0);
 	printf("xpc child status %d\n", WIFEXITED(mstatus) ? WEXITSTATUS(mstatus) : -1);
 	CHECK(WIFEXITED(mstatus) && WEXITSTATUS(mstatus) == 0, "xpc-service-name rules match only lookups of XPC services");
+	char *oargv[] = { argv[0], "shm_open", NULL };
+	mstatus = -1;
+	if (posix_spawn(&mpid, argv[0], NULL, NULL, oargv, environ) == 0)
+		waitpid(mpid, &mstatus, 0);
+	printf("shm_open child status %d\n", WIFEXITED(mstatus) ? WEXITSTATUS(mstatus) : -1);
+	CHECK(WIFEXITED(mstatus) && WEXITSTATUS(mstatus) == 0, "a profile that allows the window server lookup can use shared memory");
+	char *rargv[] = { argv[0], "shm_refused", NULL };
+	mstatus = -1;
+	if (posix_spawn(&mpid, argv[0], NULL, NULL, rargv, environ) == 0)
+		waitpid(mpid, &mstatus, 0);
+	printf("shm_refused child status %d\n", WIFEXITED(mstatus) ? WEXITSTATUS(mstatus) : -1);
+	CHECK(WIFEXITED(mstatus) && WEXITSTATUS(mstatus) == 0, "a file policy without the window server lookup still refuses shared memory");
 
 	const char *profile =
 	    "(version 1) (allow default) (deny file-write*)"
