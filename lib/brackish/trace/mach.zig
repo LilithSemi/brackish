@@ -2556,6 +2556,8 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             wakeMachReceivers(processes.getPtr(owner.task).?, owner.task, owner.name, processes, wake_words);
         if (sender_unmap) |range| unmap: {
             state.removed_mapping = range;
+            // Without a host call the send itself is the result.
+            state.emulated_result = 0;
             var call: trace_pages.Call = .{ .number = .munmap, .args = .{ range.start, range.end - range.start, 0, 0, 0, 0 } };
             if (trace_pages.planRange(pid, &task_state.guest_pages, range.start, range.end - range.start, null)) |planned| switch (planned) {
                 .failed => break :unmap,
@@ -2568,6 +2570,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                     state.page_run = page_run;
                 },
             };
+            state.emulated_result = null;
             setArguments(regs, call.args);
             host_number.* = @intCast(@backingInt(call.number));
         }

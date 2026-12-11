@@ -50,6 +50,7 @@ let
     "hello_dispatch"
     "hello_timer"
     "hello_ipc"
+    "hello_ool_service"
     "hello_pthread_exit"
     "hello_ucontext"
     "hello_mach_exception"
