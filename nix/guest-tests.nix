@@ -35,6 +35,7 @@ let
     "root_escape"
     "sandbox_test"
     "sigaltnest"
+    "siginfo_all"
     "hello_restart"
     "hello_spawn_session"
     "hello_exec_args"
