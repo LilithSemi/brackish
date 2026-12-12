@@ -353,6 +353,12 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             host_number.* = @backingInt(linux.SYS.fcntl);
         },
         bsdNumber(443) => state.emulated_result = syscallError(.NOSYS),
+        // sendfile only sends to sockets. A regular file fails like on XNU, so libuv copies the bytes itself.
+        bsdNumber(337) => {
+            var inode: u64 = undefined;
+            const checked = socketInode(stopped_pid, root_fd, @bitCast(@as(u32, @truncate(args[1]))), &inode);
+            state.emulated_result = if (checked != 0) checked else syscallError(.NOSYS);
+        },
         bsdNumber(131) => {
             const fd: linux.fd_t = @bitCast(@as(u32, @truncate(args[0])));
             if (fd < 0 or fd == root_fd) {
