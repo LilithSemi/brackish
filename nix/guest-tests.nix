@@ -72,6 +72,7 @@ let
     "hello_fileport"
     "hello_dmg"
     "condstress"
+    "condmix"
     "sendfile_file"
   ];
   # They need a host device, so run.sh runs them only when BRACKISH_TEST_USB is set.
