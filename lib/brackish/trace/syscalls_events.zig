@@ -564,7 +564,6 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     (if (event_flags & 0x90 != 0) linux.EPOLL.ONESHOT else 0) |
                     (if (event_flags & 0x20 != 0) linux.EPOLL.ET else 0);
                 const op: usize = if (mask == 0) linux.EPOLL.CTL_DEL else if (existing != null) linux.EPOLL.CTL_MOD else linux.EPOLL.CTL_ADD;
-                if (existing == null) try entries.ensureUnusedCapacity(allocator, 1);
                 var event: linux.epoll_event = std.mem.zeroes(linux.epoll_event);
                 event.events = mask;
                 event.data.u64 = @intCast(descriptor);

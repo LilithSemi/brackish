@@ -36,6 +36,7 @@ let
     "sandbox_test"
     "sigaltnest"
     "siginfo_all"
+    "kevent_threads"
     "hello_restart"
     "hello_spawn_session"
     "hello_exec_args"

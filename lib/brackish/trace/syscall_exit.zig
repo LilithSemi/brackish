@@ -871,7 +871,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 if (entry.read == null and entry.write == null) {
                     _ = entries.swapRemove(index);
                 } else entries.items[index] = entry;
-            } else entries.appendAssumeCapacity(entry);
+            } else try entries.append(allocator, entry);
         }
     }
     if (state.event_batch) |*batch| {
