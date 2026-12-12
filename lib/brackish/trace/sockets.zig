@@ -6,6 +6,7 @@ const filesystem = @import("../filesystem.zig");
 const overlay = @import("../overlay.zig");
 const guest_process = @import("../process.zig");
 const sandbox_profile = @import("../sandbox_profile.zig");
+const socket_control = @import("socket_control.zig");
 const trace = @import("../trace.zig");
 const trace_guest_memory = @import("guest_memory.zig");
 const trace_paths = @import("paths.zig");
@@ -379,8 +380,9 @@ pub const DarwinSocketMessage = extern struct {
 const darwin_control_header = 12;
 const linux_control_header = 16;
 const max_socket_rights = 253;
+const max_guest_control = darwin_control_header + max_socket_rights * 4;
 pub const socket_control_offset = @sizeOf(linux.msghdr);
-pub const socket_message_address_offset = socket_control_offset + linux_control_header + max_socket_rights * 4;
+pub const socket_message_address_offset = socket_control_offset + socket_control.capacity;
 
 fn readSocketRights(pid: linux.pid_t, message: DarwinSocketMessage, descriptors: *[max_socket_rights]linux.fd_t) error{ Fault, Invalid, Unsupported }![]linux.fd_t {
     const length = message.control_len;
@@ -459,26 +461,42 @@ pub fn sendAuthorizedUnixMessage(pid: linux.pid_t, group: linux.pid_t, root: lin
     return @bitCast(linux.sendmsg(fd, &header, flags | linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL));
 }
 
-pub fn prepareSocketControl(pid: linux.pid_t, root: linux.fd_t, scratch: usize, message: DarwinSocketMessage, sending: bool) error{ Fault, Invalid, Unsupported, BadDescriptor }!usize {
+// A unix socket can carry descriptors, so the kernel gets room for exactly the
+// descriptors that the guest buffer can hold. Other families get room for IP messages.
+// getsockopt refuses an O_PATH descriptor, so take a real copy of the thread's descriptor.
+fn socketIsInet(pid: linux.pid_t, root: linux.fd_t, fd: linux.fd_t) bool {
+    if (fd < 0 or fd == root) return false;
+    // PIDFD_THREAD is the Linux pidfd_open O_EXCL flag.
+    const owner = linux.pidfd_open(pid, @as(u32, @bitCast(linux.O{ .EXCL = true })));
+    if (linux.errno(owner) != .SUCCESS) return false;
+    defer _ = linux.close(@intCast(owner));
+    const copied = linux.pidfd_getfd(@intCast(owner), fd, 0);
+    if (linux.errno(copied) != .SUCCESS) return false;
+    const descriptor: linux.fd_t = @intCast(copied);
+    defer _ = linux.close(descriptor);
+    var domain: u32 = 0;
+    var length: u32 = @sizeOf(u32);
+    const result = linux.getsockopt(descriptor, linux.SOL.SOCKET, linux.SO.DOMAIN, std.mem.asBytes(&domain), &length);
+    return linux.errno(result) == .SUCCESS and domain != linux.AF.UNIX;
+}
+
+pub fn prepareSocketControl(pid: linux.pid_t, root: linux.fd_t, fd: linux.fd_t, scratch: usize, message: DarwinSocketMessage, sending: bool) error{ Fault, Invalid, Unsupported, BadDescriptor }!usize {
     if (message.control_len == 0) return 0;
-    var control: [linux_control_header + max_socket_rights * 4]u8 = @splat(0);
     if (!sending) {
         if (message.control_len < darwin_control_header + 4) return 0;
-        const length = @min(message.control_len, darwin_control_header + max_socket_rights * 4);
-        if (!readGuest(pid, message.control, control[0..length]) or !writeGuest(pid, message.control, control[0..length])) return error.Fault;
-        return linux_control_header + (length - darwin_control_header) / 4 * 4;
+        var probe: [max_guest_control]u8 = undefined;
+        const length: usize = @min(message.control_len, probe.len);
+        if (!readGuest(pid, message.control, probe[0..length]) or !writeGuest(pid, message.control, probe[0..length])) return error.Fault;
+        if (!socketIsInet(pid, root, fd)) return linux_control_header + (length - darwin_control_header) / 4 * 4;
+        return @min(socket_control.capacity, std.mem.alignBackward(usize, length * 2, 8));
     }
-    var guest_rights: [max_socket_rights]linux.fd_t = undefined;
-    const rights = try readSocketRights(pid, message, &guest_rights);
-    for (rights) |right| if (right == root) return error.BadDescriptor;
-    const descriptors = std.mem.sliceAsBytes(rights);
-    const linux_length = linux_control_header + descriptors.len;
-    @memcpy(control[linux_control_header..linux_length], descriptors);
-    std.mem.writeInt(u64, control[0..8], linux_length, .little);
-    std.mem.writeInt(u32, control[8..12], 1, .little); // Linux SOL_SOCKET
-    std.mem.writeInt(u32, control[12..16], 1, .little); // SCM_RIGHTS
-    if (!writeGuest(pid, scratch + socket_control_offset, control[0..linux_length])) return error.Fault;
-    return linux_length;
+    if (message.control_len > max_guest_control) return error.Invalid;
+    var guest: [max_guest_control]u8 = undefined;
+    if (!readGuest(pid, message.control, guest[0..message.control_len])) return error.Fault;
+    var control: [socket_control.capacity]u8 align(8) = undefined;
+    const length = try socket_control.toLinuxLayout(guest[0..message.control_len], &control, root);
+    if (!writeGuest(pid, scratch + socket_control_offset, control[0..length])) return error.Fault;
+    return length;
 }
 
 pub fn socketFlags(flags: u32, sending: bool) ?u32 {
@@ -510,21 +528,13 @@ pub fn finishSocketMessage(pid: linux.pid_t, scratch: usize, output: usize, mess
     if (!readGuest(pid, scratch + @offsetOf(linux.msghdr, "controllen"), std.mem.asBytes(&length))) return false;
     var output_fields = [2]u32{ 0, translated };
     if (length >= linux_control_header) {
-        var control: [linux_control_header + max_socket_rights * 4]u8 = undefined;
+        var control: [socket_control.capacity]u8 = undefined;
         if (length > control.len or !readGuest(pid, scratch + socket_control_offset, control[0..length])) return false;
-        const used = std.mem.readInt(u64, control[0..8], .little);
-        if (used < linux_control_header or used > length) return false;
-        if (std.mem.readInt(u32, control[8..12], .little) == 1 and std.mem.readInt(u32, control[12..16], .little) == 1) {
-            const darwin_length = used - linux_control_header + darwin_control_header;
-            std.mem.copyForwards(u8, control[darwin_control_header..darwin_length], control[linux_control_header..used]);
-            std.mem.writeInt(u32, control[0..4], @intCast(darwin_length), .little);
-            std.mem.writeInt(u32, control[4..8], 0xffff, .little);
-            std.mem.writeInt(u32, control[8..12], 1, .little);
-            if (darwin_length > message.control_len or !writeGuest(pid, message.control, control[0..darwin_length])) return false;
-            output_fields[0] = @intCast(darwin_length);
-        } else {
-            output_fields[1] |= 0x20; // Darwin MSG_CTRUNC
-        }
+        var darwin: [max_guest_control]u8 = undefined;
+        const converted = socket_control.toDarwinLayout(control[0..length], darwin[0..@min(message.control_len, darwin.len)]);
+        if (converted.length != 0 and !writeGuest(pid, message.control, darwin[0..converted.length])) return false;
+        output_fields[0] = @intCast(converted.length);
+        if (converted.truncated) output_fields[1] |= 0x20; // Darwin MSG_CTRUNC
     }
     const address = std.math.add(usize, output, @offsetOf(DarwinSocketMessage, "control_len")) catch return false;
     if (!writeGuest(pid, address, std.mem.asBytes(&output_fields))) return false;

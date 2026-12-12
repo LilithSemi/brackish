@@ -855,6 +855,15 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                     !writeGuest(stopped_pid, args[4], std.mem.asBytes(&length))) result = syscallError(.FAULT);
             },
         };
+        if (state.return_socket_dont_fragment) |length| {
+            if (result == 0) {
+                var mode: u32 = undefined;
+                if (!readGuest(stopped_pid, scratch_address, std.mem.asBytes(&mode))) return error.GuestScratchUnavailable;
+                const enabled: u32 = @intFromBool(mode == 2 or mode == 3);
+                if ((args[3] != 0 and length != 0 and !writeGuest(stopped_pid, args[3], std.mem.asBytes(&enabled)[0..length])) or
+                    !writeGuest(stopped_pid, args[4], std.mem.asBytes(&length))) result = syscallError(.FAULT);
+            }
+        }
         if (state.return_socket_address) |output| {
             if (result >= 0 and !finishSocketAddress(stopped_pid, scratch_address, output.address, output.length, unix_bindings.items))
                 result = syscallError(.FAULT);

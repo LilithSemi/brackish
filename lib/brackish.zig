@@ -50,6 +50,7 @@ test {
     _ = @import("brackish/trace/usb.zig");
     _ = @import("brackish/trace/volume_mount.zig");
     _ = @import("brackish/trace/sockets.zig");
+    _ = @import("brackish/trace/socket_control.zig");
     _ = @import("brackish/filesystem.zig");
     _ = @import("brackish/GuestPages.zig");
     _ = @import("brackish/macho.zig");

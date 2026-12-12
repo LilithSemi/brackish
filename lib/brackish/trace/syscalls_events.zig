@@ -756,6 +756,35 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 host_number.* = if (get) @backingInt(linux.SYS.getsockopt) else @backingInt(linux.SYS.setsockopt);
                 break :socket_option;
             }
+            if (args[1] == linux.IPPROTO.IP and args[2] == 28) { // IP_DONTFRAG is IP_MTU_DISCOVER on Linux.
+                const length_address = scratch_address + @sizeOf(u32);
+                const length: u32 = @sizeOf(u32);
+                if (get) {
+                    var capacity: u32 = undefined;
+                    if (!readGuest(stopped_pid, args[4], std.mem.asBytes(&capacity))) {
+                        state.emulated_result = syscallError(.FAULT);
+                        break :socket_option;
+                    }
+                    if (!writeGuest(stopped_pid, length_address, std.mem.asBytes(&length))) return error.GuestScratchUnavailable;
+                    state.return_socket_dont_fragment = @min(capacity, length);
+                } else {
+                    if (@as(u32, @truncate(args[4])) < length) {
+                        state.emulated_result = syscallError(.INVAL);
+                        break :socket_option;
+                    }
+                    var enabled: u32 = undefined;
+                    if (!readGuest(stopped_pid, args[3], std.mem.asBytes(&enabled))) {
+                        state.emulated_result = syscallError(.FAULT);
+                        break :socket_option;
+                    }
+                    const mode: u32 = if (enabled != 0) 2 else 0; // IP_PMTUDISC_DO or IP_PMTUDISC_DONT
+                    if (!writeGuest(stopped_pid, scratch_address, std.mem.asBytes(&mode))) return error.GuestScratchUnavailable;
+                }
+                setArguments(regs, .{ args[0], args[1], 10, scratch_address, if (get) length_address else length, 0 });
+                state.restore_args = args;
+                host_number.* = if (get) @backingInt(linux.SYS.getsockopt) else @backingInt(linux.SYS.setsockopt);
+                break :socket_option;
+            }
             const ip_option: ?u32 = switch (args[1]) {
                 linux.IPPROTO.IP => switch (args[2]) {
                     3 => linux.IP.TOS,
@@ -767,6 +796,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     13 => linux.IP.DROP_MEMBERSHIP,
                     24 => linux.IP.RECVTTL,
                     26 => linux.IP.PKTINFO,
+                    27 => linux.IP.RECVTOS,
                     else => null,
                 },
                 linux.IPPROTO.TCP => switch (args[2]) {
@@ -785,8 +815,11 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     12 => linux.IPV6.ADD_MEMBERSHIP,
                     13 => linux.IPV6.DROP_MEMBERSHIP,
                     27 => linux.IPV6.V6ONLY,
+                    35 => linux.IPV6.RECVTCLASS,
+                    36 => linux.IPV6.TCLASS,
                     37 => linux.IPV6.RECVHOPLIMIT,
                     61 => linux.IPV6.RECVPKTINFO,
+                    62 => linux.IPV6.DONTFRAG,
                     else => null,
                 },
                 else => null,
@@ -1020,7 +1053,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 state.emulated_result = syscallError(.FAULT);
                 break :socket_message;
             }
-            const control_len = prepareSocketControl(stopped_pid, root_fd, scratch_address, message, sending) catch |err| {
+            const control_len = prepareSocketControl(stopped_pid, root_fd, fd, scratch_address, message, sending) catch |err| {
                 state.emulated_result = syscallError(switch (err) {
                     error.Fault => .FAULT,
                     error.Invalid => .INVAL,

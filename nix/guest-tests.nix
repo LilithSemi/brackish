@@ -36,6 +36,8 @@ let
     "sandbox_test"
     "sigaltnest"
     "siginfo_all"
+    "udp_options"
+    "scm_rights"
     "kevent_threads"
     "hello_restart"
     "hello_spawn_session"

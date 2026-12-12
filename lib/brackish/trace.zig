@@ -883,6 +883,7 @@ pub const TraceState = struct {
     return_socket_timeout: ?u32 = null,
     return_socket_linger_ticks: ?u32 = null,
     socket_interface: ?union(enum) { set, get: u32 } = null,
+    return_socket_dont_fragment: ?u32 = null,
     return_pending_signals: bool = false,
     return_waited_signal: bool = false,
     return_interval_timer: ?usize = null,
@@ -2761,6 +2762,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 state.return_socket_timeout = null;
                 state.return_socket_linger_ticks = null;
                 state.socket_interface = null;
+                state.return_socket_dont_fragment = null;
                 state.return_pending_signals = false;
                 state.return_waited_signal = false;
                 state.return_interval_timer = null;
