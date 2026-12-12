@@ -47,6 +47,7 @@ let
     "hello_dyld"
     "hello_threads"
     "hello_fair"
+    "hello_busy"
     "hello_cond"
     "hello_dispatch"
     "hello_timer"

@@ -1133,7 +1133,18 @@ const StopQueue = struct {
     entries: [256]Entry = undefined,
     head: usize = 0,
     len: usize = 0,
-    served_since_scan: u8 = 0,
+    served_since_scan: u32 = 0,
+    scanned_at: u64 = 0,
+
+    /// Stops served between two scans of the workqueue sources.
+    const scan_batch = 16;
+    /// A scan visits every parked worker, so it runs at most once in this time.
+    const scan_interval = std.time.ns_per_ms;
+
+    fn scanDue(self: *StopQueue) bool {
+        if (self.served_since_scan < scan_batch) return false;
+        return monotonicTicks() -% self.scanned_at >= scan_interval;
+    }
 
     fn pop(self: *StopQueue) ?Entry {
         if (self.len == 0) return null;
@@ -1160,6 +1171,16 @@ const StopQueue = struct {
     }
 };
 
+test "a workqueue scan is due after a batch of stops and the interval" {
+    var queue: StopQueue = .{};
+    try std.testing.expect(!queue.scanDue());
+    queue.served_since_scan = StopQueue.scan_batch;
+    queue.scanned_at = monotonicTicks();
+    try std.testing.expect(!queue.scanDue());
+    queue.scanned_at -%= StopQueue.scan_interval;
+    try std.testing.expect(queue.scanDue());
+}
+
 fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, jobs: ?linux.fd_t, queue: *StopQueue) !?linux.pid_t {
     // __WALL includes ptrace stops. __WNOTHREAD keeps the wait local to
     // this host thread when the library is used concurrently.
@@ -1169,7 +1190,7 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
     while (true) {
         // Serve a bounded batch of queued stops before scanning all workers.
         // Scan immediately when the queue empties, before blocking.
-        if (queue.served_since_scan < 16) {
+        if (!queue.scanDue()) {
             if (queue.len == 0) try queue.fill(trace_wait_flags);
             if (queue.pop()) |entry| {
                 queue.served_since_scan += 1;
@@ -1178,6 +1199,7 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
             }
         }
         queue.served_since_scan = 0;
+        queue.scanned_at = monotonicTicks();
         const parked = try serviceWorkqueueSources(processes, mach_words);
         if (queue.len != 0) continue;
         const result = linux.waitpid(-1, status, trace_wait_flags | @as(u32, if (parked or deadline != null or jobs != null) 1 else 0));
@@ -1299,6 +1321,9 @@ fn configdIdentity(root: linux.fd_t) ?[32]u8 {
 
 /// Time that launchd has to publish its root bootstrap port. The daemon waits 10 s for the start reply.
 const launchd_bootstrap_timeout = 8 * std.time.ns_per_s;
+
+/// Longest time between job, service and device checks while stops wait to be served.
+const poll_interval = std.time.ns_per_ms;
 
 // The guest child starts on this stack. Then the x86_64 commpage can replace
 // the host main stack, which can contain the commpage address.
@@ -1703,43 +1728,49 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var joined_job_namespace = false;
     var desktop_job: ?DesktopJob = null;
     defer if (desktop_job) |desktop| desktop.deinit();
+    var polled_at: u64 = 0;
     var powering_off = false;
     trace_events: while (true) {
-        if (active_job_channel) |fd| {
-            if (!dispatchJob(fd, root_fd, session, memory.wake_fd, main_pid, &joined_job_namespace, &processes, &next_task_generation, &desktop_job, &x11_sockets, &usb_host))
-                active_job_channel = null;
-        }
-        if (desktop_job) |desktop| {
-            const client = processes.get(desktop.pid).?.job_client.?;
-            var byte: u8 = undefined;
-            if (linux.recvfrom(client, @ptrCast(&byte), 1, linux.MSG.DONTWAIT | linux.MSG.PEEK, null, null) == 0) {
-                if (linux.getpgid(desktop.pid) == desktop.pid) _ = linux.kill(-desktop.pid, .KILL);
-                _ = linux.kill(desktop.pid, .KILL);
+        // Many stops can wait in the queue. Job, service and device checks run when the queue is empty or after this time.
+        const poll_due = stop_queue.len == 0 or monotonicTicks() -% polled_at >= poll_interval;
+        if (poll_due) {
+            polled_at = monotonicTicks();
+            if (active_job_channel) |fd| {
+                if (!dispatchJob(fd, root_fd, session, memory.wake_fd, main_pid, &joined_job_namespace, &processes, &next_task_generation, &desktop_job, &x11_sockets, &usb_host))
+                    active_job_channel = null;
             }
-        }
-        if (keychain_host) |host| keychain_job.deliver(host.io, &processes, mach_wake_words, &kernel_log);
-        trace_usb.deliver(&usb_host, &processes, mach_wake_words);
-        if (service_deadline) |deadline| {
-            const ready = for (services) |item| {
-                const service = item orelse continue;
-                if (!processes.contains(service.pid)) continue;
-                const registered = if (service.socket) |path|
-                    guestPathExists(root_fd, path)
-                else
-                    bootstrap.contains(service.name);
-                if (!registered) break false;
-            } else true;
-            if (ready or monotonicTicks() >= deadline) {
-                try resumeTracee(main_pid, processes.getPtr(main_pid) orelse return error.TraceeUnavailable);
-                service_deadline = null;
-                if (active_job_channel != null) launchd_deadline = monotonicTicks() +| launchd_bootstrap_timeout;
+            if (desktop_job) |desktop| {
+                const client = processes.get(desktop.pid).?.job_client.?;
+                var byte: u8 = undefined;
+                if (linux.recvfrom(client, @ptrCast(&byte), 1, linux.MSG.DONTWAIT | linux.MSG.PEEK, null, null) == 0) {
+                    if (linux.getpgid(desktop.pid) == desktop.pid) _ = linux.kill(-desktop.pid, .KILL);
+                    _ = linux.kill(desktop.pid, .KILL);
+                }
             }
-        }
-        if (launchd_deadline) |deadline| {
-            const known = if (processes.get(main_pid)) |launchd| launchd.launchd_root_bootstrap != null else true;
-            if (known or monotonicTicks() >= deadline) {
-                launchd_deadline = null;
-                if (active_job_channel) |fd| JobChannel.reply(fd, if (known) "R" else "ELaunchdBootstrapTimedOut");
+            if (keychain_host) |host| keychain_job.deliver(host.io, &processes, mach_wake_words, &kernel_log);
+            trace_usb.deliver(&usb_host, &processes, mach_wake_words);
+            if (service_deadline) |deadline| {
+                const ready = for (services) |item| {
+                    const service = item orelse continue;
+                    if (!processes.contains(service.pid)) continue;
+                    const registered = if (service.socket) |path|
+                        guestPathExists(root_fd, path)
+                    else
+                        bootstrap.contains(service.name);
+                    if (!registered) break false;
+                } else true;
+                if (ready or monotonicTicks() >= deadline) {
+                    try resumeTracee(main_pid, processes.getPtr(main_pid) orelse return error.TraceeUnavailable);
+                    service_deadline = null;
+                    if (active_job_channel != null) launchd_deadline = monotonicTicks() +| launchd_bootstrap_timeout;
+                }
+            }
+            if (launchd_deadline) |deadline| {
+                const known = if (processes.get(main_pid)) |launchd| launchd.launchd_root_bootstrap != null else true;
+                if (known or monotonicTicks() >= deadline) {
+                    launchd_deadline = null;
+                    if (active_job_channel) |fd| JobChannel.reply(fd, if (known) "R" else "ELaunchdBootstrapTimedOut");
+                }
             }
         }
         var raw_status: i32 = undefined;
@@ -2453,7 +2484,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 // A skipped call keeps x0, so set the result first.
                 var gate_regs: Registers = undefined;
                 readRegisters(stopped_pid, &gate_regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                gate_regs.x[0] = @bitCast(@as(isize, -@as(isize, @intFromEnum(linux.E.NOSYS))));
+                gate_regs.x[0] = @bitCast(@as(isize, -@as(isize, @backingInt(linux.E.NOSYS))));
                 writeRegisters(stopped_pid, &gate_regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                 var skip: i32 = -1;
                 var iov: std.posix.iovec = .{ .base = @ptrCast(&skip), .len = @sizeOf(i32) };
@@ -3434,10 +3465,12 @@ fn emulateMissingInstruction(pid: linux.pid_t, regs: *Registers, instruction: u3
     const enabled = ArmEmulation.Features.missingOnHost();
     if (!ArmEmulation.recognizes(instruction, enabled)) return false;
 
-    var fp: ArmEmulation.FpState = undefined;
+    var fp = std.mem.zeroes(ArmEmulation.FpState);
     var iov: std.posix.iovec = .{ .base = @ptrCast(&fp), .len = @sizeOf(ArmEmulation.FpState) };
-    try request(ptrace.GETREGSET, pid, nt_prfpreg, @intFromPtr(&iov));
-    if (iov.len != @sizeOf(ArmEmulation.FpState)) return error.UnexpectedRegisters;
+    if (ArmEmulation.usesVectors(instruction)) {
+        try request(ptrace.GETREGSET, pid, nt_prfpreg, @intFromPtr(&iov));
+        if (iov.len != @sizeOf(ArmEmulation.FpState)) return error.UnexpectedRegisters;
+    }
     const loaded = fp;
     var state: ArmEmulation.State = .{
         .x = regs.x,

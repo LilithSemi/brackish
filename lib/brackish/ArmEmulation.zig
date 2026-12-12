@@ -109,6 +109,15 @@ pub fn family(instruction: u32) ?Family {
     return null;
 }
 
+/// True when the instruction reads or writes the vector registers. The tracer reads them only then.
+pub fn usesVectors(instruction: u32) bool {
+    const found = family(instruction) orelse return false;
+    return switch (found) {
+        .lrcpc, .lrcpc2, .lse => false,
+        else => true,
+    };
+}
+
 pub fn recognizes(instruction: u32, enabled: Features) bool {
     if (isJitWriteProtect(instruction)) return true;
     const found = family(instruction) orelse return false;
@@ -895,4 +904,12 @@ test "fjcvtzs converts like JavaScript and sets Z for exact results" {
         try std.testing.expectEqual(case.nzcv, state.pstate >> 28 & 0xF);
         try std.testing.expectEqual(case.fpsr, state.fpsr);
     }
+}
+
+test "only the vector families use the vector registers" {
+    try std.testing.expect(!usesVectors(0xd94282a3)); // ldapur x3, [x21, #40]
+    try std.testing.expect(!usesVectors(0xf8e0010a)); // ldadd-class atomic is integer only
+    try std.testing.expect(usesVectors(0xce000821)); // eor3 v1.16b, v1.16b, v0.16b, v2.16b
+    try std.testing.expect(usesVectors(0x1e7e0000)); // fjcvtzs w0, d0
+    try std.testing.expect(!usesVectors(0xd503201f)); // nop
 }
