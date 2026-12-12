@@ -71,6 +71,7 @@ pub fn run(init: std.process.Init, root: [:0]const u8, json_path: [:0]const u8) 
         _ = linux.close(workspace.lock);
         if (linux.errno(linux.prctl(1, @backingInt(linux.SIG.KILL), 0, 0, 0)) != .SUCCESS or
             linux.getppid() != parent) linux.exit(125); // PR_SET_PDEATHSIG
+        limitCpus(request.env.map.get("NIX_BUILD_CORES"));
         const code = build(rootfs, workspace.path, staged_store, request, env, fixed_output) catch |err| blk: {
             var threaded: std.Io.Threaded = .init_single_threaded;
             guest_launch.writeDiagnostic(threaded.io(), "brackish: nix-builder: {s}\n", .{@errorName(err)});
@@ -84,6 +85,25 @@ pub fn run(init: std.process.Init, root: [:0]const u8, json_path: [:0]const u8) 
     if (code != 0) return code;
     try publish(init, staged_store, request);
     return 0;
+}
+
+/// Guest programs size their thread pools from the CPU count, and a Go
+/// program starts a thread for each CPU. Keep the CPUs to the number that
+/// Nix grants to the build.
+fn limitCpus(cores: ?[]const u8) void {
+    const count = std.fmt.parseInt(usize, cores orelse return, 10) catch return;
+    if (count == 0) return;
+    var set: linux.cpu_set_t = undefined;
+    if (linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &set)) != .SUCCESS) return;
+    var kept: usize = 0;
+    for (std.mem.asBytes(&set)) |*byte| {
+        var bit: u8 = 1;
+        while (bit != 0) : (bit <<= 1) {
+            if (byte.* & bit == 0) continue;
+            if (kept == count) byte.* &= ~bit else kept += 1;
+        }
+    }
+    linux.sched_setaffinity(0, &set) catch {};
 }
 
 /// Nix gives network access only to fixed-output derivations, which have an
