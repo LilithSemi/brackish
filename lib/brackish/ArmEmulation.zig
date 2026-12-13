@@ -194,7 +194,7 @@ fn isLoadAcquirePc(instruction: u32) bool {
 }
 
 /// LDAPUR, LDAPURS and STLUR with a 9-bit signed offset.
-fn isLoadAcquireUnscaled(instruction: u32) bool {
+pub fn isLoadAcquireUnscaled(instruction: u32) bool {
     if (instruction & 0x3F200C00 != 0x19000000) return false;
     const size = instruction >> 30;
     const opc = instruction >> 22 & 3;
