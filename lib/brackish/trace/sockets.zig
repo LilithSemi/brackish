@@ -107,11 +107,16 @@ pub const UnixBinding = struct {
 
 pub const darwin_af_inet6 = 30;
 
+const socket_address_maximum = 255;
+
 pub fn prepareSocketAddress(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8, args: [6]usize, binding: bool, scratch: usize, state: *TraceState, x11_sockets: *const X11.Sockets) isize {
     var input: [106]u8 = undefined; // Darwin sockaddr_un has two header bytes and a 104-byte path.
     const size: u32 = @truncate(args[2]);
-    if (size <= 2 or size > input.len) return syscallError(.INVAL);
-    if (!readGuest(pid, args[1], input[0..size])) return syscallError(.FAULT);
+    if (size <= 2) return syscallError(.INVAL);
+    if (size > socket_address_maximum) return syscallError(.NAMETOOLONG);
+    // The kernel reads the whole name. Only the first bytes can hold a Unix path.
+    const read_size = @min(size, input.len);
+    if (!readGuest(pid, args[1], input[0..read_size])) return syscallError(.FAULT);
     if (input[1] == linux.AF.INET or input[1] == darwin_af_inet6) {
         const ipv4 = input[1] == linux.AF.INET;
         const length: u32 = if (ipv4) @sizeOf(linux.sockaddr.in) else @sizeOf(linux.sockaddr.in6);
@@ -121,7 +126,7 @@ pub fn prepareSocketAddress(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8,
         return if (writeGuest(pid, scratch, input[0..length])) length else syscallError(.FAULT);
     }
     if (input[1] != linux.AF.UNIX) return syscallError(.AFNOSUPPORT);
-    const tail = input[2..size];
+    const tail = input[2..read_size];
     const name = tail[0 .. std.mem.indexOfScalar(u8, tail, 0) orelse tail.len];
     if (name.len == 0) return syscallError(.INVAL);
     var buffer: [linux.PATH_MAX]u8 = undefined;
@@ -165,9 +170,9 @@ pub fn prepareSocketAddress(pid: linux.pid_t, root: linux.fd_t, cwd: []const u8,
             std.mem.eql(u8, relative_path, "var/tmp/launchd/sock");
     }
     if (binding) {
-        input[0] = @intCast(size);
+        input[0] = @intCast(read_size);
         state.pending_socket_bind = .{ .directory = fd, .alias = address.path, .address = @splat(0) };
-        @memcpy(state.pending_socket_bind.?.address[0..size], input[0..size]);
+        @memcpy(state.pending_socket_bind.?.address[0..read_size], input[0..read_size]);
     }
     success = true;
     return @intCast(length);
