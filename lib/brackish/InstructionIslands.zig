@@ -62,19 +62,49 @@ fn distance(a: usize, b: usize) usize {
 pub const Site = struct { address: usize, original: u32, slot: usize };
 const Island = struct { base: usize, size: usize, used: usize };
 
+pub const skip_limit = 64;
+
 pub const Table = struct {
     islands: std.ArrayList(Island) = .empty,
     sites: std.ArrayList(Site) = .empty,
+    // Sites that cannot be patched. A trap at one of them is only emulated.
+    skipped: std.ArrayList(usize) = .empty,
 
     pub fn deinit(self: *Table, allocator: std.mem.Allocator) void {
         self.islands.deinit(allocator);
         self.sites.deinit(allocator);
+        self.skipped.deinit(allocator);
     }
 
     pub fn clone(self: *const Table, allocator: std.mem.Allocator) !Table {
         var islands = try self.islands.clone(allocator);
         errdefer islands.deinit(allocator);
-        return .{ .islands = islands, .sites = try self.sites.clone(allocator) };
+        var sites = try self.sites.clone(allocator);
+        errdefer sites.deinit(allocator);
+        return .{ .islands = islands, .sites = sites, .skipped = try self.skipped.clone(allocator) };
+    }
+
+    /// Remember a site that cannot be patched. A full set keeps only the first sites.
+    pub fn skip(self: *Table, allocator: std.mem.Allocator, site: usize) void {
+        if (self.isSkipped(site) or self.skipped.items.len >= skip_limit) return;
+        self.skipped.append(allocator, site) catch {};
+    }
+
+    pub fn isSkipped(self: *const Table, site: usize) bool {
+        return std.mem.indexOfScalar(usize, self.skipped.items, site) != null;
+    }
+
+    /// Forget the skipped sites in [start, end).
+    pub fn clearSkipped(self: *Table, start: usize, end: usize) void {
+        var index: usize = 0;
+        while (index < self.skipped.items.len) {
+            const site = self.skipped.items[index];
+            if (site >= start and site < end) {
+                _ = self.skipped.swapRemove(index);
+            } else {
+                index += 1;
+            }
+        }
     }
 
     /// Reserve a slot in branch reach of `site`.
@@ -295,4 +325,25 @@ test "a second record for a site replaces the first" {
     try std.testing.expectEqual(@as(u32, 2), table.siteAt(0x1000).?.original);
     table.forget(0x1000);
     try std.testing.expect(table.siteAt(0x1000) == null);
+}
+
+test "skipped sites clear by range and stay bounded" {
+    const allocator = std.testing.allocator;
+    var table: Table = .{};
+    defer table.deinit(allocator);
+    table.skip(allocator, 0x1000);
+    table.skip(allocator, 0x1000);
+    table.skip(allocator, 0x2000);
+    try std.testing.expectEqual(@as(usize, 2), table.skipped.items.len);
+    try std.testing.expect(table.isSkipped(0x1000));
+    var copy = try table.clone(allocator);
+    defer copy.deinit(allocator);
+    table.clearSkipped(0x1800, 0x3000);
+    try std.testing.expect(table.isSkipped(0x1000));
+    try std.testing.expect(!table.isSkipped(0x2000));
+    try std.testing.expect(copy.isSkipped(0x2000));
+    table.clearSkipped(0, 0x1001);
+    try std.testing.expectEqual(@as(usize, 0), table.skipped.items.len);
+    for (0..skip_limit + 10) |index| table.skip(allocator, 0x10000 + index * 4);
+    try std.testing.expectEqual(skip_limit, table.skipped.items.len);
 }

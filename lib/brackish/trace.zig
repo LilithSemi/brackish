@@ -2917,6 +2917,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     kernel_log.print("brackish: unsupported guest syscall 0x{x} in pid {d}\n", .{ number, stopped_pid });
                     state.emulated_result = if (isMachTrap(number)) 4 else syscallError(.NOSYS); // KERN_INVALID_ARGUMENT
                 }
+                if (islandRisk(number, args, state.removed_mapping)) |range| releaseIslands(stopped_pid, &task_state.islands, range.start, range.end, allocator);
                 if (arm) {
                     if (restore_entry_x0 or redirect != null or state.restore_args != null or state.vm_allocate != null) writeRegisters(stopped_pid, &regs) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                     // AArch64 snapshots the syscall number separately from x8.
@@ -3483,7 +3484,6 @@ fn emulateIllegalInstruction(pid: linux.pid_t, jit_write_protect: *u64, islands:
     return .{ .emulated = .{ .site = site, .word = instruction } };
 }
 
-const maps_limit: usize = 8 * 1024 * 1024;
 const island_high: usize = 0x0000_7fff_ffff_0000;
 const island_low: usize = 0x1_0000_0000;
 
@@ -3491,58 +3491,118 @@ const island_low: usize = 0x1_0000_0000;
 /// and the main loop must serve it before the thread runs.
 fn patchTrappingSite(pid: linux.pid_t, site: usize, word: u32, table: *InstructionIslands.Table, queue: *StopQueue, allocator: std.mem.Allocator) bool {
     const body = InstructionIslands.slotWords(word) orelse return false;
+    if (table.isSkipped(site)) return false;
     var current: u32 = undefined;
     if (!readGuest(pid, site, std.mem.asBytes(&current)) or current != word) return false;
-    const maps = std.heap.page_allocator.alloc(u8, maps_limit) catch return false;
-    defer std.heap.page_allocator.free(maps);
-    const text = readMaps(pid, maps) orelse return false;
-    if (!sitePrivate(text, site)) return false;
+    var used: std.ArrayList(InstructionIslands.Range) = .empty;
+    defer used.deinit(allocator);
+    const private = scanMaps(allocator, pid, site, &used) orelse return false;
+    if (!private) {
+        table.skip(allocator, site);
+        return false;
+    }
     var regs: Registers = undefined;
     readRegisters(pid, &regs) catch return false;
     const slot = table.slotFor(site) orelse blk: {
         const page = std.heap.pageSize();
-        const base = mapIsland(pid, &regs, text, site, page, queue, allocator) catch |err| return err == error.StopReturned;
-        table.addIsland(allocator, base orelse return false, page) catch return false;
+        const base = mapIsland(pid, &regs, used.items, site, page, queue) catch |err| {
+            if (err == error.NoGap) table.skip(allocator, site);
+            return err == error.StopReturned;
+        };
+        table.addIsland(allocator, base, page) catch return false;
+        // A new island can be in reach of the skipped sites.
+        table.skipped.clearRetainingCapacity();
         break :blk table.slotFor(site) orelse return false;
     };
-    const back = InstructionIslands.branch(slot + 8, site + 4) orelse return false;
-    const jump = InstructionIslands.branch(site, slot) orelse return false;
+    const back = InstructionIslands.branch(slot + 8, site + 4);
+    const jump = InstructionIslands.branch(site, slot);
+    if (back == null or jump == null) {
+        table.skip(allocator, site);
+        return false;
+    }
     patchGuestInstruction(pid, slot, body[0]) catch return false;
     patchGuestInstruction(pid, slot + 4, body[1]) catch return false;
-    patchGuestInstruction(pid, slot + 8, back) catch return false;
+    patchGuestInstruction(pid, slot + 8, back.?) catch return false;
     table.record(allocator, site, word, slot) catch return false;
     // Other threads can still run the old word. They trap and the table sends them to the branch.
-    patchGuestInstruction(pid, site, jump) catch return false;
+    patchGuestInstruction(pid, site, jump.?) catch return false;
     return false;
 }
 
-fn readMaps(thread_group: linux.pid_t, buffer: []u8) ?[]const u8 {
+/// Put the original word back at every site whose island overlaps [start, end), then drop the island.
+/// The guest must not branch into memory that goes away.
+pub fn releaseIslands(pid: linux.pid_t, table: *InstructionIslands.Table, start: usize, end: usize, allocator: std.mem.Allocator) void {
+    table.clearSkipped(start, end);
+    while (table.islandIn(start, end)) |base| {
+        const sites = table.takeSites(allocator, base) catch return;
+        defer allocator.free(sites);
+        for (sites) |site| {
+            var word: u32 = undefined;
+            if (!readGuest(pid, site.address, std.mem.asBytes(&word))) continue;
+            if (word == InstructionIslands.branch(site.address, site.slot)) patchGuestInstruction(pid, site.address, site.original) catch {};
+        }
+        table.removeIsland(base);
+    }
+}
+
+/// The guest range that a call can unmap, replace or change, or null for any other call.
+fn islandRisk(number: usize, args: [6]usize, removed: @FieldType(TraceState, "removed_mapping")) ?InstructionIslands.Range {
+    if (removed) |range| return .{ .start = range.start, .end = range.end };
+    if (number == bsdNumber(74) or number == bsdNumber(75)) return .{ .start = args[0], .end = MachMapping.endOf(args[0], args[1]) };
+    if (number == machNumber(14)) return .{ .start = args[1], .end = MachMapping.endOf(args[1], args[2]) };
+    return null;
+}
+
+/// Read the maps of a process. Adds every range to `used` and returns whether
+/// `site` is in a private executable mapping, so that a patch cannot reach another process.
+fn scanMaps(allocator: std.mem.Allocator, pid: linux.pid_t, site: usize, used: *std.ArrayList(InstructionIslands.Range)) ?bool {
     var path: [64]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&path, "/proc/{d}/maps", .{thread_group}, 0) catch return null;
+    const name = std.fmt.bufPrintSentinel(&path, "/proc/{d}/maps", .{pid}, 0) catch return null;
     const opened = linux.openat(linux.AT.FDCWD, name.ptr, .{ .CLOEXEC = true }, 0);
     if (linux.errno(opened) != .SUCCESS) return null;
     const fd: linux.fd_t = @intCast(opened);
     defer _ = linux.close(fd);
-    var length: usize = 0;
-    while (length < buffer.len) {
-        const count = linux.read(fd, buffer[length..].ptr, buffer.len - length);
+    var buffer: [4096]u8 = undefined;
+    var filled: usize = 0;
+    var dropping = false;
+    var private = false;
+    while (true) {
+        const count = linux.read(fd, buffer[filled..].ptr, buffer.len - filled);
         if (linux.errno(count) != .SUCCESS) return null;
-        if (count == 0) return buffer[0..length];
-        length += count;
+        filled += count;
+        var start: usize = 0;
+        while (std.mem.indexOfScalar(u8, buffer[start..filled], '\n')) |length| {
+            const line = buffer[start..][0..length];
+            start += length + 1;
+            if (dropping) {
+                dropping = false;
+            } else if (!scanMapLine(allocator, line, site, used, &private)) return null;
+        }
+        if (count == 0) {
+            if (!dropping and start < filled and !scanMapLine(allocator, buffer[start..filled], site, used, &private)) return null;
+            return private;
+        }
+        if (dropping) {
+            filled = 0;
+        } else if (filled - start == buffer.len) {
+            // The start of a line holds the range and the flags. The rest is a long path.
+            if (!scanMapLine(allocator, &buffer, site, used, &private)) return null;
+            dropping = true;
+            filled = 0;
+        } else {
+            std.mem.copyForwards(u8, buffer[0 .. filled - start], buffer[start..filled]);
+            filled -= start;
+        }
     }
-    return null;
 }
 
-/// True when `site` is in a private executable mapping, so the patch cannot reach another process.
-fn sitePrivate(maps: []const u8, site: usize) bool {
-    var lines = std.mem.splitScalar(u8, maps, '\n');
-    while (lines.next()) |line| {
-        const range = parseMapRange(line) orelse continue;
-        if (site < range.start or site >= range.end) continue;
-        const flags = line[std.mem.indexOfScalar(u8, line, ' ').? + 1 ..];
-        return flags.len >= 4 and flags[2] == 'x' and flags[3] == 'p';
-    }
-    return false;
+fn scanMapLine(allocator: std.mem.Allocator, line: []const u8, site: usize, used: *std.ArrayList(InstructionIslands.Range), private: *bool) bool {
+    const range = parseMapRange(line) orelse return true;
+    used.append(allocator, range) catch return false;
+    if (site < range.start or site >= range.end) return true;
+    const flags = line[std.mem.indexOfScalar(u8, line, ' ').? + 1 ..];
+    private.* = flags.len >= 4 and flags[2] == 'x' and flags[3] == 'p';
+    return true;
 }
 
 fn parseMapRange(line: []const u8) ?InstructionIslands.Range {
@@ -3554,22 +3614,15 @@ fn parseMapRange(line: []const u8) ?InstructionIslands.Range {
     };
 }
 
-fn mapIsland(pid: linux.pid_t, regs: *Registers, maps: []const u8, site: usize, size: usize, queue: *StopQueue, allocator: std.mem.Allocator) error{StopReturned}!?usize {
-    var used: std.ArrayList(InstructionIslands.Range) = .empty;
-    defer used.deinit(allocator);
-    var lines = std.mem.splitScalar(u8, maps, '\n');
-    while (lines.next()) |line| {
-        const range = parseMapRange(line) orelse continue;
-        used.append(allocator, range) catch return null;
-    }
-    const base = InstructionIslands.placeIsland(used.items, site, size, island_low, island_high) orelse return null;
+fn mapIsland(pid: linux.pid_t, regs: *Registers, used: []const InstructionIslands.Range, site: usize, size: usize, queue: *StopQueue) error{ StopReturned, NoGap, Failed }!usize {
+    const base = InstructionIslands.placeIsland(used, site, size, island_low, island_high) orelse return error.NoGap;
     const prot: u32 = @bitCast(linux.PROT{ .READ = true, .EXEC = true });
     const flags: u32 = @bitCast(linux.MAP{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED_NOREPLACE = true });
     const result = guest_syscall.run(pid, regs, @backingInt(linux.SYS.mmap), .{ base, size, prot, flags, std.math.maxInt(usize), 0 }, queue) catch |err| {
         if (err == error.StopReturned) return error.StopReturned;
-        return null;
+        return error.Failed;
     };
-    return if (result == base) base else null;
+    return if (result == base) base else error.Failed;
 }
 
 fn emulatePointerAuthentication(pid: linux.pid_t, regs: *Registers, instruction: u32) !bool {

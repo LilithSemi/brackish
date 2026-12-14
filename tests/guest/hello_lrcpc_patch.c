@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -98,6 +99,48 @@ static int child_main(int expect)
 	return 0;
 }
 
+// Unmapping the island puts the original words back, and the sites patch again on the next run.
+static int unmap_island(int expect)
+{
+	if (!is_branch(site_load))
+		return expect ? 20 : 0;
+	uintptr_t page = target(site_load) & ~(uintptr_t)0x3fff;
+	if (munmap((void *)page, 0x4000) != 0)
+		return 21;
+	if (is_branch(site_load) || is_branch(site_store)) {
+		puts("hello_lrcpc_patch: sites still branch after the unmap");
+		return 22;
+	}
+	if (check_cell(5, 77)) {
+		puts("hello_lrcpc_patch: wrong values after the unmap");
+		return 23;
+	}
+	if (expect && (!is_branch(site_load) || !is_branch(site_store))) {
+		puts("hello_lrcpc_patch: sites not patched again");
+		return 24;
+	}
+	// A mapping over the island with MAP_FIXED puts the words back too.
+	page = target(site_load) & ~(uintptr_t)0x3fff;
+	void *again = mmap((void *)page, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+	if (again == MAP_FAILED)
+		return 25;
+	if (is_branch(site_load) || is_branch(site_store) || check_cell(6, 78)) {
+		puts("hello_lrcpc_patch: sites wrong after the mapping over the island");
+		return 26;
+	}
+	// A protection change puts them back as well.
+	if (expect && (!is_branch(site_load) || !is_branch(site_store)))
+		return 27;
+	page = target(site_load) & ~(uintptr_t)0x3fff;
+	if (mprotect((void *)page, 0x4000, PROT_READ) != 0)
+		return 28;
+	if (is_branch(site_load) || is_branch(site_store) || check_cell(7, 79)) {
+		puts("hello_lrcpc_patch: sites wrong after the protection change");
+		return 29;
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int expect = argc > 1 && strcmp(argv[1], "expect-patch") == 0;
@@ -134,5 +177,7 @@ int main(int argc, char **argv)
 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 		return 10 + (WIFEXITED(status) ? WEXITSTATUS(status) : 99);
 	// The child patched its own copy of the page.
-	return is_branch(site_third) ? 4 : 0;
+	if (is_branch(site_third))
+		return 4;
+	return unmap_island(expect);
 }

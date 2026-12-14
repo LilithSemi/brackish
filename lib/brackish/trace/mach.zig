@@ -3041,6 +3041,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if (!copied) break :blk mach.vmRemapReply(0, 0, 0, 1, &reply);
 
         const rendezvous = memory_backing.Rendezvous.init() catch break :blk mach.vmRemapReply(0, 0, 0, 6, &reply);
+        trace.releaseIslands(pid, &task_state.islands, target, target + size, std.heap.page_allocator);
         state.backing_map = .{ .rendezvous = rendezvous, .backing = fd, .offset = 0, .overwrite_address = target };
         transferred = true;
         state.memory_call = .{
