@@ -72,4 +72,5 @@ test {
     _ = @import("brackish/keychain_message.zig");
     _ = @import("brackish/SecretService.zig");
     _ = @import("brackish/InstructionIslands.zig");
+    _ = @import("brackish/SimdSlots.zig");
 }

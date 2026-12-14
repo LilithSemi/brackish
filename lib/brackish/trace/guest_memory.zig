@@ -33,3 +33,14 @@ pub fn copyGuestMemory(pid: linux.pid_t, source: usize, destination: usize, size
     }
     return true;
 }
+
+/// Write to guest memory that is not writable, such as an executable page. One write covers all bytes.
+pub fn writeGuestForced(pid: linux.pid_t, address: usize, bytes: []const u8) bool {
+    var name: [32]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&name, "/proc/{d}/mem", .{pid}, 0) catch return false;
+    const opened = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return false;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    return linux.pwrite(fd, bytes.ptr, bytes.len, @intCast(address)) == bytes.len;
+}

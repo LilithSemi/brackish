@@ -3,18 +3,23 @@
 
 const std = @import("std");
 const isLoadAcquireUnscaled = @import("ArmEmulation.zig").isLoadAcquireUnscaled;
+const SimdSlots = @import("SimdSlots.zig");
 
-pub const slot_size: usize = 16;
+/// The most words that `slotBody` gives. A slot also holds the return branch.
+pub const max_body_words = SimdSlots.max_words;
 const branch_reach: usize = 128 * 1024 * 1024;
 const dmb_ish: u32 = 0xD5033BBF;
 const dmb_ishld: u32 = 0xD50339BF;
 
-/// The third word is filled with the return branch by the caller.
-pub fn slotWords(word: u32) ?[3]u32 {
-    if (!isLoadAcquireUnscaled(word)) return null;
-    const plain = (word & 0xC0FFFFFF) | 0x38000000;
-    const store = word >> 22 & 3 == 0;
-    return if (store) .{ dmb_ish, plain, 0 } else .{ plain, dmb_ishld, 0 };
+/// The words that replace `word`. The caller adds the return branch.
+pub fn slotBody(word: u32, out: *[max_body_words]u32) ?[]const u32 {
+    if (isLoadAcquireUnscaled(word)) {
+        const plain = (word & 0xC0FFFFFF) | 0x38000000;
+        const store = word >> 22 & 3 == 0;
+        out[0..2].* = if (store) .{ dmb_ish, plain } else .{ plain, dmb_ishld };
+        return out[0..2];
+    }
+    return SimdSlots.body(word, out);
 }
 
 pub fn branch(from: usize, to: usize) ?u32 {
@@ -107,13 +112,13 @@ pub const Table = struct {
         }
     }
 
-    /// Reserve a slot in branch reach of `site`.
-    pub fn slotFor(self: *Table, site: usize) ?usize {
+    /// Reserve `size` bytes for a slot in branch reach of `site`. The last word of the slot returns to `site + 4`.
+    pub fn slotFor(self: *Table, site: usize, size: usize) ?usize {
         for (self.islands.items) |*island| {
-            if (island.used + slot_size > island.size) continue;
+            if (island.used + size > island.size) continue;
             const slot = island.base + island.used;
-            if (branch(site, slot) == null or branch(slot + 8, site + 4) == null) continue;
-            island.used += slot_size;
+            if (branch(site, slot) == null or branch(slot + size - 4, site + 4) == null) continue;
+            island.used += size;
             return slot;
         }
         return null;
@@ -195,19 +200,20 @@ pub const Table = struct {
 };
 
 test "ldapur and stlur get plain access with barriers" {
+    var buffer: [max_body_words]u32 = undefined;
     // ldapur x1, [x2, #-8]
     const load: u32 = 0xD9400000 | (0x1F8 << 12) | (2 << 5) | 1;
-    const load_slot = slotWords(load).?;
+    const load_slot = slotBody(load, &buffer).?;
     try std.testing.expectEqual(@as(u32, 0xF8400000 | (0x1F8 << 12) | (2 << 5) | 1), load_slot[0]);
     try std.testing.expectEqual(dmb_ishld, load_slot[1]);
     // stlur w3, [sp, #4]
     const store: u32 = 0x99000000 | (4 << 12) | (31 << 5) | 3;
-    const store_slot = slotWords(store).?;
+    const store_slot = slotBody(store, &buffer).?;
     try std.testing.expectEqual(dmb_ish, store_slot[0]);
     try std.testing.expectEqual(@as(u32, 0xB8000000 | (4 << 12) | (31 << 5) | 3), store_slot[1]);
     // ldapursb x0, [x1] keeps the sign extension.
-    try std.testing.expectEqual(@as(u32, 0x38800020), slotWords(0x19800020).?[0]);
-    try std.testing.expect(slotWords(0xF8400020) == null);
+    try std.testing.expectEqual(@as(u32, 0x38800020), slotBody(0x19800020, &buffer).?[0]);
+    try std.testing.expect(slotBody(0xF8400020, &buffer) == null);
 }
 
 test "branch reach is plus or minus 128 MB" {
@@ -232,9 +238,9 @@ test "slots fill and sites come back for revert" {
     var table: Table = .{};
     defer table.deinit(allocator);
     try table.addIsland(allocator, 0x200000, 32);
-    const first = table.slotFor(0x210000).?;
-    const second = table.slotFor(0x210004).?;
-    try std.testing.expect(table.slotFor(0x210008) == null);
+    const first = table.slotFor(0x210000, 12).?;
+    const second = table.slotFor(0x210004, 12).?;
+    try std.testing.expect(table.slotFor(0x210008, 12) == null);
     try table.record(allocator, 0x210000, 1, first);
     try table.record(allocator, 0x210004, 2, second);
     try std.testing.expectEqual(@as(?usize, 0x200000), table.islandIn(0x1F0000, 0x200010));
@@ -245,24 +251,26 @@ test "slots fill and sites come back for revert" {
     try std.testing.expect(table.islandIn(0, std.math.maxInt(usize)) == null);
 }
 
-test "slotWords keeps every field for each size" {
+test "slotBody keeps every field for each size" {
+    var buffer: [max_body_words]u32 = undefined;
     const fields: u32 = (0x1A5 << 12) | (7 << 5) | 9;
     for ([_]u32{ 0, 1, 2, 3 }) |size| {
-        const load_slot = slotWords(0x19400000 | (size << 30) | fields).?;
+        const load_slot = slotBody(0x19400000 | (size << 30) | fields, &buffer).?;
         try std.testing.expectEqual(0x38400000 | (size << 30) | fields, load_slot[0]);
         try std.testing.expectEqual(dmb_ishld, load_slot[1]);
-        const store_slot = slotWords(0x19000000 | (size << 30) | fields).?;
+        const store_slot = slotBody(0x19000000 | (size << 30) | fields, &buffer).?;
         try std.testing.expectEqual(dmb_ish, store_slot[0]);
         try std.testing.expectEqual(0x38000000 | (size << 30) | fields, store_slot[1]);
     }
 }
 
-test "slotWords rejects invalid size and opc pairs" {
-    try std.testing.expect(slotWords(0x19800000 | (3 << 30)) == null);
-    try std.testing.expect(slotWords(0x19C00000 | (2 << 30)) == null);
-    try std.testing.expect(slotWords(0x19C00000 | (3 << 30)) == null);
-    try std.testing.expect(slotWords(0x19800000 | (2 << 30)) != null);
-    try std.testing.expect(slotWords(0x19C00000 | (1 << 30)) != null);
+test "slotBody rejects invalid size and opc pairs" {
+    var buffer: [max_body_words]u32 = undefined;
+    try std.testing.expect(slotBody(0x19800000 | (3 << 30), &buffer) == null);
+    try std.testing.expect(slotBody(0x19C00000 | (2 << 30), &buffer) == null);
+    try std.testing.expect(slotBody(0x19C00000 | (3 << 30), &buffer) == null);
+    try std.testing.expect(slotBody(0x19800000 | (2 << 30), &buffer) != null);
+    try std.testing.expect(slotBody(0x19C00000 | (1 << 30), &buffer) != null);
 }
 
 test "branch accepts and rejects the exact edges" {
@@ -295,9 +303,9 @@ test "slotFor skips an island out of reach" {
     defer table.deinit(allocator);
     try table.addIsland(allocator, 0x40000000, 32);
     try table.addIsland(allocator, 0x1000, 32);
-    try std.testing.expectEqual(@as(?usize, 0x1000), table.slotFor(0x2000));
-    try std.testing.expectEqual(@as(?usize, 0x1010), table.slotFor(0x2000));
-    try std.testing.expect(table.slotFor(0x2000) == null);
+    try std.testing.expectEqual(@as(?usize, 0x1000), table.slotFor(0x2000, 12));
+    try std.testing.expectEqual(@as(?usize, 0x100C), table.slotFor(0x2000, 12));
+    try std.testing.expect(table.slotFor(0x2000, 12) == null);
 }
 
 test "takeSites keeps the sites when the allocation fails" {
@@ -346,4 +354,25 @@ test "skipped sites clear by range and stay bounded" {
     try std.testing.expectEqual(@as(usize, 0), table.skipped.items.len);
     for (0..skip_limit + 10) |index| table.skip(allocator, 0x10000 + index * 4);
     try std.testing.expectEqual(skip_limit, table.skipped.items.len);
+}
+
+test "slots of different sizes share an island" {
+    const allocator = std.testing.allocator;
+    var table: Table = .{};
+    defer table.deinit(allocator);
+    try table.addIsland(allocator, 0x200000, 64);
+    try std.testing.expectEqual(@as(?usize, 0x200000), table.slotFor(0x210000, 12));
+    try std.testing.expectEqual(@as(?usize, 0x20000C), table.slotFor(0x210004, 36));
+    try std.testing.expectEqual(@as(?usize, 0x200030), table.slotFor(0x210008, 16));
+    try std.testing.expect(table.slotFor(0x21000C, 4) == null);
+}
+
+test "slotBody covers the sha families and leaves fjcvtzs alone" {
+    var buffer: [max_body_words]u32 = undefined;
+    // eor3 v0, v1, v2, v3 needs no spill.
+    try std.testing.expectEqual(@as(usize, 2), slotBody(0xCE020C20, &buffer).?.len);
+    // sha512h q0, q1, v2.2d
+    try std.testing.expect(slotBody(0xCE628020, &buffer).?.len > 2);
+    // fjcvtzs w0, d1
+    try std.testing.expect(slotBody(0x1E7E0020, &buffer) == null);
 }

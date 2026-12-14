@@ -80,6 +80,7 @@ const triggerEventSource = trace_events.triggerEventSource;
 const guestRenderDevices = trace_gpu.guestRenderDevices;
 const readGuest = trace_guest_memory.readGuest;
 const writeGuest = trace_guest_memory.writeGuest;
+const writeGuestForced = trace_guest_memory.writeGuestForced;
 const BootstrapRegistry = trace_mach.BootstrapRegistry;
 const KeychainJob = trace_mach.KeychainJob;
 const MachBackingMap = trace_mach.MachBackingMap;
@@ -2330,7 +2331,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         continue;
                     },
                     .emulated => |site| {
-                        if (!state.host_exec and ArmEmulation.Features.missingOnHost().lrcpc2) {
+                        if (!state.host_exec and islandFamiliesMissing()) {
                             // A stop that came during the patch goes to the main loop, which serves it next.
                             if (patchTrappingSite(stopped_pid, site.site, site.word, &task_state.islands, &stop_queue, allocator)) continue;
                         }
@@ -3493,10 +3494,18 @@ fn emulateIllegalInstruction(pid: linux.pid_t, jit_write_protect: *u64, islands:
 const island_high: usize = 0x0000_7fff_ffff_0000;
 const island_low: usize = 0x1_0000_0000;
 
+/// True when the host lacks a family that has slots.
+fn islandFamiliesMissing() bool {
+    const missing = ArmEmulation.Features.missingOnHost();
+    return missing.lrcpc2 or missing.sha3 or missing.sha512;
+}
+
 /// Patch the site to a branch. Returns true when a stop of the thread went to `queue`
 /// and the main loop must serve it before the thread runs.
 fn patchTrappingSite(pid: linux.pid_t, site: usize, word: u32, table: *InstructionIslands.Table, queue: *StopQueue, allocator: std.mem.Allocator) bool {
-    const body = InstructionIslands.slotWords(word) orelse return false;
+    var words: [InstructionIslands.max_body_words + 1]u32 = undefined;
+    const body = InstructionIslands.slotBody(word, words[0..InstructionIslands.max_body_words]) orelse return false;
+    const size = (body.len + 1) * @sizeOf(u32);
     if (table.isSkipped(site)) return false;
     var current: u32 = undefined;
     if (!readGuest(pid, site, std.mem.asBytes(&current)) or current != word) return false;
@@ -3509,7 +3518,7 @@ fn patchTrappingSite(pid: linux.pid_t, site: usize, word: u32, table: *Instructi
     }
     var regs: Registers = undefined;
     readRegisters(pid, &regs) catch return false;
-    const slot = table.slotFor(site) orelse blk: {
+    const slot = table.slotFor(site, size) orelse blk: {
         const page = std.heap.pageSize();
         const base = mapIsland(pid, &regs, used.items, site, page, queue) catch |err| {
             if (err == error.NoGap) table.skip(allocator, site);
@@ -3518,17 +3527,19 @@ fn patchTrappingSite(pid: linux.pid_t, site: usize, word: u32, table: *Instructi
         table.addIsland(allocator, base, page) catch return false;
         // A new island can be in reach of the skipped sites.
         table.skipped.clearRetainingCapacity();
-        break :blk table.slotFor(site) orelse return false;
+        break :blk table.slotFor(site, size) orelse return false;
     };
-    const back = InstructionIslands.branch(slot + 8, site + 4);
+    const back = InstructionIslands.branch(slot + size - 4, site + 4);
     const jump = InstructionIslands.branch(site, slot);
     if (back == null or jump == null) {
         table.skip(allocator, site);
         return false;
     }
-    patchGuestInstruction(pid, slot, body[0]) catch return false;
-    patchGuestInstruction(pid, slot + 4, body[1]) catch return false;
-    patchGuestInstruction(pid, slot + 8, back.?) catch return false;
+    words[body.len] = back.?;
+    if (!writeGuestForced(pid, slot, std.mem.sliceAsBytes(words[0 .. body.len + 1]))) {
+        table.skip(allocator, site);
+        return false;
+    }
     table.record(allocator, site, word, slot) catch return false;
     // Other threads can still run the old word. They trap and the table sends them to the branch.
     patchGuestInstruction(pid, site, jump.?) catch return false;

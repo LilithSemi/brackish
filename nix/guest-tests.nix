@@ -54,6 +54,7 @@ let
     "hello_dyld"
     "hello_threads"
     "hello_lrcpc_patch"
+    "hello_sha3_patch"
     "hello_fair"
     "hello_busy"
     "hello_cond"

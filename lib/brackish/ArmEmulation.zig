@@ -161,14 +161,14 @@ fn isJitWriteProtect(instruction: u32) bool {
     return instruction & 0xFFDFFFE0 == 0xD51EF1A0;
 }
 
-fn isSha3(instruction: u32) bool {
+pub fn isSha3(instruction: u32) bool {
     return instruction & 0xFFE08000 == 0xCE000000 or // EOR3
         instruction & 0xFFE08000 == 0xCE200000 or // BCAX
         instruction & 0xFFE0FC00 == 0xCE608C00 or // RAX1
         instruction & 0xFFE00000 == 0xCE800000; // XAR
 }
 
-fn isSha512(instruction: u32) bool {
+pub fn isSha512(instruction: u32) bool {
     return instruction & 0xFFE0FC00 == 0xCE608000 or // SHA512H
         instruction & 0xFFE0FC00 == 0xCE608400 or // SHA512H2
         instruction & 0xFFE0FC00 == 0xCE608800 or // SHA512SU1
