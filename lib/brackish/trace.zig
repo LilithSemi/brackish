@@ -838,6 +838,8 @@ pub const TraceState = struct {
         cleanup_result: ?isize = null,
     } = null,
     has_port_notification_watch: bool = false,
+    has_send_possible_armed: bool = false,
+    notice_waiting: bool = false,
     notification_queue_full: bool = false,
     mach_deadline_wait: bool = false,
     next_local_port: u32 = mach.local_port_base,
@@ -2069,6 +2071,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.memory_call = null;
             child_state.local_ports = .empty;
             child_state.has_port_notification_watch = false;
+            child_state.has_send_possible_armed = false;
+            child_state.notice_waiting = false;
             child_state.notification_queue_full = false;
             child_state.clock_port = null;
             child_state.host_port_refs = 0;

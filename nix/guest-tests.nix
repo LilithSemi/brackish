@@ -47,6 +47,7 @@ let
     "tsdstress"
     "attrbulk"
     "spawn_many"
+    "msgstall"
   ]
   ++ lib.optionals arm64 [
     "hello_dyld"

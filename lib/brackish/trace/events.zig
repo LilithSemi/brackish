@@ -14,7 +14,7 @@ const trace_processes = @import("processes.zig");
 
 const readGuest = trace_guest_memory.readGuest;
 const writeGuest = trace_guest_memory.writeGuest;
-const deliverPortNotifications = trace_mach.deliverPortNotifications;
+const deliverReceiveNotifications = trace_mach.deliverReceiveNotifications;
 const pendingMachMember = trace_mach.pendingMachMember;
 const receiveLocalMachMessage = trace_mach.receiveLocalMachMessage;
 const WorkingDirectory = trace_paths.WorkingDirectory;
@@ -1630,7 +1630,7 @@ pub fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch
             ready = takeWorkqueueMachEvent(entry.key_ptr.*, group, worker.workqueue_worker.?.args[4]);
             if (ready) |event| {
                 if (event.fflags == mach.receive_too_large or group.notification_queue_full)
-                    deliverPortNotifications(processes, mach_words);
+                    deliverReceiveNotifications(processes, mach_words, event.fflags == mach.receive_too_large);
             }
         }
         if (ready == null) for (group.workqueue.workloops.items) |*slot| {
@@ -1668,7 +1668,7 @@ pub fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch
                 if (source.event.fflags != 0) {
                     const event = receiveWorkqueueMachEvent(entry.key_ptr.*, group, worker.workqueue_worker.?.args[4], source.event) orelse continue;
                     if (event.fflags == mach.receive_too_large or group.notification_queue_full)
-                        deliverPortNotifications(processes, mach_words);
+                        deliverReceiveNotifications(processes, mach_words, event.fflags == mach.receive_too_large);
                     if (event.flags & 0x80 != 0) source.enabled = false;
                     workloop_id = source.id;
                     ready = event;

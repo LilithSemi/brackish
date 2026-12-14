@@ -30,7 +30,7 @@ const select_timeout_offset = trace_events.select_timeout_offset;
 const readGuest = trace_guest_memory.readGuest;
 const writeGuest = trace_guest_memory.writeGuest;
 const MachMapping = trace_mach.MachMapping;
-const deliverPortNotifications = trace_mach.deliverPortNotifications;
+const deliverQueueNotifications = trace_mach.deliverQueueNotifications;
 const guestDescriptorFlags = trace_paths.guestDescriptorFlags;
 const prepareSharedMemory = trace_paths.prepareSharedMemory;
 const GuestSandbox = trace_processes.GuestSandbox;
@@ -311,7 +311,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     break :workloop_call;
                 }
                 state.emulated_result = drainWorkloop(stopped_pid, state.thread_group orelse stopped_pid, state.thread_port_name, task_state, args, available);
-                if (task_state.notification_queue_full) deliverPortNotifications(processes, mach_wake_words);
+                if (task_state.notification_queue_full) deliverQueueNotifications(processes, mach_wake_words);
                 break :workloop_call;
             }
             const event = added orelse break :workloop_call;

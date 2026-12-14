@@ -26,6 +26,7 @@ const builtinSendRefs = trace_mach.builtinSendRefs;
 const defer_mach_mapping = trace_mach.defer_mach_mapping;
 const defer_thread_stop = trace_mach.defer_thread_stop;
 const deliverPortNotifications = trace_mach.deliverPortNotifications;
+const deliverReceiveNotifications = trace_mach.deliverReceiveNotifications;
 const guestMachMessage = trace_mach.guestMachMessage;
 const guestMachPortAttributes = trace_mach.guestMachPortAttributes;
 const localMachPort = trace_mach.localMachPort;
@@ -303,7 +304,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             return .next_event;
         }
         if (result == mach.receive_too_large or task_state.notification_queue_full)
-            deliverPortNotifications(processes, mach_wake_words);
+            deliverReceiveNotifications(processes, mach_wake_words, result == mach.receive_too_large);
         if (state.destroyed_semaphore) |name| {
             state.destroyed_semaphore = null;
             _ = wakeSemaphoreWaiters(processes, wake_words, .{ .task = state.thread_group orelse stopped_pid, .name = name }, 37, true, false); // KERN_TERMINATED

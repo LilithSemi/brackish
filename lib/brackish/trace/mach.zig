@@ -1090,7 +1090,10 @@ fn queuePortNotification(processes: *TraceProcesses, words: *[scratch_slots]u32,
     else
         machReceiveInTransit(processes, target) orelse return .dropped;
     if (port.message_count == mach.port_queue_limit_kernel) {
-        if (receiver_task) |receiver| receiver.notification_queue_full = true;
+        if (receiver_task) |receiver| {
+            receiver.notification_queue_full = true;
+            receiver.notice_waiting = true;
+        }
         return .retry;
     }
     const allocator = std.heap.page_allocator;
@@ -1115,7 +1118,8 @@ fn queuePortNotification(processes: *TraceProcesses, words: *[scratch_slots]u32,
     return .queued;
 }
 
-pub fn deliverPortNotifications(processes: *TraceProcesses, words: *[scratch_slots]u32) void {
+/// Let each blocked sender retry when its destination queue has room.
+fn wakeSendWaiters(processes: *TraceProcesses, words: *[scratch_slots]u32) void {
     var receivers = processes.valueIterator();
     while (receivers.next()) |receiver| receiver.notification_queue_full = false;
     var senders = processes.valueIterator();
@@ -1134,6 +1138,61 @@ pub fn deliverPortNotifications(processes: *TraceProcesses, words: *[scratch_slo
         @atomicStore(u32, word, 1, .release);
         _ = linux.futex_4arg(word, .{ .cmd = .WAKE, .private = false }, 1, null);
     }
+}
+
+fn deliverSendPossible(processes: *TraceProcesses, words: *[scratch_slots]u32, owner: mach.Endpoint, port: *mach.LocalPort, target: mach.Endpoint) void {
+    const watched = port.target orelse port.receiveIdentity(owner);
+    const owner_endpoint = machReceiveOwner(processes, watched);
+    const receiver = if (owner_endpoint) |destination|
+        processes.getPtr(destination.task).?.local_ports.getPtr(destination.name)
+    else
+        machReceiveInTransit(processes, watched);
+    if (receiver) |queue| {
+        if (queue.message_count >= queue.queue_limit) {
+            if (owner_endpoint) |destination|
+                processes.getPtr(destination.task).?.notification_queue_full = true;
+        }
+        if (queue.message_count < queue.queue_limit and
+            queuePortNotification(processes, words, target, mach.send_possible_notification, owner.name) != .retry)
+        {
+            port.dead_name_notify = null;
+            port.send_possible = .none;
+        }
+    }
+}
+
+/// Wake blocked senders and send the armed send-possible notices. A notice
+/// that waits for room in a full notify queue needs the full scan.
+pub fn deliverQueueNotifications(processes: *TraceProcesses, words: *[scratch_slots]u32) void {
+    var waiting = processes.valueIterator();
+    while (waiting.next()) |task| {
+        if (task.notice_waiting) return deliverPortNotifications(processes, words);
+    }
+    wakeSendWaiters(processes, words);
+    var tasks = processes.iterator();
+    while (tasks.next()) |task_entry| {
+        const task = task_entry.value_ptr;
+        if (!task.has_send_possible_armed) continue;
+        task.has_send_possible_armed = false;
+        var ports = task.local_ports.iterator();
+        while (ports.next()) |entry| {
+            const port = entry.value_ptr;
+            const target = port.dead_name_notify orelse continue;
+            if (port.send_possible != .armed or port.kind == .dead) continue;
+            deliverSendPossible(processes, words, .{ .task = task_entry.key_ptr.*, .name = entry.key_ptr.* }, port, target);
+            if (port.send_possible == .armed) task.has_send_possible_armed = true;
+        }
+    }
+}
+
+pub fn deliverReceiveNotifications(processes: *TraceProcesses, words: *[scratch_slots]u32, too_large: bool) void {
+    if (too_large) deliverPortNotifications(processes, words) else deliverQueueNotifications(processes, words);
+}
+
+pub fn deliverPortNotifications(processes: *TraceProcesses, words: *[scratch_slots]u32) void {
+    var waiting = processes.valueIterator();
+    while (waiting.next()) |task| task.notice_waiting = false;
+    wakeSendWaiters(processes, words);
     var tasks = processes.iterator();
     while (tasks.next()) |task_entry| {
         const task = task_entry.value_ptr;
@@ -1158,26 +1217,8 @@ pub fn deliverPortNotifications(processes: *TraceProcesses, words: *[scratch_slo
                     .dropped => port.dead_name_notify = null,
                     .retry => {},
                 };
-                if (port.send_possible == .armed and port.kind != .dead) {
-                    const owner: mach.Endpoint = .{ .task = task_entry.key_ptr.*, .name = entry.key_ptr.* };
-                    const watched = port.target orelse port.receiveIdentity(owner);
-                    const receiver = if (machReceiveOwner(processes, watched)) |destination|
-                        processes.getPtr(destination.task).?.local_ports.getPtr(destination.name)
-                    else
-                        machReceiveInTransit(processes, watched);
-                    if (receiver) |queue| {
-                        if (queue.message_count >= queue.queue_limit) {
-                            if (machReceiveOwner(processes, watched)) |destination|
-                                processes.getPtr(destination.task).?.notification_queue_full = true;
-                        }
-                        if (queue.message_count < queue.queue_limit and
-                            queuePortNotification(processes, words, target, mach.send_possible_notification, entry.key_ptr.*) != .retry)
-                        {
-                            port.dead_name_notify = null;
-                            port.send_possible = .none;
-                        }
-                    }
-                }
+                if (port.send_possible == .armed and port.kind != .dead)
+                    deliverSendPossible(processes, words, .{ .task = task_entry.key_ptr.*, .name = entry.key_ptr.* }, port, target);
             }
             const notification = port.no_senders orelse continue;
             if (port.kind != .receive) continue;
@@ -2348,6 +2389,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if (port.kind != .receive or port.semaphore_count != null) return mach.invalid_destination;
         if (port.message_count >= port.queue_limit and options & 0x80 != 0 and destination_right.send_possible == .registered) {
             destination_right.send_possible = .armed;
+            task_state.has_send_possible_armed = true;
             if (endpoint) |owner| processes.getPtr(owner.task).?.notification_queue_full = true;
         }
         const bypass_limit = once or make_once;
@@ -2981,6 +3023,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         } else if (dead_name) {
             port.dead_name_notify = notify_destination;
             port.send_possible = if (!send_possible or notify_destination == null) .none else if (sync != 0) .armed else .registered;
+            if (port.send_possible == .armed) task_state.has_send_possible_armed = true;
         } else {
             port.no_senders = if (notify_destination) |receiver| .{ .sync = sync, .destination = receiver } else null;
         }
