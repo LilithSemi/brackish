@@ -215,10 +215,55 @@ pub fn snapshotViewWithRoots(session: linux.pid_t, roots: []const linux.pid_t, i
     return count;
 }
 
+/// Return the entry of one guest process without a walk of the whole tree.
+/// The result matches snapshotViewWithRoots with selector 1 for the same pid.
+pub fn lookupView(session: linux.pid_t, roots: []const linux.pid_t, isolated: bool, pid: linux.pid_t) ?Entry {
+    if (pid <= 0) return null;
+    const boot_us = bootTimeMicros();
+    const ticks_per_second = linux.getauxval(std.elf.AT.CLKTCK);
+    var path: [64]u8 = undefined;
+    var bytes: [4096]u8 = undefined;
+    const status_path = std.fmt.bufPrintSentinel(&path, "/proc/{d}/status", .{pid}, 0) catch unreachable;
+    const status = readProc(status_path, &bytes) orelse return null;
+    // A snapshot lists thread group leaders only.
+    const group_leader = std.fmt.parseInt(linux.pid_t, std.mem.trim(u8, statusField(status, "\nTgid:") orelse return null, " \t"), 10) catch return null;
+    if (group_leader != pid) return null;
+    const stat_path = std.fmt.bufPrintSentinel(&path, "/proc/{d}/stat", .{pid}, 0) catch unreachable;
+    var entry = parseStat(pid, 0, readProc(stat_path, &bytes) orelse return null, boot_us, ticks_per_second) orelse return null;
+    var guest_parent: u32 = 0;
+    var current = pid;
+    var parent: linux.pid_t = @intCast(entry.host_parent);
+    var depth: usize = 0;
+    while (!isWalkRoot(session, roots, current)) : (depth += 1) {
+        if (parent <= 0 or depth == 4096) return null;
+        const parent_path = std.fmt.bufPrintSentinel(&path, "/proc/{d}/stat", .{parent}, 0) catch unreachable;
+        const stat = readProc(parent_path, &bytes) orelse return null;
+        if (guest_parent == 0 and parseStat(parent, 0, stat, null, 0) != null) guest_parent = @intCast(parent);
+        current = parent;
+        parent = parentOfStat(stat) orelse return null;
+    }
+    entry.parent = guest_parent;
+    if (isolated) {
+        entry.pid = @intCast(nestedPid(pid) orelse return null);
+        entry.parent = if (entry.parent == 0) 0 else @intCast(nestedPid(@intCast(entry.parent)) orelse 0);
+        entry.group = nestedGroup(pid) orelse 0;
+    }
+    return entry;
+}
+
+fn isWalkRoot(session: linux.pid_t, roots: []const linux.pid_t, pid: linux.pid_t) bool {
+    return pid == session or std.mem.indexOfScalar(linux.pid_t, roots, pid) != null;
+}
+
+fn parentOfStat(stat: []const u8) ?linux.pid_t {
+    const end = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
+    var fields = std.mem.tokenizeScalar(u8, stat[end + 1 ..], ' ');
+    _ = fields.next() orelse return null;
+    return std.fmt.parseInt(linux.pid_t, fields.next() orelse return null, 10) catch null;
+}
+
 pub fn contains(session: linux.pid_t, pid: linux.pid_t) bool {
-    if (pid <= 0) return false;
-    var entry: [1]Entry = undefined;
-    return snapshot(session, 1, @intCast(pid), &entry) == 1;
+    return lookupView(session, &.{}, false, pid) != null;
 }
 
 pub fn reenteredChild(session: linux.pid_t, launcher: linux.pid_t) ?linux.pid_t {
@@ -240,7 +285,7 @@ pub fn arguments(session: linux.pid_t, tracer_session: linux.pid_t, roots: []con
     const exec_argv0 = @import("startup.zig").exec_argv0;
     var bytes: []const u8 = undefined;
     while (true) {
-        if (snapshotViewWithRoots(session, roots, false, 1, source, &entry) != 1) return null;
+        entry[0] = lookupView(session, roots, false, @intCast(source)) orelse return null;
         const own_command = std.fmt.bufPrintSentinel(&path, "/proc/{d}/cmdline", .{source}, 0) catch unreachable;
         if (readProc(own_command, &data)) |own_bytes| {
             if (std.mem.startsWith(u8, own_bytes, exec_argv0 ++ "\x00")) {
@@ -721,4 +766,15 @@ test "mappingSpan matches the scanned mapping" {
     const gap = mappingSpan(pid, span.end - 1) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(span.start, gap.start);
     try std.testing.expectEqual(null, mappingSpan(pid, std.math.maxInt(usize) - page + 1));
+}
+
+test "lookupView matches the snapshot of one process" {
+    markGuest("lookup_test");
+    const pid = linux.getpid();
+    var walked: [1]Entry = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshot(pid, 1, @intCast(pid), &walked));
+    const found = lookupView(pid, &.{}, false, pid) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualDeep(walked[0], found);
+    try std.testing.expect(lookupView(pid, &.{}, false, 0) == null);
+    try std.testing.expect(lookupView(pid + 1000000, &.{}, false, pid + 1000000) == null);
 }

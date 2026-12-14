@@ -1923,8 +1923,9 @@ pub fn guestProcInfo(pid: linux.pid_t, root: linux.fd_t, session: linux.pid_t, t
                 else => return syscallError(.NOSYS),
             };
             if (capacity < size) return syscallError(.NOMEM);
-            var entry: [1]guest_process.Entry = undefined;
-            if (guest_process.snapshotViewWithRoots(session, jobSnapshotRoots(processes, task, &job_pids), task.namespace_pid != null, 1, target, &entry) != 1) return syscallError(.SRCH);
+            const found = guest_process.lookupView(session, jobSnapshotRoots(processes, task, &job_pids), task.namespace_pid != null, host_pid) orelse return syscallError(.SRCH);
+            if (found.pid != target) return syscallError(.SRCH);
+            const entry = [1]guest_process.Entry{found};
             if (flavor == 13) {
                 const did_exec = if (processes.getPtr(host_pid)) |state| state.audit_pid_version != 0 else false;
                 const info = entry[0].bsdShortInfo(host_pid, did_exec or host_pid == session) orelse return syscallError(.SRCH);
