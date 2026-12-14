@@ -54,6 +54,8 @@ const trace_mach = @import("trace/mach.zig");
 const trace_foreign_task = @import("trace/foreign_task.zig");
 const trace_pages = @import("trace/pages.zig");
 pub const library_patches = @import("trace/library_patches.zig");
+const guest_syscall = @import("trace/guest_syscall.zig");
+const InstructionIslands = @import("InstructionIslands.zig");
 const GuestPages = @import("GuestPages.zig");
 const trace_paths = @import("trace/paths.zig");
 const trace_processes = @import("trace/processes.zig");
@@ -725,6 +727,8 @@ comptime {
 }
 
 pub const TraceState = struct {
+    // Branch islands for patched instructions. Only the thread group leader uses it.
+    islands: InstructionIslands.Table = .{},
     named_semaphore_handles: std.ArrayList(?u32) = .empty,
     executable_identity: ?[32]u8 = null,
     parked_stop: ?ParkedStop = null,
@@ -1128,10 +1132,13 @@ const TraceStopNotification = struct {
 /// kernel reports stopped threads in a fixed order, so a thread that stops very
 /// often would hide the stops of older threads. Collecting every pending stop
 /// before serving any of them gives each stopped thread one turn per round.
-const StopQueue = struct {
-    const Entry = struct { pid: linux.pid_t, status: i32 };
+pub const StopQueue = struct {
+    pub const Entry = struct { pid: linux.pid_t, status: i32 };
 
-    entries: [256]Entry = undefined,
+    const capacity = 256;
+
+    // One extra place lets a served stop go back to the front when the queue is full.
+    entries: [capacity + 1]Entry = undefined,
     head: usize = 0,
     len: usize = 0,
     served_since_scan: u32 = 0,
@@ -1147,6 +1154,13 @@ const StopQueue = struct {
         return monotonicTicks() -% self.scanned_at >= scan_interval;
     }
 
+    /// Put a stop back so that the next pop returns it.
+    pub fn pushFront(self: *StopQueue, entry: Entry) void {
+        self.head = (self.head + self.entries.len - 1) % self.entries.len;
+        self.entries[self.head] = entry;
+        self.len += 1;
+    }
+
     fn pop(self: *StopQueue) ?Entry {
         if (self.len == 0) return null;
         const entry = self.entries[self.head];
@@ -1156,7 +1170,7 @@ const StopQueue = struct {
     }
 
     fn fill(self: *StopQueue, flags: u32) !void {
-        while (self.len < self.entries.len) {
+        while (self.len < capacity) {
             var status: i32 = undefined;
             const waited = linux.waitpid(-1, &status, flags | 1);
             switch (linux.errno(waited)) {
@@ -1171,6 +1185,14 @@ const StopQueue = struct {
         }
     }
 };
+
+test "a stop that goes back is served first" {
+    var queue: StopQueue = .{};
+    queue.len = StopQueue.capacity;
+    queue.pushFront(.{ .pid = 7, .status = 9 });
+    try std.testing.expectEqual(@as(linux.pid_t, 7), queue.pop().?.pid);
+    try std.testing.expectEqual(StopQueue.capacity, queue.len);
+}
 
 test "a workqueue scan is due after a batch of stops and the interval" {
     var queue: StopQueue = .{};
@@ -1628,6 +1650,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
             if (state.guest_pages) |*pages| pages.deinit(allocator);
+            state.islands.deinit(allocator);
         }
         var children = processes.keyIterator();
         while (children.next()) |child_pid| {
@@ -1851,6 +1874,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
             if (state.guest_pages) |*pages| pages.deinit(allocator);
+            state.islands.deinit(allocator);
             if (signal_frames.fetchRemove(stopped_pid)) |removed| {
                 var stack = removed.value;
                 stack.deinit(allocator);
@@ -1996,6 +2020,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             var child_state = state.*;
             child_state.named_semaphore_handles = try task_state.named_semaphore_handles.clone(allocator);
             errdefer child_state.named_semaphore_handles.deinit(allocator);
+            child_state.islands = try task_state.islands.clone(allocator);
+            errdefer child_state.islands.deinit(allocator);
             child_state.spawned_exec = if (state.spawn) |spawn| spawn.plan else null;
             child_state.spawn_parent = if (state.spawn != null) stopped_pid else null;
             child_state.spawn = null;
@@ -2237,6 +2263,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 state.port_memberships.deinit(allocator);
                 MachMapping.deinit(&state.mach_mappings, allocator);
                 if (state.guest_pages) |*pages| pages.deinit(allocator);
+                task_state.islands.deinit(allocator);
+                task_state.islands = .{};
                 if (signal_frames.fetchRemove(stopped_pid)) |removed| {
                     var stack = removed.value;
                     stack.deinit(allocator);
@@ -2288,10 +2316,21 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 }
             }
             if (arm and stop_signal == @backingInt(linux.SIG.ILL) and status >> 16 == 0) {
-                const emulated = emulateIllegalInstruction(stopped_pid, &state.jit_write_protect) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                if (emulated) {
-                    resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
-                    continue;
+                const trap = emulateIllegalInstruction(stopped_pid, &state.jit_write_protect, &task_state.islands) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                switch (trap) {
+                    .unhandled => {},
+                    .patched => {
+                        resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                        continue;
+                    },
+                    .emulated => |site| {
+                        if (!state.host_exec and ArmEmulation.Features.missingOnHost().lrcpc2) {
+                            // A stop that came during the patch goes to the main loop, which serves it next.
+                            if (patchTrappingSite(stopped_pid, site.site, site.word, &task_state.islands, &stop_queue, allocator)) continue;
+                        }
+                        resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                        continue;
+                    },
                 }
             }
             if (!arm and stop_signal == @backingInt(linux.SIG.SEGV) and status >> 16 == 0) {
@@ -3417,16 +3456,120 @@ fn patchGuestInstruction(pid: linux.pid_t, target: usize, replacement: u32) !voi
 
 const authenticated_mask: u64 = 0x0000ffffffffffff;
 
-fn emulateIllegalInstruction(pid: linux.pid_t, jit_write_protect: *u64) !bool {
+const Emulated = struct { site: usize, word: u32 };
+
+const Trap = union(enum) {
+    unhandled,
+    emulated: Emulated,
+    /// Another thread patched the site after this thread trapped. The thread runs the branch.
+    patched,
+};
+
+fn emulateIllegalInstruction(pid: linux.pid_t, jit_write_protect: *u64, islands: *InstructionIslands.Table) !Trap {
     var info: linux.siginfo_t = undefined;
     try request(ptrace.GETSIGINFO, pid, 0, @intFromPtr(&info));
-    if (info.code <= 0) return false; // Sent by a process, not raised by an instruction.
+    if (info.code <= 0) return .unhandled; // Sent by a process, not raised by an instruction.
     var regs: Registers = undefined;
     try readRegisters(pid, &regs);
     var instruction: u32 = undefined;
-    if (!readGuest(pid, regs.pc, std.mem.asBytes(&instruction))) return false;
-    if (!loader.hostHasPointerAuthentication() and try emulatePointerAuthentication(pid, &regs, instruction)) return true;
-    return emulateMissingInstruction(pid, &regs, instruction, jit_write_protect);
+    if (!readGuest(pid, regs.pc, std.mem.asBytes(&instruction))) return .unhandled;
+    const site = regs.pc;
+    if (islands.siteAt(site)) |patched| {
+        if (InstructionIslands.branch(site, patched.slot) == instruction) return .patched;
+        islands.forget(site);
+    }
+    if (!loader.hostHasPointerAuthentication() and try emulatePointerAuthentication(pid, &regs, instruction)) return .{ .emulated = .{ .site = site, .word = instruction } };
+    if (!try emulateMissingInstruction(pid, &regs, instruction, jit_write_protect)) return .unhandled;
+    return .{ .emulated = .{ .site = site, .word = instruction } };
+}
+
+const maps_limit: usize = 8 * 1024 * 1024;
+const island_high: usize = 0x0000_7fff_ffff_0000;
+const island_low: usize = 0x1_0000_0000;
+
+/// Patch the site to a branch. Returns true when a stop of the thread went to `queue`
+/// and the main loop must serve it before the thread runs.
+fn patchTrappingSite(pid: linux.pid_t, site: usize, word: u32, table: *InstructionIslands.Table, queue: *StopQueue, allocator: std.mem.Allocator) bool {
+    const body = InstructionIslands.slotWords(word) orelse return false;
+    var current: u32 = undefined;
+    if (!readGuest(pid, site, std.mem.asBytes(&current)) or current != word) return false;
+    const maps = std.heap.page_allocator.alloc(u8, maps_limit) catch return false;
+    defer std.heap.page_allocator.free(maps);
+    const text = readMaps(pid, maps) orelse return false;
+    if (!sitePrivate(text, site)) return false;
+    var regs: Registers = undefined;
+    readRegisters(pid, &regs) catch return false;
+    const slot = table.slotFor(site) orelse blk: {
+        const page = std.heap.pageSize();
+        const base = mapIsland(pid, &regs, text, site, page, queue, allocator) catch |err| return err == error.StopReturned;
+        table.addIsland(allocator, base orelse return false, page) catch return false;
+        break :blk table.slotFor(site) orelse return false;
+    };
+    const back = InstructionIslands.branch(slot + 8, site + 4) orelse return false;
+    const jump = InstructionIslands.branch(site, slot) orelse return false;
+    patchGuestInstruction(pid, slot, body[0]) catch return false;
+    patchGuestInstruction(pid, slot + 4, body[1]) catch return false;
+    patchGuestInstruction(pid, slot + 8, back) catch return false;
+    table.record(allocator, site, word, slot) catch return false;
+    // Other threads can still run the old word. They trap and the table sends them to the branch.
+    patchGuestInstruction(pid, site, jump) catch return false;
+    return false;
+}
+
+fn readMaps(thread_group: linux.pid_t, buffer: []u8) ?[]const u8 {
+    var path: [64]u8 = undefined;
+    const name = std.fmt.bufPrintSentinel(&path, "/proc/{d}/maps", .{thread_group}, 0) catch return null;
+    const opened = linux.openat(linux.AT.FDCWD, name.ptr, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    var length: usize = 0;
+    while (length < buffer.len) {
+        const count = linux.read(fd, buffer[length..].ptr, buffer.len - length);
+        if (linux.errno(count) != .SUCCESS) return null;
+        if (count == 0) return buffer[0..length];
+        length += count;
+    }
+    return null;
+}
+
+/// True when `site` is in a private executable mapping, so the patch cannot reach another process.
+fn sitePrivate(maps: []const u8, site: usize) bool {
+    var lines = std.mem.splitScalar(u8, maps, '\n');
+    while (lines.next()) |line| {
+        const range = parseMapRange(line) orelse continue;
+        if (site < range.start or site >= range.end) continue;
+        const flags = line[std.mem.indexOfScalar(u8, line, ' ').? + 1 ..];
+        return flags.len >= 4 and flags[2] == 'x' and flags[3] == 'p';
+    }
+    return false;
+}
+
+fn parseMapRange(line: []const u8) ?InstructionIslands.Range {
+    const bounds = line[0 .. std.mem.indexOfScalar(u8, line, ' ') orelse return null];
+    const dash = std.mem.indexOfScalar(u8, bounds, '-') orelse return null;
+    return .{
+        .start = std.fmt.parseInt(usize, bounds[0..dash], 16) catch return null,
+        .end = std.fmt.parseInt(usize, bounds[dash + 1 ..], 16) catch return null,
+    };
+}
+
+fn mapIsland(pid: linux.pid_t, regs: *Registers, maps: []const u8, site: usize, size: usize, queue: *StopQueue, allocator: std.mem.Allocator) error{StopReturned}!?usize {
+    var used: std.ArrayList(InstructionIslands.Range) = .empty;
+    defer used.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, maps, '\n');
+    while (lines.next()) |line| {
+        const range = parseMapRange(line) orelse continue;
+        used.append(allocator, range) catch return null;
+    }
+    const base = InstructionIslands.placeIsland(used.items, site, size, island_low, island_high) orelse return null;
+    const prot: u32 = @bitCast(linux.PROT{ .READ = true, .EXEC = true });
+    const flags: u32 = @bitCast(linux.MAP{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED_NOREPLACE = true });
+    const result = guest_syscall.run(pid, regs, @backingInt(linux.SYS.mmap), .{ base, size, prot, flags, std.math.maxInt(usize), 0 }, queue) catch |err| {
+        if (err == error.StopReturned) return error.StopReturned;
+        return null;
+    };
+    return if (result == base) base else null;
 }
 
 fn emulatePointerAuthentication(pid: linux.pid_t, regs: *Registers, instruction: u32) !bool {

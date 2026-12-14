@@ -51,14 +51,19 @@ pub fn install(slot: *align(1) u64) void {
     slot.* = gate_base;
 }
 
+/// True when the guest has the gate page installed.
+pub fn installed(pid: linux.pid_t) bool {
+    var slot: [8]u8 = undefined;
+    if (!guest_memory.readGuest(pid, commpage.base + commpage_offset, &slot)) return false;
+    return std.mem.readInt(u64, &slot, .little) == gate_base;
+}
+
 /// Set or clear the plain bit of one guest descriptor. Descriptors at or above
 /// `descriptor_limit`, unreadable guests and guests without a gate are ignored.
 pub fn markPlain(pid: linux.pid_t, fd: usize, plain: bool) void {
     if (comptime builtin.cpu.arch != .aarch64) return;
     if (fd >= descriptor_limit) return;
-    var slot: [8]u8 = undefined;
-    if (!guest_memory.readGuest(pid, commpage.base + commpage_offset, &slot)) return;
-    if (std.mem.readInt(u64, &slot, .little) != gate_base) return;
+    if (!installed(pid)) return;
     const address = bitmap_base + fd / 8;
     var byte: [1]u8 = undefined;
     if (!guest_memory.readGuest(pid, address, &byte)) return;
@@ -245,8 +250,7 @@ test "fcntl at the gate takes only the descriptor flag reads" {
     for ([_]u64{ 1, 3 }) |command|
         try std.testing.expectEqual(allow, runWith(&program, sys_fcntl, gate_return, .{ 5, command, 0, 0, 0, 0 }));
     // F_DUPFD, F_SETFD, F_SETFL, locks and F_DUPFD_CLOEXEC
-    for ([_]u64{ 0, 2, 4, 5, 6, 7, 12, 0x400, 1 << 32 | 1, 1 << 32 | 3 })
-        |command| try std.testing.expectEqual(trace, runWith(&program, sys_fcntl, gate_return, .{ 5, command, 0, 0, 0, 0 }));
+    for ([_]u64{ 0, 2, 4, 5, 6, 7, 12, 0x400, 1 << 32 | 1, 1 << 32 | 3 }) |command| try std.testing.expectEqual(trace, runWith(&program, sys_fcntl, gate_return, .{ 5, command, 0, 0, 0, 0 }));
     try std.testing.expectEqual(trace, runWith(&program, sys_fcntl, 0x1000, .{ 5, 1, 0, 0, 0, 0 }));
 }
 
@@ -257,7 +261,6 @@ test "futex at the gate takes only the private wait and wake" {
     for ([_]u64{ 128, 129 }) |operation|
         try std.testing.expectEqual(allow, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
     // FUTEX_WAIT, FUTEX_WAKE, FUTEX_REQUEUE, FUTEX_LOCK_PI, the shared forms and a wide operation
-    for ([_]u64{ 0, 1, 3, 6, 130, 1 << 32 | 128, 1 << 32 | 129 })
-        |operation| try std.testing.expectEqual(trace, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
+    for ([_]u64{ 0, 1, 3, 6, 130, 1 << 32 | 128, 1 << 32 | 129 }) |operation| try std.testing.expectEqual(trace, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
     try std.testing.expectEqual(trace, runWith(&program, sys_futex, 0x1000, .{ 0x1000, 128, 0, 0, 0, 0 }));
 }

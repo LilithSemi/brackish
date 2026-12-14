@@ -50,6 +50,7 @@ let
   ++ lib.optionals arm64 [
     "hello_dyld"
     "hello_threads"
+    "hello_lrcpc_patch"
     "hello_fair"
     "hello_busy"
     "hello_cond"

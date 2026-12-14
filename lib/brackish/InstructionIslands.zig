@@ -93,8 +93,30 @@ pub const Table = struct {
         try self.islands.append(allocator, .{ .base = base, .size = size, .used = 0 });
     }
 
+    /// A second record for the same address replaces the first.
     pub fn record(self: *Table, allocator: std.mem.Allocator, site: usize, original: u32, slot: usize) !void {
-        try self.sites.append(allocator, .{ .address = site, .original = original, .slot = slot });
+        const entry: Site = .{ .address = site, .original = original, .slot = slot };
+        if (self.siteIndex(site)) |index| {
+            self.sites.items[index] = entry;
+            return;
+        }
+        try self.sites.append(allocator, entry);
+    }
+
+    pub fn siteAt(self: *const Table, site: usize) ?Site {
+        const index = self.siteIndex(site) orelse return null;
+        return self.sites.items[index];
+    }
+
+    pub fn forget(self: *Table, site: usize) void {
+        if (self.siteIndex(site)) |index| _ = self.sites.swapRemove(index);
+    }
+
+    fn siteIndex(self: *const Table, site: usize) ?usize {
+        for (self.sites.items, 0..) |entry, index| {
+            if (entry.address == site) return index;
+        }
+        return null;
     }
 
     /// The base of an island that overlaps [start, end).
@@ -262,4 +284,15 @@ test "takeSites keeps the sites when the allocation fails" {
     defer allocator.free(sites);
     try std.testing.expectEqual(@as(usize, 2), sites.len);
     try std.testing.expectEqual(@as(usize, 0), table.sites.items.len);
+}
+
+test "a second record for a site replaces the first" {
+    var table: Table = .{};
+    defer table.deinit(std.testing.allocator);
+    try table.record(std.testing.allocator, 0x1000, 1, 0x2000);
+    try table.record(std.testing.allocator, 0x1000, 2, 0x2010);
+    try std.testing.expectEqual(@as(usize, 1), table.sites.items.len);
+    try std.testing.expectEqual(@as(u32, 2), table.siteAt(0x1000).?.original);
+    table.forget(0x1000);
+    try std.testing.expect(table.siteAt(0x1000) == null);
 }
