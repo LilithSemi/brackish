@@ -1881,6 +1881,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             }
             if (state.thread_group == null) removeBootstrapServices(&bootstrap, allocator, stopped_pid);
             const job_client = state.job_client;
+            const exiting_thread = state.thread_group != null;
             const exiting_listener = state.descriptor_listener;
             _ = processes.remove(stopped_pid);
             if (exiting_listener) |listener| {
@@ -1892,7 +1893,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 }
                 if (!shared) _ = linux.close(listener);
             }
-            deliverPortNotifications(&processes, mach_wake_words);
+            // A thread owns no ports, so its exit changes no notification.
+            if (!exiting_thread) deliverPortNotifications(&processes, mach_wake_words);
             if (job_client) |fd| {
                 defer _ = linux.close(fd);
                 const code: u8 = if (fatal_child_signals.get(stopped_pid)) |fatal|

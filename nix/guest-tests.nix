@@ -46,6 +46,7 @@ let
     "lockstress"
     "tsdstress"
     "attrbulk"
+    "spawn_many"
   ]
   ++ lib.optionals arm64 [
     "hello_dyld"
