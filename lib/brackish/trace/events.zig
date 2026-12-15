@@ -35,6 +35,45 @@ const setPthreadEntry = trace.setPthreadEntry;
 const syscallError = trace.syscallError;
 const writeRegisters = trace.writeRegisters;
 
+/// Worker threads that the scan of workqueue sources visits. A list can name a
+/// thread that has left or moved on, and the scan drops it then.
+pub const WorkerRegistry = struct {
+    allocator: std.mem.Allocator,
+    /// Workers that wait at syscall exit for an event.
+    parked: std.ArrayList(linux.pid_t) = .empty,
+    /// Workers that a workloop resumed. A workloop with a running worker gets no second one.
+    bound: std.ArrayList(linux.pid_t) = .empty,
+
+    pub fn deinit(self: *WorkerRegistry) void {
+        self.parked.deinit(self.allocator);
+        self.bound.deinit(self.allocator);
+    }
+
+    pub fn park(self: *WorkerRegistry, pid: linux.pid_t) !void {
+        if (std.mem.indexOfScalar(linux.pid_t, self.parked.items, pid) == null) try self.parked.append(self.allocator, pid);
+    }
+
+    fn bind(self: *WorkerRegistry, pid: linux.pid_t) !void {
+        if (std.mem.indexOfScalar(linux.pid_t, self.bound.items, pid) == null) try self.bound.append(self.allocator, pid);
+    }
+
+    fn pruneBound(self: *WorkerRegistry, processes: *TraceProcesses) void {
+        var index: usize = 0;
+        while (index < self.bound.items.len) {
+            const worker = processes.getPtr(self.bound.items[index]);
+            if (worker != null and worker.?.bound_workloop != null) index += 1 else _ = self.bound.orderedRemove(index);
+        }
+    }
+
+    fn workloopBusy(self: *const WorkerRegistry, processes: *TraceProcesses, group: ?linux.pid_t, id: ?u64) bool {
+        for (self.bound.items) |pid| {
+            const sibling = processes.getPtr(pid) orelse continue;
+            if (!sibling.workqueue_parked and sibling.thread_group == group and sibling.bound_workloop == id) return true;
+        }
+        return false;
+    }
+};
+
 pub const Workqueue = struct {
     const WorkloopSource = struct {
         id: ?u64,
@@ -471,6 +510,30 @@ test "workqueue retains more than sixteen Mach receive sources" {
         try std.testing.expectEqual(@as(isize, 0), queue.changeMach(allocator, change, null));
     }
     try std.testing.expect(!queue.hasSources());
+}
+
+test "worker registry lists a worker once and finds a busy workloop" {
+    const allocator = std.testing.allocator;
+    var processes: TraceProcesses = .empty;
+    defer processes.deinit(allocator);
+    var workers: WorkerRegistry = .{ .allocator = allocator };
+    defer workers.deinit();
+    try processes.put(allocator, 10, .{ .working_directory = try WorkingDirectory.init("/"), .thread_group = 1, .bound_workloop = 7 });
+    try processes.put(allocator, 11, .{ .working_directory = try WorkingDirectory.init("/"), .thread_group = 1, .workqueue_parked = true });
+    try workers.park(11);
+    try workers.park(11);
+    try std.testing.expectEqual(@as(usize, 1), workers.parked.items.len);
+    try workers.bind(10);
+    try workers.bind(10);
+    try std.testing.expectEqual(@as(usize, 1), workers.bound.items.len);
+    try std.testing.expect(workers.workloopBusy(&processes, 1, 7));
+    try std.testing.expect(!workers.workloopBusy(&processes, 1, 8));
+    try std.testing.expect(!workers.workloopBusy(&processes, 2, 7));
+    processes.getPtr(10).?.workqueue_parked = true;
+    try std.testing.expect(!workers.workloopBusy(&processes, 1, 7));
+    processes.getPtr(10).?.bound_workloop = null;
+    workers.pruneBound(&processes);
+    try std.testing.expectEqual(@as(usize, 0), workers.bound.items.len);
 }
 
 test "workqueue retains more than sixteen named workloops" {
@@ -1443,7 +1506,8 @@ pub fn finishPoll(pid: linux.pid_t, scratch: usize, output: usize, count: u32) b
     return true;
 }
 
-pub fn resumeWorkqueueWorker(pid: linux.pid_t, state: *TraceState, event: ?DarwinEventQos, workloop_id: ?u64) !void {
+pub fn resumeWorkqueueWorker(workers: *WorkerRegistry, pid: linux.pid_t, state: *TraceState, event: ?DarwinEventQos, workloop_id: ?u64) !void {
+    if (workloop_id != null) try workers.bind(pid);
     var regs: Registers = undefined;
     try readRegisters(pid, &regs);
     var launch = state.workqueue_worker.?;
@@ -1578,13 +1642,23 @@ pub fn drainWorkloop(pid: linux.pid_t, process: linux.pid_t, servicing_port: u32
     return @intCast(count);
 }
 
-pub fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch_slots]u32) !bool {
-    var parked = false;
-    var entries = processes.iterator();
-    while (entries.next()) |entry| {
-        const worker = entry.value_ptr;
-        if (!worker.workqueue_parked) continue;
-        const group = processes.getPtr(worker.thread_group.?) orelse continue;
+pub fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch_slots]u32, workers: *WorkerRegistry) !bool {
+    workers.pruneBound(processes);
+    var index: usize = 0;
+    while (index < workers.parked.items.len) {
+        const pid = workers.parked.items[index];
+        const worker = processes.getPtr(pid) orelse {
+            _ = workers.parked.orderedRemove(index);
+            continue;
+        };
+        if (!worker.workqueue_parked) {
+            _ = workers.parked.orderedRemove(index);
+            continue;
+        }
+        const group = processes.getPtr(worker.thread_group.?) orelse {
+            _ = workers.parked.orderedRemove(index);
+            continue;
+        };
         var ready: ?DarwinEventQos = null;
         if (worker.workqueue_worker.?.worker_flags.? & 0x100000 != 0) {
             for (&group.workqueue.pending_manager_events) |*pending| {
@@ -1609,25 +1683,21 @@ pub fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch
         };
         var workloop_id: ?u64 = null;
         if (ready == null) for (0..group.workqueue.descriptor_sources.items.len) |offset| {
-            const index = (group.workqueue.next_descriptor_source + offset) % group.workqueue.descriptor_sources.items.len;
-            const slot = &group.workqueue.descriptor_sources.items[index];
+            const index_source = (group.workqueue.next_descriptor_source + offset) % group.workqueue.descriptor_sources.items.len;
+            const slot = &group.workqueue.descriptor_sources.items[index_source];
             const source = if (slot.*) |*value| value else continue;
             if (source.workloop) |id| {
-                if (group.workqueue.hasSynchronousOwner(entry.key_ptr.*, id, 0)) continue;
-                var active = processes.valueIterator();
-                const busy = while (active.next()) |sibling| {
-                    if (!sibling.workqueue_parked and sibling.thread_group == worker.thread_group and sibling.bound_workloop == id) break true;
-                } else false;
-                if (busy) continue;
+                if (group.workqueue.hasSynchronousOwner(pid, id, 0)) continue;
+                if (workers.workloopBusy(processes, worker.thread_group, id)) continue;
             }
-            ready = source.take(worker.thread_group.?, entry.key_ptr.*) orelse continue;
+            ready = source.take(worker.thread_group.?, pid) orelse continue;
             workloop_id = source.workloop;
             // A socket can stay ready after delivery. Give other sources a turn.
-            group.workqueue.next_descriptor_source = (index + 1) % group.workqueue.descriptor_sources.items.len;
+            group.workqueue.next_descriptor_source = (index_source + 1) % group.workqueue.descriptor_sources.items.len;
             break;
         };
         if (ready == null) {
-            ready = takeWorkqueueMachEvent(entry.key_ptr.*, group, worker.workqueue_worker.?.args[4]);
+            ready = takeWorkqueueMachEvent(pid, group, worker.workqueue_worker.?.args[4]);
             if (ready) |event| {
                 if (event.fflags == mach.receive_too_large or group.notification_queue_full)
                     deliverReceiveNotifications(processes, mach_words, event.fflags == mach.receive_too_large);
@@ -1641,56 +1711,52 @@ pub fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch
                 Workqueue.WorkloopSource.finishExit(slot);
                 break;
             };
-            if (group.workqueue.hasSynchronousOwner(entry.key_ptr.*, id, 0)) continue;
-            var siblings = processes.valueIterator();
-            while (siblings.next()) |sibling| {
-                if (!sibling.workqueue_parked and sibling.thread_group == worker.thread_group and sibling.bound_workloop == source.id) break;
-            } else {
-                if (source.event.filter == -5) {
-                    ready = source.takeExit() orelse continue;
-                    workloop_id = source.id;
-                    Workqueue.WorkloopSource.finishExit(slot);
-                    break;
-                }
-                if (source.event.filter == -17) {
-                    var event = source.event;
-                    event.flags &= 0x1a0;
-                    source.enabled = false;
-                    workloop_id = source.id;
-                    ready = event;
-                    break;
-                }
-                const name: u32 = @intCast(source.event.ident);
-                if (!group.local_ports.contains(name)) {
-                    slot.* = null;
-                    continue;
-                }
-                if (source.event.fflags != 0) {
-                    const event = receiveWorkqueueMachEvent(entry.key_ptr.*, group, worker.workqueue_worker.?.args[4], source.event) orelse continue;
-                    if (event.fflags == mach.receive_too_large or group.notification_queue_full)
-                        deliverReceiveNotifications(processes, mach_words, event.fflags == mach.receive_too_large);
-                    if (event.flags & 0x80 != 0) source.enabled = false;
-                    workloop_id = source.id;
-                    ready = event;
-                    break;
-                }
-                const member = pendingMachMember(group, name, true) orelse continue;
+            if (group.workqueue.hasSynchronousOwner(pid, id, 0)) continue;
+            if (workers.workloopBusy(processes, worker.thread_group, id)) continue;
+            if (source.event.filter == -5) {
+                ready = source.takeExit() orelse continue;
+                workloop_id = source.id;
+                Workqueue.WorkloopSource.finishExit(slot);
+                break;
+            }
+            if (source.event.filter == -17) {
                 var event = source.event;
                 event.flags &= 0x1a0;
-                event.data = member;
+                source.enabled = false;
+                workloop_id = source.id;
+                ready = event;
+                break;
+            }
+            const name: u32 = @intCast(source.event.ident);
+            if (!group.local_ports.contains(name)) {
+                slot.* = null;
+                continue;
+            }
+            if (source.event.fflags != 0) {
+                const event = receiveWorkqueueMachEvent(pid, group, worker.workqueue_worker.?.args[4], source.event) orelse continue;
+                if (event.fflags == mach.receive_too_large or group.notification_queue_full)
+                    deliverReceiveNotifications(processes, mach_words, event.fflags == mach.receive_too_large);
                 if (event.flags & 0x80 != 0) source.enabled = false;
                 workloop_id = source.id;
                 ready = event;
                 break;
             }
+            const member = pendingMachMember(group, name, true) orelse continue;
+            var event = source.event;
+            event.flags &= 0x1a0;
+            event.data = member;
+            if (event.flags & 0x80 != 0) source.enabled = false;
+            workloop_id = source.id;
+            ready = event;
+            break;
         };
         if (ready != null or !group.workqueue.hasSources()) {
-            resumeWorkqueueWorker(entry.key_ptr.*, worker, ready, workloop_id) catch |err| switch (err) {
+            resumeWorkqueueWorker(workers, pid, worker, ready, workloop_id) catch |err| switch (err) {
                 error.TraceeUnavailable => worker.workqueue_parked = false,
                 else => return err,
             };
         }
-        parked = parked or worker.workqueue_parked;
+        if (worker.workqueue_parked) index += 1 else _ = workers.parked.orderedRemove(index);
     }
-    return parked;
+    return workers.parked.items.len != 0;
 }

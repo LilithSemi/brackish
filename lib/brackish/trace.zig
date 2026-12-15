@@ -1207,7 +1207,7 @@ test "a workqueue scan is due after a batch of stops and the interval" {
     try std.testing.expect(queue.scanDue());
 }
 
-fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, jobs: ?linux.fd_t, queue: *StopQueue) !?linux.pid_t {
+fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, jobs: ?linux.fd_t, queue: *StopQueue, workers: *trace_events.WorkerRegistry) !?linux.pid_t {
     // __WALL includes ptrace stops. __WNOTHREAD keeps the wait local to
     // this host thread when the library is used concurrently.
     // While an event worker is parked at syscall exit, check its event sources
@@ -1226,7 +1226,7 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
         }
         queue.served_since_scan = 0;
         queue.scanned_at = monotonicTicks();
-        const parked = try serviceWorkqueueSources(processes, mach_words);
+        const parked = try serviceWorkqueueSources(processes, mach_words, workers);
         if (queue.len != 0) continue;
         const result = linux.waitpid(-1, status, trace_wait_flags | @as(u32, if (parked or deadline != null or jobs != null) 1 else 0));
         switch (linux.errno(result)) {
@@ -1450,6 +1450,7 @@ pub const SyscallContext = struct {
     scratch_address: usize,
     scratch_size: usize,
     parked_stops: *usize,
+    workers: *trace_events.WorkerRegistry,
     powering_off: *bool,
     siblings: *const cpu.Siblings,
     open_descriptor: *?linux.fd_t,
@@ -1751,6 +1752,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     defer if (keychain_host) |host| keychain_job.cancel(host.io);
     var parked_stops: usize = 0;
     var stop_queue: StopQueue = .{};
+    var workers: trace_events.WorkerRegistry = .{ .allocator = allocator };
+    defer workers.deinit();
     var active_job_channel = if (starts_launchd) job_channel else null;
     var joined_job_namespace = false;
     var desktop_job: ?DesktopJob = null;
@@ -1813,7 +1816,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             @min(base_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 20 * std.time.ns_per_ms)
         else
             base_deadline;
-        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stop_queue)) orelse continue;
+        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stop_queue, &workers)) orelse continue;
         const status: u32 = @bitCast(raw_status);
         const state = processes.getPtr(stopped_pid) orelse {
             // The automatically attached child can report its initial stop
@@ -2654,6 +2657,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             .scratch_address = scratch_address,
             .scratch_size = scratch_size,
             .parked_stops = &parked_stops,
+            .workers = &workers,
             .powering_off = &powering_off,
             .siblings = &siblings,
             .open_descriptor = &open_descriptor,

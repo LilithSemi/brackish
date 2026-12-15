@@ -267,11 +267,12 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         state.workqueue_return = false;
         if (state.workqueue_return_event) |event| {
             state.workqueue_return_event = null;
-            resumeWorkqueueWorker(stopped_pid, state, event, state.bound_workloop) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+            resumeWorkqueueWorker(ctx.workers, stopped_pid, state, event, state.bound_workloop) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
         } else if (state.workqueue_worker.?.worker_event != null and task_state.workqueue.hasSources()) {
+            try ctx.workers.park(stopped_pid);
             state.workqueue_parked = true;
         } else {
-            resumeWorkqueueWorker(stopped_pid, state, null, null) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+            resumeWorkqueueWorker(ctx.workers, stopped_pid, state, null, null) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
         }
         return .next_event;
     }
