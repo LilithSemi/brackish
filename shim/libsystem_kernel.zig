@@ -3,10 +3,11 @@
 
 const gate = @import("syscall_gate");
 const darwin_errno = @import("darwin_errno");
+const darwin_signal = @import("darwin_signal");
 const darwin_stat = @import("darwin_stat");
 const linux = @import("std").os.linux;
 
-export const brackish_shim_version: u32 = 4;
+export const brackish_shim_version: u32 = 5;
 
 const commpage_end: usize = 0x0000000fffffc000;
 const int_max: usize = 0x7fffffff;
@@ -52,6 +53,10 @@ fn darwinResult(result: isize) isize {
 
 /// Cancellable entry points end in cerror, which exits a cancelled thread. The others use cerror_nocancel.
 fn darwinTrap(comptime cancel: bool, number: usize, a: usize, b: usize, c: usize, d: usize) isize {
+    return darwinTrap5(cancel, number, a, b, c, d, 0);
+}
+
+fn darwinTrap5(comptime cancel: bool, number: usize, a: usize, b: usize, c: usize, d: usize, e: usize) isize {
     // Carry set means the kernel put a Darwin errno in x0.
     var value: isize = undefined;
     var failed: usize = undefined;
@@ -65,6 +70,7 @@ fn darwinTrap(comptime cancel: bool, number: usize, a: usize, b: usize, c: usize
           [b] "{x1}" (b),
           [c] "{x2}" (c),
           [d] "{x3}" (d),
+          [e] "{x4}" (e),
         : .{ .memory = true, .nzcv = true });
     if (failed != 0) {
         const code: c_int = @intCast(value);
@@ -154,15 +160,27 @@ fn ulockResult(operation: u32, result: isize) isize {
     return -@as(isize, darwin_errno.fromLinux(@intCast(-result)));
 }
 
-export fn __ulock_wait(operation: u32, address: usize, value: u64, timeout: u32) c_int {
-    if (!ulockFast(operation, address, ulock_wait_flags | if (operation & 0xff == 2) ulock_unfair_wait_flags else 0) or value > 0xffffffff)
-        return @intCast(darwinTrap(false, 515, operation, address, value, timeout));
-    var limit: [2]isize = .{ timeout / 1000000, timeout % 1000000 * 1000 };
-    const pointer: usize = if (timeout != 0) @intFromPtr(&limit) else 0;
+/// A wait on a 32-bit value. The timeout is in nanoseconds, 0 means no timeout.
+/// The result is null when the trap path must serve the request.
+fn ulockWait(operation: u32, address: usize, value: u64, nanoseconds: u64) ?c_int {
+    if (!ulockFast(operation, address, ulock_wait_flags | if (operation & 0xff == 2) ulock_unfair_wait_flags else 0)) return null;
+    if (value > 0xffffffff) return 0;
+    var limit: [2]isize = .{ @intCast(nanoseconds / 1000000000), @intCast(nanoseconds % 1000000000) };
+    const pointer: usize = if (nanoseconds != 0) @intFromPtr(&limit) else 0;
     var result = linuxCall(98, address, futex_wait_private, value, pointer);
     if (result == -linux_eagain or result >= 0) return 0;
     if (result <= -512 and result >= -516) result = -4;
     return @intCast(ulockResult(operation, result));
+}
+
+export fn __ulock_wait(operation: u32, address: usize, value: u64, timeout: u32) c_int {
+    return ulockWait(operation, address, value, @as(u64, timeout) * 1000) orelse
+        @intCast(darwinTrap(false, 515, operation, address, value, timeout));
+}
+
+export fn __ulock_wait2(operation: u32, address: usize, value: u64, timeout: u64, value2: u64) c_int {
+    return ulockWait(operation, address, value, timeout) orelse
+        @intCast(darwinTrap5(false, 544, operation, address, value, timeout, value2));
 }
 
 export fn __ulock_wake(operation: u32, address: usize, value: u64) c_int {
@@ -233,4 +251,64 @@ export fn fcntl(fd: c_int, command: c_int, ...) callconv(.c) c_int {
 
 export fn __fcntl_nocancel(fd: c_int, command: c_int, argument: usize) c_int {
     return fcntlCall(false, fd, command, argument);
+}
+
+const sys_rt_sigprocmask = 135;
+const sys_gettimeofday = 169;
+const linux_sigset_size = 8;
+
+/// Darwin masks have 32 bits and Linux masks 64. A request with `set` and an invalid `how` goes to the trap path.
+fn sigmaskCall(comptime number: usize, how: c_int, set: ?*const u32, old: ?*u32) c_int {
+    if (!gateReady() or (set != null and (how < 1 or how > 3)))
+        return @intCast(darwinTrap(false, number, @bitCast(@as(isize, how)), @intFromPtr(set), @intFromPtr(old), 0));
+    var request: u64 = if (set) |bits| darwin_signal.hostMask(bits.*) else 0;
+    var previous: u64 = 0;
+    // Linux ignores `how` when `set` is null. SIG_BLOCK, SIG_UNBLOCK and SIG_SETMASK are 0 to 2.
+    const result = linuxCall(sys_rt_sigprocmask, if (set != null) @intCast(how - 1) else 0, if (set != null) @intFromPtr(&request) else 0, @intFromPtr(&previous), linux_sigset_size);
+    if (result < 0) return @intCast(darwinResult(result));
+    if (old) |output| output.* = darwin_signal.darwinMask(previous);
+    return 0;
+}
+
+export fn sigprocmask(how: c_int, set: ?*const u32, old: ?*u32) c_int {
+    return sigmaskCall(48, how, set, old);
+}
+
+export fn __pthread_sigmask(how: c_int, set: ?*const u32, old: ?*u32) c_int {
+    return sigmaskCall(329, how, set, old);
+}
+
+export fn __disable_threadsignal(_: c_int) c_int {
+    return 0;
+}
+
+/// The guest never has a pending cancellation, so only a bad action fails.
+export fn __pthread_canceled(action: u32) c_int {
+    return if (action == 1 or action == 2) 0 else @intCast(cerror_nocancel(22));
+}
+
+const bsdthread_ctl_set_self: usize = 0x100;
+
+/// Only a valid BSDTHREAD_CTL_SET_SELF succeeds here. The trap path reports every error.
+fn setSelfValid(qos: usize, voucher: usize, flags: usize) bool {
+    const set_qos = 1;
+    const set_voucher = 2;
+    if (flags & ~@as(usize, set_qos | set_voucher) != 0) return false;
+    if (flags & set_qos != 0) {
+        const class = qos & 0x003fff00;
+        if (class > 0x2000 or @popCount(class) > 1) return false;
+    }
+    return flags & set_voucher == 0 or voucher == 0;
+}
+
+export fn __bsdthread_ctl(command: usize, a: usize, b: usize, c: usize) c_int {
+    if (command == bsdthread_ctl_set_self and setSelfValid(a, b, c)) return 0;
+    return @intCast(darwinTrap(false, 478, command, a, b, c));
+}
+
+/// Linux writes a 16-byte timeval whose upper 4 bytes of the microseconds are 0,
+/// which is the layout of the Darwin timeval and its padding. The timezone layouts match.
+export fn __gettimeofday(time: ?*anyopaque, zone: ?*anyopaque) c_int {
+    if (!gateReady()) return @intCast(darwinTrap(false, 116, @intFromPtr(time), @intFromPtr(zone), 0, 0));
+    return @intCast(darwinResult(linuxCall(sys_gettimeofday, @intFromPtr(time), @intFromPtr(zone), 0, 0)));
 }

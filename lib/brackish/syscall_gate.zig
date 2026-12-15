@@ -20,10 +20,11 @@ pub const gate_return: usize = gate_base + 4;
 pub const commpage_offset: usize = 0xff0;
 pub const descriptor_limit: usize = region_size * 8;
 
-/// read, write, pread64, pwrite64, lseek, restart_syscall
+/// read, write, pread64, pwrite64, lseek, restart_syscall, rt_sigprocmask, gettimeofday
 /// A timed futex wait that the tracer interrupts restarts through restart_syscall.
 /// It only continues the interrupted call of the same thread, so it adds no access.
-pub const allowed = [_]u32{ 63, 64, 67, 68, 62, 128 };
+/// gettid is not in the list. The descriptor notification filter uses it as its trigger call.
+pub const allowed = [_]u32{ 63, 64, 67, 68, 62, 128, 135, 169 };
 
 const svc_zero: u32 = 0xd4000001;
 const ret: u32 = 0xd65f03c0;
@@ -204,6 +205,11 @@ test "the filter allows only the listed calls at the gate" {
     const trace = linux.SECCOMP.RET.TRACE;
     for (allowed) |number| try std.testing.expectEqual(allow, run(&program, number, gate_return));
     try std.testing.expectEqual(trace, run(&program, 56, gate_return)); // openat
+    try std.testing.expectEqual(allow, run(&program, 135, gate_return)); // rt_sigprocmask
+    try std.testing.expectEqual(trace, run(&program, 134, gate_return)); // rt_sigaction
+    try std.testing.expectEqual(trace, run(&program, 178, gate_return)); // gettid
+    try std.testing.expectEqual(trace, run(&program, 135, 0x1000));
+    try std.testing.expectEqual(trace, run(&program, 113, gate_return)); // clock_gettime
     try std.testing.expectEqual(allow, run(&program, 128, gate_return)); // restart_syscall
     try std.testing.expectEqual(trace, run(&program, 128, 0x1000));
     try std.testing.expectEqual(trace, run(&program, 63, 0x1000)); // read elsewhere

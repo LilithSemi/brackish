@@ -58,6 +58,7 @@ test {
     _ = @import("brackish/trace/library_patches.zig");
     _ = @import("brackish/library_overlay.zig");
     _ = @import("brackish/darwin_errno.zig");
+    _ = @import("brackish/darwin_signal.zig");
     _ = @import("brackish/commpage.zig");
     _ = @import("brackish/syscall_gate.zig");
     _ = JobChannel;

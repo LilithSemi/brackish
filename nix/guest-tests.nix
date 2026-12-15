@@ -73,6 +73,7 @@ let
     "hello_keychain_lookup"
     "hello_volume_space"
     "hello_fastpath"
+    "hello_fastpath2"
     "hello_limits"
     "hello_volumes"
     "hello_nullfs"
