@@ -94,12 +94,15 @@ pub const skip_limit = 64;
 pub const Table = struct {
     islands: std.ArrayList(Island) = .empty,
     sites: std.ArrayList(Site) = .empty,
+    // The position in `sites` of each site address.
+    site_index: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     // Sites that cannot be patched. A trap at one of them is only emulated.
     skipped: std.ArrayList(usize) = .empty,
 
     pub fn deinit(self: *Table, allocator: std.mem.Allocator) void {
         self.islands.deinit(allocator);
         self.sites.deinit(allocator);
+        self.site_index.deinit(allocator);
         self.skipped.deinit(allocator);
     }
 
@@ -108,7 +111,14 @@ pub const Table = struct {
         errdefer islands.deinit(allocator);
         var sites = try self.sites.clone(allocator);
         errdefer sites.deinit(allocator);
-        return .{ .islands = islands, .sites = sites, .skipped = try self.skipped.clone(allocator) };
+        var site_index = try self.site_index.clone(allocator);
+        errdefer site_index.deinit(allocator);
+        return .{
+            .islands = islands,
+            .sites = sites,
+            .site_index = site_index,
+            .skipped = try self.skipped.clone(allocator),
+        };
     }
 
     /// Remember a site that cannot be patched. A full set keeps only the first sites.
@@ -153,27 +163,31 @@ pub const Table = struct {
     /// A second record for the same address replaces the first.
     pub fn record(self: *Table, allocator: std.mem.Allocator, site: usize, original: u32, slot: usize) !void {
         const entry: Site = .{ .address = site, .original = original, .slot = slot };
-        if (self.siteIndex(site)) |index| {
+        if (self.site_index.get(site)) |index| {
             self.sites.items[index] = entry;
             return;
         }
-        try self.sites.append(allocator, entry);
+        try self.sites.ensureUnusedCapacity(allocator, 1);
+        try self.site_index.ensureUnusedCapacity(allocator, 1);
+        self.site_index.putAssumeCapacity(site, self.sites.items.len);
+        self.sites.appendAssumeCapacity(entry);
     }
 
     pub fn siteAt(self: *const Table, site: usize) ?Site {
-        const index = self.siteIndex(site) orelse return null;
+        const index = self.site_index.get(site) orelse return null;
         return self.sites.items[index];
     }
 
     pub fn forget(self: *Table, site: usize) void {
-        if (self.siteIndex(site)) |index| _ = self.sites.swapRemove(index);
+        if (self.site_index.get(site)) |index| self.removeAt(index);
     }
 
-    fn siteIndex(self: *const Table, site: usize) ?usize {
-        for (self.sites.items, 0..) |entry, index| {
-            if (entry.address == site) return index;
+    fn removeAt(self: *Table, index: usize) void {
+        const removed = self.sites.swapRemove(index);
+        _ = self.site_index.remove(removed.address);
+        if (index < self.sites.items.len) {
+            self.site_index.putAssumeCapacity(self.sites.items[index].address, index);
         }
-        return null;
     }
 
     /// The base of an island that overlaps [start, end).
@@ -203,7 +217,7 @@ pub const Table = struct {
             if (site.slot >= base and site.slot < base + size) {
                 taken[filled] = site;
                 filled += 1;
-                _ = self.sites.swapRemove(index);
+                self.removeAt(index);
             } else {
                 index += 1;
             }
@@ -368,6 +382,35 @@ test "takeSites keeps the sites when the allocation fails" {
     defer allocator.free(sites);
     try std.testing.expectEqual(@as(usize, 2), sites.len);
     try std.testing.expectEqual(@as(usize, 0), table.sites.items.len);
+}
+
+test "many sites are found, forgotten and taken by address" {
+    const allocator = std.testing.allocator;
+    var table: Table = .{};
+    defer table.deinit(allocator);
+    try table.addIsland(allocator, 0x200000, 0x10000);
+    const count = 20000;
+    for (0..count) |index| {
+        const slot: usize = if (index % 2 == 0) 0x200000 + index else 0x400000 + index;
+        try table.record(allocator, 0x1000000 + index * 4, @intCast(index), slot);
+    }
+    for (0..count) |index| {
+        try std.testing.expectEqual(@as(u32, @intCast(index)), table.siteAt(0x1000000 + index * 4).?.original);
+    }
+    for (0..count / 4) |index| table.forget(0x1000000 + index * 8);
+    try std.testing.expectEqual(@as(usize, count - count / 4), table.sites.items.len);
+    for (0..count) |index| {
+        const found = table.siteAt(0x1000000 + index * 4);
+        try std.testing.expectEqual(!(index % 2 == 0 and index / 2 < count / 4), found != null);
+    }
+    var copy = try table.clone(allocator);
+    defer copy.deinit(allocator);
+    const taken = try table.takeSites(allocator, 0x200000);
+    defer allocator.free(taken);
+    for (taken) |site| try std.testing.expect(table.siteAt(site.address) == null);
+    try std.testing.expectEqual(copy.sites.items.len - taken.len, table.sites.items.len);
+    for (table.sites.items) |site| try std.testing.expectEqual(site.slot, table.siteAt(site.address).?.slot);
+    try std.testing.expect(copy.siteAt(taken[0].address) != null);
 }
 
 test "a second record for a site replaces the first" {
