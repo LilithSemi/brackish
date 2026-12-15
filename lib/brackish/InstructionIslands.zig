@@ -33,30 +33,52 @@ pub fn branch(from: usize, to: usize) ?u32 {
 pub const Range = struct { start: usize, end: usize };
 
 /// The free address nearest to `site` where `size` bytes fit and every byte stays in branch reach.
-/// `low` and `high` bound the guest address space.
-pub fn placeIsland(used: []const Range, site: usize, size: usize, low: usize, high: usize) ?usize {
+/// `low` and `high` bound the guest address space. `lookup.next(address)` gives the first range
+/// that ends above `address`, or null. The search walks outward from the mapping of `site`
+/// and asks for one range at a time.
+pub fn placeIsland(lookup: anytype, site: usize, size: usize, low: usize, high: usize) ?usize {
     const reach_low = @max(low, site -| (branch_reach - size));
     const reach_high = @min(high, site +| (branch_reach - size));
-    var best: ?usize = null;
-    var gap_start = reach_low;
-    for (used) |range| {
-        considerGap(gap_start, @min(range.start, reach_high), site, size, &best);
-        gap_start = @max(gap_start, range.end);
-        if (gap_start >= reach_high) return best;
+    var lower = site;
+    var upper = site;
+    if (lookup.next(site)) |range| {
+        if (range.start <= site) {
+            lower = range.start;
+            upper = range.end;
+        }
     }
-    considerGap(gap_start, reach_high, site, size, &best);
-    return best;
+    const below = placeBelow(lookup, @min(lower, reach_high), size, reach_low);
+    var bound = reach_high;
+    if (below) |address| bound = @min(bound, site +| (site - address));
+    const above = placeAbove(lookup, @max(upper, reach_low), size, bound, reach_high);
+    if (below == null) return above;
+    if (above == null) return below;
+    return if (distance(above.?, site) < distance(below.?, site)) above else below;
 }
 
-fn considerGap(gap_start: usize, gap_end: usize, site: usize, size: usize, best: *?usize) void {
-    if (gap_end <= gap_start or gap_end - gap_start < size) return;
-    const first = std.mem.alignForward(usize, gap_start, size);
-    const last = std.mem.alignBackward(usize, gap_end - size, size);
-    if (first > last) return;
-    const below = std.math.clamp(std.mem.alignBackward(usize, site, size), first, last);
-    const above = std.math.clamp(std.mem.alignForward(usize, site, size), first, last);
-    for ([_]usize{ below, above }) |candidate| {
-        if (best.* == null or distance(candidate, site) < distance(best.*.?, site)) best.* = candidate;
+/// The highest aligned block of `size` bytes that ends at or below `cursor` and is free.
+fn placeBelow(lookup: anytype, start: usize, size: usize, reach_low: usize) ?usize {
+    var cursor = start;
+    while (cursor >= reach_low +| size) {
+        const candidate = std.mem.alignBackward(usize, cursor - size, size);
+        if (candidate < reach_low) return null;
+        const range = lookup.next(candidate) orelse return candidate;
+        if (range.start >= candidate + size) return candidate;
+        cursor = range.start;
+    }
+    return null;
+}
+
+/// The lowest aligned block of `size` bytes that starts at or above `cursor` and is free.
+/// The search ends when a block starts at `bound` or higher.
+fn placeAbove(lookup: anytype, start: usize, size: usize, bound: usize, reach_high: usize) ?usize {
+    var cursor = start;
+    while (true) {
+        const candidate = std.mem.alignForward(usize, cursor, size);
+        if (candidate >= bound or candidate +| size > reach_high) return null;
+        const range = lookup.next(candidate) orelse return candidate;
+        if (range.start >= candidate + size) return candidate;
+        cursor = range.end;
     }
 }
 
@@ -227,10 +249,10 @@ test "an island goes in the nearest gap in reach" {
     const page = 0x10000;
     const used = [_]Range{ .{ .start = 0x100000000, .end = 0x100800000 }, .{ .start = 0x100810000, .end = 0x110000000 } };
     const site = 0x100400000;
-    const island = placeIsland(&used, site, page, 0x10000, 0x7FFFFFFFFFFF).?;
+    const island = placeIsland(Slice{ .ranges = &used }, site, page, 0x10000, 0x7FFFFFFFFFFF).?;
     try std.testing.expectEqual(@as(usize, 0x100800000), island);
     const full = [_]Range{.{ .start = 0, .end = 0x7FFFFFFFFFFF }};
-    try std.testing.expect(placeIsland(&full, site, page, 0x10000, 0x7FFFFFFFFFFF) == null);
+    try std.testing.expect(placeIsland(Slice{ .ranges = &full }, site, page, 0x10000, 0x7FFFFFFFFFFF) == null);
 }
 
 test "slots fill and sites come back for revert" {
@@ -286,15 +308,39 @@ test "placeIsland aligns inside gaps with unaligned bounds" {
     const low = 0x1000;
     const high = 0x7FFFFFFFFFFF;
     const above = [_]Range{ .{ .start = 0, .end = 0x100000 }, .{ .start = 0x120800, .end = 0x200000 } };
-    try std.testing.expectEqual(@as(?usize, 0x110000), placeIsland(&above, 0x121000, size, low, high));
+    try std.testing.expectEqual(@as(?usize, 0x110000), placeIsland(Slice{ .ranges = &above }, 0x121000, size, low, high));
     const inside = [_]Range{ .{ .start = 0, .end = 0x108000 }, .{ .start = 0x130800, .end = 0x200000 } };
-    try std.testing.expectEqual(@as(?usize, 0x110000), placeIsland(&inside, 0x10A000, size, low, high));
+    try std.testing.expectEqual(@as(?usize, 0x110000), placeIsland(Slice{ .ranges = &inside }, 0x107000, size, low, high));
     const below = [_]Range{.{ .start = 0x10000, .end = 0x108000 }};
-    try std.testing.expectEqual(@as(?usize, 0x110000), placeIsland(&below, 0x20000, size, low, high));
-    const last = [_]Range{.{ .start = 0, .end = 0x1000000 }};
-    try std.testing.expectEqual(@as(?usize, 0x1000000), placeIsland(&last, 0x1000800, size, low, high));
+    try std.testing.expectEqual(@as(?usize, 0x110000), placeIsland(Slice{ .ranges = &below }, 0x20000, size, low, high));
+    const last = [_]Range{.{ .start = 0, .end = 0x1000800 }};
+    try std.testing.expectEqual(@as(?usize, 0x1010000), placeIsland(Slice{ .ranges = &last }, 0x1000000, size, low, high));
     const small = [_]Range{ .{ .start = 0, .end = 0x108000 }, .{ .start = 0x118000, .end = 0x7FFFFFFFFFFF } };
-    try std.testing.expect(placeIsland(&small, 0x110000, size, low, high) == null);
+    try std.testing.expect(placeIsland(Slice{ .ranges = &small }, 0x110000, size, low, high) == null);
+}
+
+test "placeIsland finds the same gap as a scan of every range" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    const size = 0x10000;
+    var ranges: [64]Range = undefined;
+    for (0..200) |_| {
+        var cursor: usize = 0x100000000;
+        var count: usize = 0;
+        while (count < ranges.len) : (count += 1) {
+            cursor += random.intRangeAtMost(usize, 0, 12) * 0x10000 + random.intRangeAtMost(usize, 0, 3) * 0x1000;
+            const length = random.intRangeAtMost(usize, 1, 6) * 0x1000 + random.intRangeAtMost(usize, 0, 3) * 0x10000;
+            ranges[count] = .{ .start = cursor, .end = cursor + length };
+            cursor += length;
+        }
+        const pick = ranges[random.uintLessThan(usize, ranges.len)];
+        const site = pick.start + random.uintLessThan(usize, pick.end - pick.start);
+        const used = ranges[0..count];
+        const got = placeIsland(Slice{ .ranges = used }, site, size, 0x100000000, 0x7FFFFFFF0000);
+        const want = placeIslandScan(used, site, size, 0x100000000, 0x7FFFFFFF0000);
+        try std.testing.expectEqual(want == null, got == null);
+        if (want) |address| try std.testing.expectEqual(distance(address, site), distance(got.?, site));
+    }
 }
 
 test "slotFor skips an island out of reach" {
@@ -375,4 +421,42 @@ test "slotBody covers the sha families and leaves fjcvtzs alone" {
     try std.testing.expect(slotBody(0xCE628020, &buffer).?.len > 2);
     // fjcvtzs w0, d1
     try std.testing.expect(slotBody(0x1E7E0020, &buffer) == null);
+}
+
+/// A lookup over a sorted slice of ranges.
+const Slice = struct {
+    ranges: []const Range,
+
+    fn next(self: Slice, address: usize) ?Range {
+        for (self.ranges) |range| {
+            if (range.end > address) return range;
+        }
+        return null;
+    }
+};
+
+fn placeIslandScan(used: []const Range, site: usize, size: usize, low: usize, high: usize) ?usize {
+    const reach_low = @max(low, site -| (branch_reach - size));
+    const reach_high = @min(high, site +| (branch_reach - size));
+    var best: ?usize = null;
+    var gap_start = reach_low;
+    for (used) |range| {
+        considerGap(gap_start, @min(range.start, reach_high), site, size, &best);
+        gap_start = @max(gap_start, range.end);
+        if (gap_start >= reach_high) return best;
+    }
+    considerGap(gap_start, reach_high, site, size, &best);
+    return best;
+}
+
+fn considerGap(gap_start: usize, gap_end: usize, site: usize, size: usize, best: *?usize) void {
+    if (gap_end <= gap_start or gap_end - gap_start < size) return;
+    const first = std.mem.alignForward(usize, gap_start, size);
+    const last = std.mem.alignBackward(usize, gap_end - size, size);
+    if (first > last) return;
+    const below = std.math.clamp(std.mem.alignBackward(usize, site, size), first, last);
+    const above = std.math.clamp(std.mem.alignForward(usize, site, size), first, last);
+    for ([_]usize{ below, above }) |candidate| {
+        if (best.* == null or distance(candidate, site) < distance(best.*.?, site)) best.* = candidate;
+    }
 }

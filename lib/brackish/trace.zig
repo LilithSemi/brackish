@@ -3513,9 +3513,8 @@ fn patchTrappingSite(pid: linux.pid_t, site: usize, word: u32, table: *Instructi
     if (table.isSkipped(site)) return false;
     var current: u32 = undefined;
     if (!readGuest(pid, site, std.mem.asBytes(&current)) or current != word) return false;
-    var used: std.ArrayList(InstructionIslands.Range) = .empty;
-    defer used.deinit(allocator);
-    const private = scanMaps(allocator, pid, site, &used) orelse return false;
+    const span = guest_process.mappingSpan(pid, site) orelse return false;
+    const private = span.start <= site and site < span.end and span.protection & 4 != 0 and !span.shared;
     if (!private) {
         table.skip(allocator, site);
         return false;
@@ -3524,7 +3523,7 @@ fn patchTrappingSite(pid: linux.pid_t, site: usize, word: u32, table: *Instructi
     readRegisters(pid, &regs) catch return false;
     const slot = table.slotFor(site, size) orelse blk: {
         const page = std.heap.pageSize();
-        const base = mapIsland(pid, &regs, used.items, site, page, queue) catch |err| {
+        const base = mapIsland(pid, &regs, site, page, queue) catch |err| {
             if (err == error.NoGap) table.skip(allocator, site);
             return err == error.StopReturned;
         };
@@ -3574,69 +3573,18 @@ fn islandRisk(number: usize, args: [6]usize, removed: @FieldType(TraceState, "re
     return null;
 }
 
-/// Read the maps of a process. Adds every range to `used` and returns whether
-/// `site` is in a private executable mapping, so that a patch cannot reach another process.
-fn scanMaps(allocator: std.mem.Allocator, pid: linux.pid_t, site: usize, used: *std.ArrayList(InstructionIslands.Range)) ?bool {
-    var path: [64]u8 = undefined;
-    const name = std.fmt.bufPrintSentinel(&path, "/proc/{d}/maps", .{pid}, 0) catch return null;
-    const opened = linux.openat(linux.AT.FDCWD, name.ptr, .{ .CLOEXEC = true }, 0);
-    if (linux.errno(opened) != .SUCCESS) return null;
-    const fd: linux.fd_t = @intCast(opened);
-    defer _ = linux.close(fd);
-    var buffer: [4096]u8 = undefined;
-    var filled: usize = 0;
-    var dropping = false;
-    var private = false;
-    while (true) {
-        const count = linux.read(fd, buffer[filled..].ptr, buffer.len - filled);
-        if (linux.errno(count) != .SUCCESS) return null;
-        filled += count;
-        var start: usize = 0;
-        while (std.mem.indexOfScalar(u8, buffer[start..filled], '\n')) |length| {
-            const line = buffer[start..][0..length];
-            start += length + 1;
-            if (dropping) {
-                dropping = false;
-            } else if (!scanMapLine(allocator, line, site, used, &private)) return null;
-        }
-        if (count == 0) {
-            if (!dropping and start < filled and !scanMapLine(allocator, buffer[start..filled], site, used, &private)) return null;
-            return private;
-        }
-        if (dropping) {
-            filled = 0;
-        } else if (filled - start == buffer.len) {
-            // The start of a line holds the range and the flags. The rest is a long path.
-            if (!scanMapLine(allocator, &buffer, site, used, &private)) return null;
-            dropping = true;
-            filled = 0;
-        } else {
-            std.mem.copyForwards(u8, buffer[0 .. filled - start], buffer[start..filled]);
-            filled -= start;
-        }
+/// Ask the kernel for the mappings one at a time, in address order.
+const GuestMaps = struct {
+    pid: linux.pid_t,
+
+    pub fn next(self: GuestMaps, address: usize) ?InstructionIslands.Range {
+        const span = guest_process.mappingSpan(self.pid, address) orelse return null;
+        return .{ .start = span.start, .end = span.end };
     }
-}
+};
 
-fn scanMapLine(allocator: std.mem.Allocator, line: []const u8, site: usize, used: *std.ArrayList(InstructionIslands.Range), private: *bool) bool {
-    const range = parseMapRange(line) orelse return true;
-    used.append(allocator, range) catch return false;
-    if (site < range.start or site >= range.end) return true;
-    const flags = line[std.mem.indexOfScalar(u8, line, ' ').? + 1 ..];
-    private.* = flags.len >= 4 and flags[2] == 'x' and flags[3] == 'p';
-    return true;
-}
-
-fn parseMapRange(line: []const u8) ?InstructionIslands.Range {
-    const bounds = line[0 .. std.mem.indexOfScalar(u8, line, ' ') orelse return null];
-    const dash = std.mem.indexOfScalar(u8, bounds, '-') orelse return null;
-    return .{
-        .start = std.fmt.parseInt(usize, bounds[0..dash], 16) catch return null,
-        .end = std.fmt.parseInt(usize, bounds[dash + 1 ..], 16) catch return null,
-    };
-}
-
-fn mapIsland(pid: linux.pid_t, regs: *Registers, used: []const InstructionIslands.Range, site: usize, size: usize, queue: *StopQueue) error{ StopReturned, NoGap, Failed }!usize {
-    const base = InstructionIslands.placeIsland(used, site, size, island_low, island_high) orelse return error.NoGap;
+fn mapIsland(pid: linux.pid_t, regs: *Registers, site: usize, size: usize, queue: *StopQueue) error{ StopReturned, NoGap, Failed }!usize {
+    const base = InstructionIslands.placeIsland(GuestMaps{ .pid = pid }, site, size, island_low, island_high) orelse return error.NoGap;
     const prot: u32 = @bitCast(linux.PROT{ .READ = true, .EXEC = true });
     const flags: u32 = @bitCast(linux.MAP{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED_NOREPLACE = true });
     const result = guest_syscall.run(pid, regs, @backingInt(linux.SYS.mmap), .{ base, size, prot, flags, std.math.maxInt(usize), 0 }, queue) catch |err| {

@@ -526,18 +526,23 @@ fn queryMap(pid: linux.pid_t, address: usize) MapLookup {
     };
 }
 
-pub const Span = struct { start: usize, end: usize, protection: u32 };
+pub const Span = struct { start: usize, end: usize, protection: u32, shared: bool = false };
 
 /// Return the mapping that holds `address`, or else the next one above it. One ioctl on the maps
 /// file finds it. A kernel without that ioctl gets the result from a scan of the file.
 pub fn mappingSpan(pid: linux.pid_t, address: usize) ?Span {
     switch (queryMap(pid, address)) {
-        .found => |query| return .{ .start = query.vma_start, .end = query.vma_end, .protection = @intCast(query.vma_flags & 7) },
+        .found => |query| return .{
+            .start = query.vma_start,
+            .end = query.vma_end,
+            .protection = @intCast(query.vma_flags & 7),
+            .shared = query.vma_flags & MapQuery.shared_flag != 0,
+        },
         .none => return null,
         .unsupported => {},
     }
     const mapping = nextMapping(pid, address) orelse return null;
-    return .{ .start = mapping.start, .end = mapping.end, .protection = mapping.protection & 7 };
+    return .{ .start = mapping.start, .end = mapping.end, .protection = mapping.protection & 7, .shared = mapping.shared };
 }
 
 pub const Mapping = struct {
@@ -794,6 +799,7 @@ test "mappingSpan matches the scanned mapping" {
     try std.testing.expectEqual(scanned.start, span.start);
     try std.testing.expectEqual(scanned.end, span.end);
     try std.testing.expectEqual(scanned.protection & 7, span.protection);
+    try std.testing.expectEqual(scanned.shared, span.shared);
     const gap = mappingSpan(pid, span.end - 1) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(span.start, gap.start);
     try std.testing.expectEqual(null, mappingSpan(pid, std.math.maxInt(usize) - page + 1));

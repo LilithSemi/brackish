@@ -49,6 +49,7 @@ let
     "spawn_many"
     "msgstall"
     "regionstall"
+    "patchcost"
     "proc_info_speed"
   ]
   ++ lib.optionals arm64 [
