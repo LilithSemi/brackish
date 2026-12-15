@@ -48,6 +48,7 @@ let
     "attrbulk"
     "spawn_many"
     "msgstall"
+    "regionstall"
     "proc_info_speed"
   ]
   ++ lib.optionals arm64 [

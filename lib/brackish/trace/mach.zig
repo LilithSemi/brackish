@@ -3060,7 +3060,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             mask >= std.heap.pageSize() or !std.math.isPowerOfTwo(mask + 1) or
             flags & 0x00ffffff != 0x4000 or copy != 1 or inheritance > 2)
             break :blk mach.vmRemapReply(0, 0, 0, 4, &reply);
-        const region = guest_process.nextMapping(pid, source) orelse
+        const region = guest_process.nextMappingBasic(pid, source) orelse
             break :blk mach.vmRemapReply(0, 0, 0, 1, &reply);
         if (source < region.start or size > region.end - source or region.protection & 1 == 0)
             break :blk mach.vmRemapReply(0, 0, 0, 1, &reply);
@@ -3343,7 +3343,10 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         };
         if (count < required) break :blk mach.vmReply(mach.vm_region_64_id, null, null, 4, &reply);
         const cursor = std.mem.readInt(u64, region_request[32..40], .little);
-        const mapping = guest_process.nextMapping(task_pid, cursor) orelse
+        const mapping = (if (flavor == mach.vm_region_basic_info_64)
+            guest_process.nextMappingBasic(task_pid, cursor)
+        else
+            guest_process.nextMapping(task_pid, cursor)) orelse
             break :blk mach.vmReply(mach.vm_region_64_id, null, null, 1, &reply);
         break :blk mach.vmRegion64Reply(mapping, flavor, &peek_reply);
     } else if (message_id == 3405 and (destination == mach.task_port or destination & 0xc0000000 == mach.task_read_prefix)) blk: {

@@ -395,7 +395,10 @@ fn vmRegion(ctx: Context, target: linux.pid_t) isize {
     const cursor = std.mem.readInt(u64, request[32..40], .little);
     const flavor = std.mem.readInt(u32, request[40..44], .little);
     const count = std.mem.readInt(u32, request[44..48], .little);
-    const region = guest_process.nextMapping(target, cursor) orelse return status(ctx, vm_region_id, kern_invalid_address);
+    const region = (if (flavor == 9)
+        guest_process.nextMappingBasic(target, cursor)
+    else
+        guest_process.nextMapping(target, cursor)) orelse return status(ctx, vm_region_id, kern_invalid_address);
     var words: [10]u32 = @splat(0);
     var length: usize = undefined;
     switch (flavor) {

@@ -1214,7 +1214,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
 /// The loader maps dyld from memory, so no file path names its code. dyld is
 /// the dynamic linker image that holds the program counter.
 fn callerIsDyld(pid: linux.pid_t, pc: usize) bool {
-    const region = guest_process.nextMapping(pid, pc) orelse return false;
+    const region = guest_process.nextMappingBasic(pid, pc) orelse return false;
     if (region.start > pc) return false;
     var header: std.macho.mach_header_64 = undefined;
     if (!readGuest(pid, region.start, std.mem.asBytes(&header))) return false;

@@ -506,24 +506,35 @@ const MapQuery = extern struct {
     build_id_addr: u64 = 0,
 
     const covering_or_next = 0x10;
+    const shared_flag = 0x8;
 };
+
+const MapLookup = union(enum) { found: MapQuery, none, unsupported };
+
+fn queryMap(pid: linux.pid_t, address: usize) MapLookup {
+    var path: [64]u8 = undefined;
+    const maps = std.fmt.bufPrintSentinel(&path, "/proc/{d}/maps", .{pid}, 0) catch unreachable;
+    const opened = linux.openat(linux.AT.FDCWD, maps.ptr, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return .none;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    var query: MapQuery = .{ .query_addr = address };
+    return switch (linux.errno(linux.ioctl(fd, linux.IOCTL.IOWR('f', 17, MapQuery), @intFromPtr(&query)))) {
+        .SUCCESS => .{ .found = query },
+        .NOENT => .none,
+        else => .unsupported,
+    };
+}
 
 pub const Span = struct { start: usize, end: usize, protection: u32 };
 
 /// Return the mapping that holds `address`, or else the next one above it. One ioctl on the maps
 /// file finds it. A kernel without that ioctl gets the result from a scan of the file.
 pub fn mappingSpan(pid: linux.pid_t, address: usize) ?Span {
-    var path: [64]u8 = undefined;
-    const maps = std.fmt.bufPrintSentinel(&path, "/proc/{d}/maps", .{pid}, 0) catch unreachable;
-    const opened = linux.openat(linux.AT.FDCWD, maps.ptr, .{ .CLOEXEC = true }, 0);
-    if (linux.errno(opened) != .SUCCESS) return null;
-    const fd: linux.fd_t = @intCast(opened);
-    defer _ = linux.close(fd);
-    var query: MapQuery = .{ .query_addr = address };
-    switch (linux.errno(linux.ioctl(fd, linux.IOCTL.IOWR('f', 17, MapQuery), @intFromPtr(&query)))) {
-        .SUCCESS => return .{ .start = query.vma_start, .end = query.vma_end, .protection = @intCast(query.vma_flags & 7) },
-        .NOENT => return null,
-        else => {},
+    switch (queryMap(pid, address)) {
+        .found => |query| return .{ .start = query.vma_start, .end = query.vma_end, .protection = @intCast(query.vma_flags & 7) },
+        .none => return null,
+        .unsupported => {},
     }
     const mapping = nextMapping(pid, address) orelse return null;
     return .{ .start = mapping.start, .end = mapping.end, .protection = mapping.protection & 7 };
@@ -580,6 +591,26 @@ pub fn nextMapping(pid: linux.pid_t, address: usize) ?Mapping {
         std.mem.copyForwards(u8, buffer[0..pending], buffer[start..length]);
     }
     return region;
+}
+
+/// Like nextMapping, but the resident sizes are zero. One ioctl on the maps file finds a private
+/// mapping. The smaps scan reads every mapping below the address, which costs about one
+/// microsecond for each mapping of the process. A private mapping allows all protections, a
+/// shared one needs its flags from smaps.
+pub fn nextMappingBasic(pid: linux.pid_t, address: usize) ?Mapping {
+    switch (queryMap(pid, address)) {
+        .found => |query| if (query.vma_flags & MapQuery.shared_flag == 0) return .{
+            .start = query.vma_start,
+            .end = query.vma_end,
+            .offset = query.vma_offset,
+            .protection = @intCast(query.vma_flags & 7),
+            .max_protection = 7,
+            .shared = false,
+        },
+        .none => return null,
+        .unsupported => {},
+    }
+    return nextMapping(pid, address);
 }
 
 fn smapsKib(line: []const u8) u64 {
@@ -766,6 +797,20 @@ test "mappingSpan matches the scanned mapping" {
     const gap = mappingSpan(pid, span.end - 1) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(span.start, gap.start);
     try std.testing.expectEqual(null, mappingSpan(pid, std.math.maxInt(usize) - page + 1));
+}
+
+test "nextMappingBasic matches the scanned mapping" {
+    const pid = linux.getpid();
+    const page = std.heap.pageSize();
+    const probe = std.mem.alignBackward(usize, @intFromPtr(&pid), page);
+    const quick = nextMappingBasic(pid, probe) orelse return error.TestUnexpectedResult;
+    const scanned = nextMapping(pid, probe) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(scanned.start, quick.start);
+    try std.testing.expectEqual(scanned.end, quick.end);
+    try std.testing.expectEqual(scanned.offset, quick.offset);
+    try std.testing.expectEqual(scanned.protection, quick.protection);
+    try std.testing.expectEqual(scanned.max_protection, quick.max_protection);
+    try std.testing.expectEqual(scanned.shared, quick.shared);
 }
 
 test "lookupView matches the snapshot of one process" {
