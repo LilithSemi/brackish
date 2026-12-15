@@ -1117,15 +1117,16 @@ const TraceStopNotification = struct {
         _ = linux.sigprocmask(linux.SIG.SETMASK, &self.previous, null);
     }
 
-    fn waitForStop(self: TraceStopNotification, interval: *linux.timespec, jobs: ?linux.fd_t) bool {
+    fn waitForStop(self: TraceStopNotification, interval: *linux.timespec, jobs: ?linux.fd_t, queue: *StopQueue) bool {
         var fds = [_]linux.pollfd{
             .{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 },
             .{ .fd = jobs orelse -1, .events = linux.POLL.IN, .revents = 0 },
         };
         if (linux.errno(linux.ppoll(&fds, fds.len, interval, null)) != .SUCCESS) return false;
+        // A hint can go to another thread of the process, so every sleep needs a full wait afterwards.
+        queue.unverified = true;
         if (fds[0].revents & linux.POLL.IN != 0) {
-            var event: linux.signalfd_siginfo = undefined;
-            _ = linux.read(self.fd, @ptrCast(&event), @sizeOf(linux.signalfd_siginfo));
+            if (readHint(self.fd)) |pid| queue.hint_pid = pid;
         }
         return fds[1].revents != 0;
     }
@@ -1146,11 +1147,35 @@ pub const StopQueue = struct {
     len: usize = 0,
     served_since_scan: u32 = 0,
     scanned_at: u64 = 0,
+    /// Signalfd that carries the SIGCHLD hints, -1 when there is none.
+    hint_fd: linux.fd_t = -1,
+    /// A hint that the idle wait read and fill has not used yet.
+    hint_pid: linux.pid_t = 0,
+    /// A hint was read since the last full wait, so a merged SIGCHLD can hide a stop.
+    unverified: bool = true,
+    /// Threads that were served since the last full wait.
+    served: ServedSet = .{},
+    /// Served threads that came back by hint since the last full wait, all threads together.
+    repeats: u32 = 0,
+    /// More repeats than the budget, so a full wait is due at once.
+    repeated: bool = false,
+    /// Number of traced threads at the last wait.
+    traced: usize = 0,
+    drained_at: u64 = 0,
+    /// Time to wait after a full wait that found nothing before the next one.
+    drain_gap: u64 = 0,
 
     /// Stops served between two scans of the workqueue sources.
     const scan_batch = 16;
     /// A scan visits every parked worker, so it runs at most once in this time.
     const scan_interval = std.time.ns_per_ms;
+    /// Longest time that a stop can wait for a full wait.
+    const drain_interval = std.time.ns_per_ms;
+    /// A wait for all threads walks the whole list of traced threads. With fewer
+    /// threads than this the walk costs less than the hint reads.
+    const hint_threads = 256;
+    /// Repeats of all threads together that need no full wait. The next repeat forces one, so the other threads get their turn.
+    const repeat_budget = 4;
 
     fn scanDue(self: *StopQueue) bool {
         if (self.served_since_scan < scan_batch) return false;
@@ -1172,7 +1197,65 @@ pub const StopQueue = struct {
         return entry;
     }
 
+    /// Hints start with a full wait, because stops from before can lack a hint.
+    fn setTraced(self: *StopQueue, count: usize) void {
+        if (count >= hint_threads and self.traced < hint_threads) self.unverified = true;
+        self.traced = count;
+    }
+
+    fn hinting(self: *const StopQueue) bool {
+        return self.hint_fd >= 0 and self.traced >= hint_threads;
+    }
+
+    /// Time until a stop with a merged hint must be looked for.
+    fn drainWait(self: *const StopQueue) u64 {
+        return self.drain_gap -| (monotonicTicks() -% self.drained_at);
+    }
+
+    fn peekHint(self: *StopQueue) bool {
+        if (!self.hinting()) return false;
+        if (self.hint_pid != 0) return true;
+        self.hint_pid = readHint(self.hint_fd) orelse return false;
+        return self.hint_pid != 0;
+    }
+
+    /// Collect the stops that the SIGCHLD hints name. Waiting for one thread does
+    /// not walk the whole list of traced threads.
+    fn collectHints(self: *StopQueue, flags: u32) void {
+        if (!self.hinting()) return;
+        var reads: usize = 0;
+        while (self.len < capacity and reads < capacity) : (reads += 1) {
+            var pid = self.hint_pid;
+            self.hint_pid = 0;
+            if (pid == 0) pid = readHint(self.hint_fd) orelse return;
+            self.unverified = true;
+            if (pid == 0) continue;
+            var status: i32 = undefined;
+            const waited = linux.waitpid(pid, &status, flags | 1);
+            if (linux.errno(waited) != .SUCCESS or waited == 0) continue;
+            if (self.served.mark(@intCast(waited))) {
+                self.repeats += 1;
+                self.repeated = self.repeats > repeat_budget;
+            }
+            self.entries[(self.head + self.len) % self.entries.len] = .{ .pid = @intCast(waited), .status = status };
+            self.len += 1;
+            if (self.repeated) return;
+        }
+    }
+
     fn fill(self: *StopQueue, flags: u32) !void {
+        self.collectHints(flags);
+        const now = monotonicTicks();
+        if (!drainDue(self.hinting(), self.repeated, self.unverified, now -% self.drained_at, self.drain_gap)) return;
+        self.drained_at = now;
+        self.unverified = false;
+        self.repeated = false;
+        self.repeats = 0;
+        self.served.next();
+        for (0..self.len) |i| _ = self.served.mark(self.entries[(self.head + i) % self.entries.len].pid);
+        const before = self.len;
+        // A pending hint belongs to one of the stops that this wait found.
+        defer self.drain_gap = nextDrainGap(self.len - before > @intFromBool(self.peekHint()), self.drain_gap);
         while (self.len < capacity) {
             var status: i32 = undefined;
             const waited = linux.waitpid(-1, &status, flags | 1);
@@ -1181,13 +1264,61 @@ pub const StopQueue = struct {
                     if (waited == 0) return;
                     self.entries[(self.head + self.len) % self.entries.len] = .{ .pid = @intCast(waited), .status = status };
                     self.len += 1;
+                    _ = self.served.mark(@intCast(waited));
                 },
                 .INTR => {},
                 else => return if (self.len != 0) {} else error.WaitFailed,
             }
         }
+        self.unverified = true;
     }
 };
+
+/// Threads that were served since the last full wait. A slot that a second
+/// thread shares counts as served, which causes an early full wait and no loss.
+const ServedSet = struct {
+    const slots = 1024;
+
+    marks: [slots]u32 = @splat(0),
+    generation: u32 = 1,
+
+    /// Return true when the thread was served already.
+    fn mark(self: *ServedSet, pid: linux.pid_t) bool {
+        const slot = @as(usize, @intCast(pid)) % slots;
+        if (self.marks[slot] == self.generation) return true;
+        self.marks[slot] = self.generation;
+        return false;
+    }
+
+    fn next(self: *ServedSet) void {
+        self.generation +%= 1;
+        if (self.generation == 0) self.generation = 1;
+    }
+};
+
+/// A full wait finds the stops whose SIGCHLD was merged with an earlier one. It
+/// is needed only after a hint was read, and then after `gap`, or at once when
+/// the repeats go over the budget. Without hints it is always needed.
+fn drainDue(hinting: bool, forced: bool, unverified: bool, since_drain: u64, gap: u64) bool {
+    return !hinting or forced or (unverified and since_drain >= gap);
+}
+
+/// Many threads that stop together merge their hints, and then the full waits
+/// find stops that have no hint. A full wait that finds none makes the next one
+/// wait longer.
+fn nextDrainGap(unhinted: bool, gap: u64) u64 {
+    if (unhinted) return 0;
+    return @min(StopQueue.drain_interval, gap * 2 + StopQueue.drain_interval / 64);
+}
+
+/// Read one pending SIGCHLD from the signalfd and return the pid that it names.
+fn readHint(fd: linux.fd_t) ?linux.pid_t {
+    var event: linux.signalfd_siginfo = undefined;
+    const count = linux.read(fd, @ptrCast(&event), @sizeOf(linux.signalfd_siginfo));
+    if (linux.errno(count) != .SUCCESS or count != @sizeOf(linux.signalfd_siginfo)) return null;
+    if (event.pid > std.math.maxInt(linux.pid_t)) return 0;
+    return @intCast(event.pid);
+}
 
 test "a stop that goes back is served first" {
     var queue: StopQueue = .{};
@@ -1195,6 +1326,35 @@ test "a stop that goes back is served first" {
     queue.pushFront(.{ .pid = 7, .status = 9 });
     try std.testing.expectEqual(@as(linux.pid_t, 7), queue.pop().?.pid);
     try std.testing.expectEqual(StopQueue.capacity, queue.len);
+}
+
+test "a full wait is due without hints or after a hint and the gap" {
+    const gap = 100;
+    try std.testing.expect(drainDue(false, false, false, 0, gap));
+    try std.testing.expect(!drainDue(true, false, false, gap, gap));
+    try std.testing.expect(!drainDue(true, false, true, gap - 1, gap));
+    try std.testing.expect(drainDue(true, false, true, gap, gap));
+    try std.testing.expect(drainDue(true, true, false, 0, gap));
+}
+
+test "the wait between full waits grows up to the interval and resets when one finds a stop" {
+    var gap: u64 = 0;
+    for (0..16) |_| {
+        const next = nextDrainGap(false, gap);
+        try std.testing.expect(next > gap or next == StopQueue.drain_interval);
+        gap = next;
+    }
+    try std.testing.expectEqual(StopQueue.drain_interval, gap);
+    try std.testing.expectEqual(@as(u64, 0), nextDrainGap(true, gap));
+}
+
+test "a thread is served once per generation" {
+    var served: ServedSet = .{};
+    try std.testing.expect(!served.mark(7));
+    try std.testing.expect(served.mark(7));
+    served.next();
+    try std.testing.expect(!served.mark(7));
+    try std.testing.expect(!served.mark(8));
 }
 
 test "a workqueue scan is due after a batch of stops and the interval" {
@@ -1214,10 +1374,15 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
     // between ptrace stops so it can run even when the guest is idle.
     const trace_wait_flags = 0x60000000;
     while (true) {
+        queue.setTraced(processes.count());
+        var filled = false;
         // Serve a bounded batch of queued stops before scanning all workers.
         // Scan immediately when the queue empties, before blocking.
         if (!queue.scanDue()) {
-            if (queue.len == 0) try queue.fill(trace_wait_flags);
+            if (queue.len == 0) {
+                filled = true;
+                try queue.fill(trace_wait_flags);
+            }
             if (queue.pop()) |entry| {
                 queue.served_since_scan += 1;
                 status.* = entry.status;
@@ -1227,13 +1392,18 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
         queue.served_since_scan = 0;
         queue.scanned_at = monotonicTicks();
         const parked = try serviceWorkqueueSources(processes, mach_words, workers);
+        if (queue.hinting() and !filled) queue.collectHints(trace_wait_flags);
         if (queue.len != 0) continue;
-        const result = linux.waitpid(-1, status, trace_wait_flags | @as(u32, if (parked or deadline != null or jobs != null) 1 else 0));
+        // A hint that is waiting for its turn must not sleep.
+        if (queue.hint_pid != 0 and queue.hinting()) continue;
+        // With hints the signalfd ends the sleep below, so no wait walks the traced threads here.
+        const result = if (queue.hinting()) 0 else linux.waitpid(-1, status, trace_wait_flags | @as(u32, if (parked or deadline != null or jobs != null) 1 else 0));
         switch (linux.errno(result)) {
             .SUCCESS => {
                 if (result != 0) return @intCast(result);
                 // Keep a fallback for SIGCHLD delivered to an I/O thread.
                 var delay: u64 = if (parked or notification == null) std.time.ns_per_ms else 50 * std.time.ns_per_ms;
+                if (queue.hinting() and queue.unverified) delay = @min(delay, queue.drainWait());
                 if (deadline) |until| {
                     const now = monotonicTicks();
                     if (now >= until) return null;
@@ -1241,7 +1411,7 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
                 }
                 var interval: linux.timespec = .{ .sec = 0, .nsec = @intCast(delay) };
                 if (notification) |stop| {
-                    if (stop.waitForStop(&interval, jobs)) return null;
+                    if (stop.waitForStop(&interval, jobs, queue)) return null;
                 } else if (jobs) |fd| {
                     var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
                     if (linux.ppoll(&fds, fds.len, &interval, null) == 1) return null;
@@ -1751,7 +1921,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     } else null;
     defer if (keychain_host) |host| keychain_job.cancel(host.io);
     var parked_stops: usize = 0;
-    var stop_queue: StopQueue = .{};
+    var stop_queue: StopQueue = .{ .hint_fd = if (notification) |stop| stop.fd else -1 };
     var workers: trace_events.WorkerRegistry = .{ .allocator = allocator };
     defer workers.deinit();
     var active_job_channel = if (starts_launchd) job_channel else null;
