@@ -7,7 +7,7 @@ const darwin_signal = @import("darwin_signal");
 const darwin_stat = @import("darwin_stat");
 const linux = @import("std").os.linux;
 
-export const brackish_shim_version: u32 = 5;
+export const brackish_shim_version: u32 = 6;
 
 const commpage_end: usize = 0x0000000fffffc000;
 const int_max: usize = 0x7fffffff;
@@ -311,4 +311,90 @@ export fn __bsdthread_ctl(command: usize, a: usize, b: usize, c: usize) c_int {
 export fn __gettimeofday(time: ?*anyopaque, zone: ?*anyopaque) c_int {
     if (!gateReady()) return @intCast(darwinTrap(false, 116, @intFromPtr(time), @intFromPtr(zone), 0, 0));
     return @intCast(darwinResult(linuxCall(sys_gettimeofday, @intFromPtr(time), @intFromPtr(zone), 0, 0)));
+}
+
+const MachTimespec = extern struct { seconds: u32, nanoseconds: i32 };
+
+const ClockTimeRequest = extern struct {
+    bits: u32,
+    size: u32,
+    remote: u32,
+    local: u32,
+    voucher: u32,
+    id: i32,
+};
+
+const ClockTimeReply = extern struct {
+    bits: u32,
+    size: u32,
+    remote: u32,
+    local: u32,
+    voucher: u32,
+    id: i32,
+    ndr: [8]u8,
+    code: i32,
+    time: MachTimespec,
+};
+
+extern fn mach_msg(message: *anyopaque, option: c_int, send_size: u32, receive_size: u32, receive_name: u32, timeout: u32, notify: u32) c_int;
+extern fn mach_msg_destroy(header: *anyopaque) void;
+extern fn mig_get_reply_port() u32;
+extern fn mig_put_reply_port(port: u32) void;
+extern fn mig_dealloc_reply_port(port: u32) void;
+
+const mach_send_msg = 1;
+const mach_rcv_msg = 2;
+const mach_msg_complex = 0x80000000;
+const mach_notify_send_once = 0x46;
+const mig_type_error = -300;
+const mig_reply_mismatch = -301;
+const mig_server_died = -308;
+const send_invalid_errors = [_]c_int{ 0x10000002, 0x10000003, 0x10000010 };
+
+/// The MIG user stub of clock_get_time, which the shim replaces.
+fn clockTimeMessage(clock: u32, out: *MachTimespec) c_int {
+    const Message = extern union {
+        request: ClockTimeRequest,
+        reply: ClockTimeReply,
+        space: [96]u8,
+    };
+    var message: Message align(8) = undefined;
+    const port = mig_get_reply_port();
+    message.request = .{ .bits = 19 | (21 << 8), .size = @sizeOf(ClockTimeRequest), .remote = clock, .local = port, .voucher = 0, .id = 1000 };
+    const status = mach_msg(&message, mach_send_msg | mach_rcv_msg, @sizeOf(ClockTimeRequest), @sizeOf(Message), port, 0, 0);
+    if (status != 0) {
+        for (send_invalid_errors) |invalid| {
+            if (status == invalid) {
+                mig_put_reply_port(port);
+                return status;
+            }
+        }
+        mig_dealloc_reply_port(port);
+        return status;
+    }
+    const reply = &message.reply;
+    if (reply.id != 1100) {
+        mach_msg_destroy(&message);
+        return if (reply.id == mach_notify_send_once) mig_server_died else mig_reply_mismatch;
+    }
+    const error_size = 36;
+    if (reply.bits & mach_msg_complex != 0 or (reply.size != @sizeOf(ClockTimeReply) and (reply.size != error_size or reply.code == 0))) {
+        mach_msg_destroy(&message);
+        return mig_type_error;
+    }
+    if (reply.code != 0) return reply.code;
+    out.* = reply.time;
+    return 0;
+}
+
+export fn clock_get_time(clock: u32, out: *MachTimespec) c_int {
+    const slot: *const volatile u32 = @ptrFromInt(commpage_end + gate.clock_port_offset);
+    if (clock != 0 and gateReady() and slot.* == clock) {
+        var now: linux.timespec = undefined;
+        if (linuxCall(113, @intFromEnum(linux.CLOCK.MONOTONIC), @intFromPtr(&now), 0, 0) == 0) {
+            out.* = .{ .seconds = @intCast(now.sec), .nanoseconds = @intCast(now.nsec) };
+            return 0;
+        }
+    }
+    return clockTimeMessage(clock, out);
 }

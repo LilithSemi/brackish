@@ -113,6 +113,10 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         state.tty_signal_mask = null;
     }
     readRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
+    if (task_state.clock_slot_stale) {
+        task_state.clock_slot_stale = false;
+        syscall_gate.publishClockPort(stopped_pid, 0);
+    }
     if (state.terminate_requested) state.terminating_thread = true;
     if (state.terminating_thread) {
         // Finish unmapping the thread stack on guest pages, then exit. The syscall

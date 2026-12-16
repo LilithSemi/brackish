@@ -817,6 +817,8 @@ pub const TraceState = struct {
     /// task state has them. Null means the tracer's IDs.
     guest_credentials: ?GuestCredentials = null,
     clock_port: ?u32 = null,
+    /// The commpage clock port slot holds a name that the task does not own.
+    clock_slot_stale: bool = false,
     host_port_refs: u16 = 0,
     task_port_refs: u16 = 1,
     task_generation: u32 = 0,
@@ -2354,6 +2356,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.notice_waiting = false;
             child_state.notification_queue_full = false;
             child_state.clock_port = null;
+            child_state.clock_slot_stale = task_state.clock_port != null or task_state.clock_slot_stale;
             child_state.host_port_refs = 0;
             child_state.task_port_refs = 1;
             child_state.task_category = 0;
@@ -3328,6 +3331,10 @@ pub fn rewindForHostCall(regs: *Registers, number: linux.SYS, args: [6]usize) vo
 }
 
 fn startForkChild(pid: linux.pid_t, state: *TraceState) !void {
+    if (state.clock_slot_stale) {
+        syscall_gate.publishClockPort(pid, 0);
+        state.clock_slot_stale = false;
+    }
     var regs: Registers = undefined;
     try readRegisters(pid, &regs);
     if (state.fork_descriptor_closes.items.len != 0) {

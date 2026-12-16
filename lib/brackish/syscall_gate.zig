@@ -18,13 +18,15 @@ pub const region_size: usize = 64 * 1024;
 pub const gate_return: usize = gate_base + 4;
 /// Offset of a u64 in the commpage. It is `gate_base` when the gate is installed, else 0.
 pub const commpage_offset: usize = 0xff0;
+/// Offset of a u32 in the commpage. It is the name of the task clock port, or 0 when the task has none.
+pub const clock_port_offset: usize = 0xff8;
 pub const descriptor_limit: usize = region_size * 8;
 
-/// read, write, pread64, pwrite64, lseek, restart_syscall, rt_sigprocmask, gettimeofday
+/// read, write, pread64, pwrite64, lseek, restart_syscall, rt_sigprocmask, gettimeofday, clock_gettime
 /// A timed futex wait that the tracer interrupts restarts through restart_syscall.
 /// It only continues the interrupted call of the same thread, so it adds no access.
 /// gettid is not in the list. The descriptor notification filter uses it as its trigger call.
-pub const allowed = [_]u32{ 63, 64, 67, 68, 62, 128, 135, 169 };
+pub const allowed = [_]u32{ 63, 64, 67, 68, 62, 128, 135, 169, 113 };
 
 const svc_zero: u32 = 0xd4000001;
 const ret: u32 = 0xd65f03c0;
@@ -57,6 +59,15 @@ pub fn installed(pid: linux.pid_t) bool {
     var slot: [8]u8 = undefined;
     if (!guest_memory.readGuest(pid, commpage.base + commpage_offset, &slot)) return false;
     return std.mem.readInt(u64, &slot, .little) == gate_base;
+}
+
+/// Write the clock port name to the read-only commpage slot. A guest without a gate is ignored.
+pub fn publishClockPort(pid: linux.pid_t, name: u32) void {
+    if (comptime builtin.cpu.arch != .aarch64) return;
+    if (!installed(pid)) return;
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, name, .little);
+    _ = guest_memory.writeGuestForced(pid, commpage.base + clock_port_offset, &bytes);
 }
 
 /// Set or clear the plain bit of one guest descriptor. Descriptors at or above
@@ -209,7 +220,8 @@ test "the filter allows only the listed calls at the gate" {
     try std.testing.expectEqual(trace, run(&program, 134, gate_return)); // rt_sigaction
     try std.testing.expectEqual(trace, run(&program, 178, gate_return)); // gettid
     try std.testing.expectEqual(trace, run(&program, 135, 0x1000));
-    try std.testing.expectEqual(trace, run(&program, 113, gate_return)); // clock_gettime
+    try std.testing.expectEqual(allow, run(&program, 113, gate_return)); // clock_gettime
+    try std.testing.expectEqual(trace, run(&program, 114, gate_return)); // clock_getres
     try std.testing.expectEqual(allow, run(&program, 128, gate_return)); // restart_syscall
     try std.testing.expectEqual(trace, run(&program, 128, 0x1000));
     try std.testing.expectEqual(trace, run(&program, 63, 0x1000)); // read elsewhere

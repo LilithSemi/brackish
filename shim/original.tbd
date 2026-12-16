@@ -4,5 +4,5 @@ targets: [ arm64-macos ]
 install-name: '/System/Library/Brackish/Original/usr/lib/system/libsystem_kernel.dylib'
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ ___error, _cerror, _cerror_nocancel ]
+    symbols: [ ___error, _cerror, _cerror_nocancel, _mach_msg, _mach_msg_destroy, _mig_get_reply_port, _mig_put_reply_port, _mig_dealloc_reply_port ]
 ...

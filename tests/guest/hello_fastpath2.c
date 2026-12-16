@@ -1,7 +1,10 @@
-// hello_fastpath2.c - ulock_wait2, signal masks, thread ids and time through the syscall gate, each compared with the trap path
+// hello_fastpath2.c - ulock_wait2, signal masks, thread ids, time and the clock port through the syscall gate, each compared with the trap path
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
+#include <dlfcn.h>
 #include <errno.h>
+#include <mach/clock.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -20,6 +23,9 @@ extern int __bsdthread_ctl(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 extern int __pthread_sigmask(int, const uint32_t *, uint32_t *);
 extern int __gettimeofday(struct timeval *, struct timezone *);
 extern const unsigned int brackish_shim_version;
+
+#define COMMPAGE_GATE ((volatile uint64_t *)(0x0000000fffffc000ULL + 0xff0))
+#define COMMPAGE_CLOCK ((volatile uint32_t *)(0x0000000fffffc000ULL + 0xff8))
 
 static int failures;
 
@@ -230,9 +236,73 @@ static void time_cases(void)
 	check(__gettimeofday((struct timeval *)1, NULL) == -1 && errno == EFAULT && trap(116, 1, 0, 0, 0, 0) == -EFAULT, "bad time pointer");
 }
 
+static long gate_clock(long clock, struct timespec *out)
+{
+	register long x0 __asm__("x0") = clock;
+	register long x1 __asm__("x1") = (long)out;
+	register long x8 __asm__("x8") = 113;
+	register long x16 __asm__("x16") = 20;
+	__asm__ volatile("blr %4" : "+r"(x0) : "r"(x1), "r"(x8), "r"(x16), "r"(*COMMPAGE_GATE) : "x30", "memory", "cc");
+	return x0;
+}
+
+static int later(mach_timespec_t a, mach_timespec_t b)
+{
+	return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec >= b.tv_nsec);
+}
+
+static void clock_cases(void)
+{
+	Dl_info shim_image, clock_image;
+	int found = dladdr((const void *)&brackish_shim_version, &shim_image) && dladdr((const void *)clock_get_time, &clock_image);
+	if (!found || strcmp(shim_image.dli_fname, clock_image.dli_fname) != 0)
+		printf("clock_get_time is in %s, expected %s\n", found ? clock_image.dli_fname : "?", found ? shim_image.dli_fname : "?");
+	check(found && strcmp(shim_image.dli_fname, clock_image.dli_fname) == 0, "clock_get_time comes from the shim image");
+	struct timespec raw = {0};
+	check(*COMMPAGE_GATE == 0x0000000ffff00000ULL, "gate published");
+	check(gate_clock(1, &raw) == 0 && raw.tv_sec > 0, "clock_gettime runs at the gate");
+	clock_serv_t clock;
+	check(host_get_clock_service(mach_host_self(), SYSTEM_CLOCK, &clock) == KERN_SUCCESS, "clock service");
+	check(*COMMPAGE_CLOCK == clock, "clock port in the commpage");
+	mach_timespec_t first, second = {0};
+	check(clock_get_time(clock, &first) == KERN_SUCCESS, "first clock_get_time");
+	int ordered = 1, valid = 1;
+	for (int i = 0; i < 1000; i++) {
+		mach_timespec_t now;
+		if (clock_get_time(clock, &now) != KERN_SUCCESS) valid = 0;
+		if (!later(now, i ? second : first)) ordered = 0;
+		if (now.tv_nsec < 0 || now.tv_nsec >= 1000000000) valid = 0;
+		second = now;
+	}
+	check(valid, "1000 clock_get_time calls succeed");
+	check(ordered, "clock_get_time never goes back");
+	mach_timespec_t slow;
+	mach_msg_header_t request = {0};
+	struct {
+		mach_msg_header_t head;
+		char body[64];
+	} reply;
+	request.msgh_bits = MACH_MSGH_BITS(19, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+	request.msgh_size = sizeof request;
+	request.msgh_remote_port = clock;
+	request.msgh_local_port = mig_get_reply_port();
+	request.msgh_id = 1000;
+	memcpy(&reply, &request, sizeof request);
+	check(mach_msg(&reply.head, MACH_SEND_MSG | MACH_RCV_MSG, sizeof request, sizeof reply, request.msgh_local_port, 0, 0) == 0 && reply.head.msgh_id == 1100, "message path");
+	memcpy(&slow, reply.body + 12, sizeof slow);
+	check(later(slow, second) && slow.tv_sec - second.tv_sec <= 1, "message time agrees with the fast time");
+	check(clock_get_time(MACH_PORT_NULL, &slow) != KERN_SUCCESS, "null clock fails");
+	check(clock_get_time(clock + 4, &slow) != KERN_SUCCESS, "unknown clock fails");
+	int released = 0;
+	while (released < 4 && mach_port_deallocate(mach_task_self(), clock) == KERN_SUCCESS) released++;
+	check(released > 0 && released < 4, "clock deallocate");
+	check(clock_get_time(clock, &slow) != KERN_SUCCESS, "removed clock fails");
+	check(*COMMPAGE_CLOCK == 0, "commpage clears the removed clock port");
+}
+
 int main(void)
 {
-	if (brackish_shim_version != 5) {
+	if (brackish_shim_version != 6) {
 		printf("FAIL shim not loaded\n");
 		return 1;
 	}
@@ -241,6 +311,7 @@ int main(void)
 	identity_cases();
 	ctl_cases();
 	time_cases();
+	clock_cases();
 	if (failures) return 1;
 	printf("PASS\n");
 	return 0;

@@ -26,6 +26,7 @@ const trace_pages = @import("pages.zig");
 const machLookupDenied = @import("processes.zig").machLookupDenied;
 const guestThreadId = @import("processes.zig").guestThreadId;
 const GuestPages = @import("../GuestPages.zig");
+const syscall_gate = @import("../syscall_gate.zig");
 
 const EventSource = trace_events.EventSource;
 const triggerEventSource = trace_events.triggerEventSource;
@@ -451,10 +452,14 @@ pub fn deinitLocalPorts(task: *TraceState, allocator: std.mem.Allocator) void {
     var ports = task.local_ports.valueIterator();
     while (ports.next()) |port| port.discardMessages(allocator);
     task.local_ports.deinit(allocator);
+    task.clock_port = null;
 }
 
 pub fn removeLocalPort(task: *TraceState, name: u32) void {
-    if (task.clock_port == name) task.clock_port = null;
+    if (task.clock_port == name) {
+        task.clock_port = null;
+        task.clock_slot_stale = true;
+    }
     if (task.local_ports.getPtr(name)) |port| port.discardMessages(std.heap.page_allocator);
     _ = task.local_ports.remove(name);
 }
@@ -3298,6 +3303,8 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             return mach.invalid_data;
         }
         task_state.clock_port = name;
+        if (existing == null) syscall_gate.publishClockPort(pid, name);
+        task_state.clock_slot_stale = false;
         task_state.local_ports.getPtr(name).?.refs +|= 1;
         return 0;
     } else if (destination == mach.task_port and (message_id == mach.task_policy_set_id or message_id == mach.task_policy_get_id)) blk: {
