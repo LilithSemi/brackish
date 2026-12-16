@@ -1127,7 +1127,8 @@ const TraceStopNotification = struct {
         // A hint can go to another thread of the process, so every sleep needs a full wait afterwards.
         queue.unverified = true;
         if (fds[0].revents & linux.POLL.IN != 0) {
-            if (readHint(self.fd)) |pid| queue.hint_pid = pid;
+            queue.hints.wake();
+            if (queue.hints.take(self.fd, SignalfdReader{})) |pid| queue.hint_pid = pid;
         }
         return fds[1].revents != 0;
     }
@@ -1152,6 +1153,7 @@ pub const StopQueue = struct {
     hint_fd: linux.fd_t = -1,
     /// A hint that the idle wait read and fill has not used yet.
     hint_pid: linux.pid_t = 0,
+    hints: HintBuffer = .{},
     /// A hint was read since the last full wait, so a merged SIGCHLD can hide a stop.
     unverified: bool = true,
     /// Threads that were served since the last full wait.
@@ -1216,7 +1218,7 @@ pub const StopQueue = struct {
     fn peekHint(self: *StopQueue) bool {
         if (!self.hinting()) return false;
         if (self.hint_pid != 0) return true;
-        self.hint_pid = readHint(self.hint_fd) orelse return false;
+        self.hint_pid = self.hints.take(self.hint_fd, SignalfdReader{}) orelse return false;
         return self.hint_pid != 0;
     }
 
@@ -1224,11 +1226,12 @@ pub const StopQueue = struct {
     /// not walk the whole list of traced threads.
     fn collectHints(self: *StopQueue, flags: u32) void {
         if (!self.hinting()) return;
+        self.hints.wake();
         var reads: usize = 0;
         while (self.len < capacity and reads < capacity) : (reads += 1) {
             var pid = self.hint_pid;
             self.hint_pid = 0;
-            if (pid == 0) pid = readHint(self.hint_fd) orelse return;
+            if (pid == 0) pid = self.hints.take(self.hint_fd, SignalfdReader{}) orelse return;
             self.unverified = true;
             if (pid == 0) continue;
             var status: i32 = undefined;
@@ -1312,13 +1315,102 @@ fn nextDrainGap(unhinted: bool, gap: u64) u64 {
     return @min(StopQueue.drain_interval, gap * 2 + StopQueue.drain_interval / 64);
 }
 
-/// Read one pending SIGCHLD from the signalfd and return the pid that it names.
-fn readHint(fd: linux.fd_t) ?linux.pid_t {
-    var event: linux.signalfd_siginfo = undefined;
-    const count = linux.read(fd, @ptrCast(&event), @sizeOf(linux.signalfd_siginfo));
-    if (linux.errno(count) != .SUCCESS or count != @sizeOf(linux.signalfd_siginfo)) return null;
-    if (event.pid > std.math.maxInt(linux.pid_t)) return 0;
-    return @intCast(event.pid);
+/// Hints that one read took from the signalfd and the tracer did not use yet.
+const HintBuffer = struct {
+    const capacity = 16;
+
+    pids: [capacity]linux.pid_t = undefined,
+    len: u8 = 0,
+    next: u8 = 0,
+    /// The last read returned less than a full buffer, so the fd was empty then.
+    dry: bool = false,
+
+    /// Return the next hint pid, 0 for a hint that names no pid, or null when there is none.
+    fn take(self: *HintBuffer, fd: linux.fd_t, reader: anytype) ?linux.pid_t {
+        if (self.next == self.len) {
+            if (self.dry) return null;
+            self.next = 0;
+            self.len = reader.read(fd, &self.pids);
+            self.dry = self.len < capacity;
+            if (self.len == 0) return null;
+        }
+        defer self.next += 1;
+        return self.pids[self.next];
+    }
+
+    fn pending(self: *const HintBuffer) bool {
+        return self.next != self.len;
+    }
+
+    /// Signals can arrive after the last read, so the next take reads again.
+    fn wake(self: *HintBuffer) void {
+        self.dry = false;
+    }
+};
+
+const SignalfdReader = struct {
+    fn read(_: SignalfdReader, fd: linux.fd_t, pids: *[HintBuffer.capacity]linux.pid_t) u8 {
+        var events: [HintBuffer.capacity]linux.signalfd_siginfo = undefined;
+        const count = linux.read(fd, @ptrCast(&events), @sizeOf(@TypeOf(events)));
+        if (linux.errno(count) != .SUCCESS) return 0;
+        const n = count / @sizeOf(linux.signalfd_siginfo);
+        for (events[0..n], pids[0..n]) |event, *pid| {
+            pid.* = if (event.pid > std.math.maxInt(linux.pid_t)) 0 else @intCast(event.pid);
+        }
+        return @intCast(n);
+    }
+};
+
+const ScriptedReader = struct {
+    batches: []const []const linux.pid_t,
+    calls: usize = 0,
+
+    fn read(self: *ScriptedReader, _: linux.fd_t, pids: *[HintBuffer.capacity]linux.pid_t) u8 {
+        const batch = self.batches[self.calls];
+        self.calls += 1;
+        @memcpy(pids[0..batch.len], batch);
+        return @intCast(batch.len);
+    }
+};
+
+test "a short read tells that the signalfd is empty" {
+    var reader: ScriptedReader = .{ .batches = &.{&.{ 4, 5 }} };
+    var buffer: HintBuffer = .{};
+    try std.testing.expectEqual(@as(?linux.pid_t, 4), buffer.take(0, &reader));
+    try std.testing.expectEqual(@as(?linux.pid_t, 5), buffer.take(0, &reader));
+    try std.testing.expectEqual(@as(?linux.pid_t, null), buffer.take(0, &reader));
+    try std.testing.expectEqual(@as(usize, 1), reader.calls);
+}
+
+test "a full batch is followed by another read" {
+    const full: [HintBuffer.capacity]linux.pid_t = @splat(9);
+    var reader: ScriptedReader = .{ .batches = &.{ &full, &.{} } };
+    var buffer: HintBuffer = .{};
+    for (0..HintBuffer.capacity) |_| try std.testing.expectEqual(@as(?linux.pid_t, 9), buffer.take(0, &reader));
+    try std.testing.expectEqual(@as(usize, 1), reader.calls);
+    try std.testing.expectEqual(@as(?linux.pid_t, null), buffer.take(0, &reader));
+    try std.testing.expectEqual(@as(usize, 2), reader.calls);
+}
+
+test "wake lets the next take read again" {
+    var reader: ScriptedReader = .{ .batches = &.{ &.{3}, &.{6} } };
+    var buffer: HintBuffer = .{};
+    try std.testing.expectEqual(@as(?linux.pid_t, 3), buffer.take(0, &reader));
+    try std.testing.expectEqual(@as(?linux.pid_t, null), buffer.take(0, &reader));
+    buffer.wake();
+    try std.testing.expectEqual(@as(?linux.pid_t, 6), buffer.take(0, &reader));
+    try std.testing.expectEqual(@as(usize, 2), reader.calls);
+}
+
+test "pending tells that taken hints are left in the buffer" {
+    var reader: ScriptedReader = .{ .batches = &.{&.{ 1, 2, 3 }} };
+    var buffer: HintBuffer = .{};
+    try std.testing.expect(!buffer.pending());
+    _ = buffer.take(0, &reader);
+    try std.testing.expect(buffer.pending());
+    _ = buffer.take(0, &reader);
+    _ = buffer.take(0, &reader);
+    try std.testing.expect(!buffer.pending());
 }
 
 test "a stop that goes back is served first" {
@@ -1396,7 +1488,7 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
         if (queue.hinting() and !filled) queue.collectHints(trace_wait_flags);
         if (queue.len != 0) continue;
         // A hint that is waiting for its turn must not sleep.
-        if (queue.hint_pid != 0 and queue.hinting()) continue;
+        if ((queue.hint_pid != 0 or queue.hints.pending()) and queue.hinting()) continue;
         // With hints the signalfd ends the sleep below, so no wait walks the traced threads here.
         const result = if (queue.hinting()) 0 else linux.waitpid(-1, status, trace_wait_flags | @as(u32, if (parked or deadline != null or jobs != null) 1 else 0));
         switch (linux.errno(result)) {
