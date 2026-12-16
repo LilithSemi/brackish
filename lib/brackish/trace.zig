@@ -741,6 +741,7 @@ pub const TraceState = struct {
     // The guest buffer for the thread_create_running reply, and the new thread's port.
     mach_thread_reply: ?struct { address: usize, receive_size: u32, port: u32 = 0 } = null,
     workqueue_worker: ?PthreadStart = null,
+    workqueue_idle_since: ?u64 = null,
     workqueue_start: ?struct {
         stage: enum { mapping, guard, cloning, cleanup } = .mapping,
         launch: PthreadStart,
@@ -1982,10 +1983,15 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             @min(pending_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 100 * std.time.ns_per_ms)
         else
             pending_deadline;
-        const trace_deadline = if (usb_host.needsPolling())
-            @min(base_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 20 * std.time.ns_per_ms)
+        const idle_deadline = if (workers.idle.items.len != 0)
+            try trace_events.reapIdleWorkers(&workers, &processes, monotonicTicks())
         else
-            base_deadline;
+            null;
+        const reap_deadline = if (idle_deadline) |due| @min(base_deadline orelse due, due) else base_deadline;
+        const trace_deadline = if (usb_host.needsPolling())
+            @min(reap_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 20 * std.time.ns_per_ms)
+        else
+            reap_deadline;
         const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stop_queue, &workers)) orelse continue;
         const status: u32 = @bitCast(raw_status);
         const state = processes.getPtr(stopped_pid) orelse {
@@ -2100,6 +2106,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             // A worker parked at syscall exit can still receive a fatal
             // signal. Its exit stop supersedes any queued timer delivery.
             state.workqueue_parked = false;
+            state.workqueue_idle_since = null;
             state.workqueue_return = false;
             state.workqueue_retiring = true;
             state.bound_workloop = null;

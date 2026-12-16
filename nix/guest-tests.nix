@@ -84,6 +84,7 @@ let
     "sendfile_file"
     "unix_bind_length"
     "hello_fair_many"
+    "hello_workq_reuse"
   ];
   # They need a host device, so run.sh runs them only when BRACKISH_TEST_USB is set.
   usbTests = lib.optionals arm64 [

@@ -43,10 +43,14 @@ pub const WorkerRegistry = struct {
     parked: std.ArrayList(linux.pid_t) = .empty,
     /// Workers that a workloop resumed. A workloop with a running worker gets no second one.
     bound: std.ArrayList(linux.pid_t) = .empty,
+    /// Returned workers that wait at syscall exit for the next thread request, oldest first.
+    idle: std.ArrayList(linux.pid_t) = .empty,
+    idle_window: u64 = 5 * std.time.ns_per_s,
 
     pub fn deinit(self: *WorkerRegistry) void {
         self.parked.deinit(self.allocator);
         self.bound.deinit(self.allocator);
+        self.idle.deinit(self.allocator);
     }
 
     pub fn park(self: *WorkerRegistry, pid: linux.pid_t) !void {
@@ -1537,6 +1541,73 @@ pub fn resumeWorkqueueWorker(workers: *WorkerRegistry, pid: linux.pid_t, state: 
     try resumeTracee(pid, state);
 }
 
+pub fn reuseIdleWorkers(workers: *WorkerRegistry, processes: *TraceProcesses, group: linux.pid_t, count: u32, worker_flags: usize) !u32 {
+    var reused: u32 = 0;
+    var index = workers.idle.items.len;
+    while (index > 0 and reused < count) {
+        index -= 1;
+        const pid = workers.idle.items[index];
+        const worker = processes.getPtr(pid) orelse {
+            _ = workers.idle.orderedRemove(index);
+            continue;
+        };
+        if (worker.workqueue_idle_since == null) {
+            _ = workers.idle.orderedRemove(index);
+            continue;
+        }
+        if ((worker.thread_group orelse pid) != group or trace.wantsStop(worker)) continue;
+        _ = workers.idle.orderedRemove(index);
+        worker.workqueue_idle_since = null;
+        worker.workqueue_worker.?.worker_flags = worker_flags;
+        resumeIdleWorker(pid, worker) catch |err| switch (err) {
+            error.TraceeUnavailable => continue,
+            else => return err,
+        };
+        reused += 1;
+    }
+    return reused;
+}
+
+fn resumeIdleWorker(pid: linux.pid_t, state: *TraceState) !void {
+    var regs: Registers = undefined;
+    try readRegisters(pid, &regs);
+    var launch = state.workqueue_worker.?;
+    launch.worker_flags.? |= 0x20000; // WQ_FLAG_THREAD_REUSE
+    launch.args[1] = 0;
+    setPthreadEntry(&regs, state.thread_port_name, launch);
+    try writeRegisters(pid, &regs);
+    state.pending = false;
+    state.workqueue_retiring = false;
+    if (trace.wantsStop(state)) trace.interruptThread(pid, state);
+    try resumeTracee(pid, state);
+}
+
+pub fn reapIdleWorkers(workers: *WorkerRegistry, processes: *TraceProcesses, now: u64) !?u64 {
+    var next: ?u64 = null;
+    var index: usize = 0;
+    while (index < workers.idle.items.len) {
+        const pid = workers.idle.items[index];
+        const worker = processes.getPtr(pid) orelse {
+            _ = workers.idle.orderedRemove(index);
+            continue;
+        };
+        const since = worker.workqueue_idle_since orelse {
+            _ = workers.idle.orderedRemove(index);
+            continue;
+        };
+        const due = since +| workers.idle_window;
+        if (due > now) {
+            next = @min(next orelse due, due);
+            index += 1;
+            continue;
+        }
+        _ = workers.idle.orderedRemove(index);
+        worker.workqueue_idle_since = null;
+        resumeWorkqueueWorker(workers, pid, worker, null, null) catch |err| if (err != error.TraceeUnavailable) return err;
+    }
+    return next;
+}
+
 fn supportsMachReceiveEvent(flags: u32) bool {
     return flags & 0xe == 0xe and flags & ~@as(u32, 0x0f00081e) == 0 and mach.Trail.requested(flags) != null;
 }
@@ -1759,4 +1830,22 @@ pub fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch
         if (worker.workqueue_parked) index += 1 else _ = workers.parked.orderedRemove(index);
     }
     return workers.parked.items.len != 0;
+}
+
+test "idle worker reap returns the next due time and prunes missing workers" {
+    const allocator = std.testing.allocator;
+    var processes: TraceProcesses = .empty;
+    defer processes.deinit(allocator);
+    var workers: WorkerRegistry = .{ .allocator = allocator };
+    defer workers.deinit();
+    const second = std.time.ns_per_s;
+    try processes.put(allocator, 10, .{ .working_directory = try WorkingDirectory.init("/"), .workqueue_idle_since = 0 });
+    try processes.put(allocator, 11, .{ .working_directory = try WorkingDirectory.init("/"), .workqueue_idle_since = 4 * second });
+    try workers.idle.appendSlice(allocator, &.{ 10, 12, 11 });
+    const next = try reapIdleWorkers(&workers, &processes, 4 * second + second / 2);
+    try std.testing.expectEqual(@as(?u64, 5 * second), next);
+    try std.testing.expectEqualSlices(linux.pid_t, &.{ 10, 11 }, workers.idle.items);
+    processes.getPtr(10).?.workqueue_idle_since = null;
+    try std.testing.expectEqual(@as(?u64, 9 * second), try reapIdleWorkers(&workers, &processes, 4 * second + second / 2));
+    try std.testing.expectEqualSlices(linux.pid_t, &.{11}, workers.idle.items);
 }

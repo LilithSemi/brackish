@@ -63,6 +63,7 @@ const SyscallEntry = trace.SyscallEntry;
 const SyscallOutcome = trace.SyscallOutcome;
 const DarwinTimeval = trace.DarwinTimeval;
 const LinuxSemaphoreSet = trace.LinuxSemaphoreSet;
+const availableThreadSlots = trace.availableThreadSlots;
 const bsdNumber = trace.bsdNumber;
 const darwinErrno = trace.darwinErrno;
 const drainKernelLog = trace.drainKernelLog;
@@ -83,6 +84,9 @@ const workqueueStackArguments = trace.workqueueStackArguments;
 const workqueue_event_capacity = trace.workqueue_event_capacity;
 const workqueue_stack_size = trace.workqueue_stack_size;
 const writeRegisters = trace.writeRegisters;
+
+/// Idle workers keep their scratch slot, so the pool stops growing below this many free slots.
+const idle_slot_reserve = 64;
 
 pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
     const state = ctx.state;
@@ -271,6 +275,10 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         } else if (state.workqueue_worker.?.worker_event != null and task_state.workqueue.hasSources()) {
             try ctx.workers.park(stopped_pid);
             state.workqueue_parked = true;
+        } else if (state.workqueue_worker.?.worker_event == null and @popCount(availableThreadSlots(processes)) >= idle_slot_reserve) {
+            try ctx.workers.idle.append(ctx.workers.allocator, stopped_pid);
+            state.workqueue_idle_since = monotonicTicks();
+            state.workqueue_retiring = true;
         } else {
             resumeWorkqueueWorker(ctx.workers, stopped_pid, state, null, null) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
         }

@@ -1089,21 +1089,27 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                         break :workqueue_call;
                     }
                 }
+                const worker_flags: usize = 0x244000 | (@as(usize, @ctz(qos_bits)) + 1) |
+                    (if (overcommit) @as(usize, 0x10000) else 0) |
+                    (if (cooperative) @as(usize, 0x1000000) else 0);
+                const reused = try trace_events.reuseIdleWorkers(ctx.workers, processes, state.thread_group orelse stopped_pid, count, worker_flags);
+                if (reused == count) {
+                    state.emulated_result = 0;
+                    break :workqueue_call;
+                }
+                const remaining = count - reused;
                 var free_slots = availableThreadSlots(processes);
-                if (count > @popCount(free_slots)) {
-                    state.emulated_result = syscallError(.AGAIN);
+                if (remaining > @popCount(free_slots)) {
+                    state.emulated_result = if (reused != 0) 0 else syscallError(.AGAIN);
                     break :workqueue_call;
                 }
                 var reserved: SlotMask = 0;
-                for (0..count) |_| {
+                for (0..remaining) |_| {
                     const bit = free_slots & (0 -% free_slots);
                     reserved |= bit;
                     free_slots ^= bit;
                 }
                 const slot = @ctz(reserved);
-                const worker_flags: usize = 0x244000 | (@as(usize, @ctz(qos_bits)) + 1) |
-                    (if (overcommit) @as(usize, 0x10000) else 0) |
-                    (if (cooperative) @as(usize, 0x1000000) else 0);
                 const page = std.heap.pageSize();
                 const length = page + workqueue_stack_size + std.mem.alignForward(usize, registration.object_size, page);
                 state.workqueue_start = .{
