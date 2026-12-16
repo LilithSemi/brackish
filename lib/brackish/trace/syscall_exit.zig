@@ -39,6 +39,8 @@ const builtinSendRefs = trace_mach.builtinSendRefs;
 const deliverReceiveNotifications = trace_mach.deliverReceiveNotifications;
 const machReceiveMappingArguments = trace_mach.machReceiveMappingArguments;
 const machWaitArguments = trace_mach.machWaitArguments;
+const trackReceiver = trace_mach.trackReceiver;
+const untrackReceiver = trace_mach.untrackReceiver;
 const receiveLocalMachMessage = trace_mach.receiveLocalMachMessage;
 const receiveLocalMachMessageWithMapping = trace_mach.receiveLocalMachMessageWithMapping;
 const darwinFileFlags = trace_paths.darwinFileFlags;
@@ -415,6 +417,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
     }
     if (state.timer_wait) |receive| {
         state.timer_wait = null;
+        untrackReceiver(task_state, stopped_pid);
         if (result == 0 or result == syscallError(.AGAIN) or result == syscallError(.TIMEDOUT)) {
             result = receiveLocalMachMessage(stopped_pid, task_state, receive);
             if (result == mach.receive_invalid_name) result = mach.receive_port_died;
@@ -430,6 +433,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 deliverReceiveNotifications(processes, mach_wake_words, result == mach.receive_too_large);
             if (result == mach.receive_timed_out and monotonicTicks() < receive.deadline) {
                 const wait_args = machWaitArguments(stopped_pid, task_state, receive, scratch_address, &mach_wake_words[receive.slot]) orelse return error.GuestScratchUnavailable;
+                trackReceiver(task_state, stopped_pid) catch return error.OutOfMemory;
                 state.timer_wait = receive;
                 rewindForHostCall(regs, .futex, wait_args);
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;

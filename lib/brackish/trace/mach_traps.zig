@@ -330,7 +330,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
     if (number == machNumber(91)) {
         state.emulated_result = allocateLocalPort(stopped_pid, null, .{ .timer = true, .queue_limit = 1 }, task_state) orelse 0;
     } else if (number == machNumber(92) or number == machNumber(93) or number == machNumber(94) or number == machNumber(95)) {
-        wakeMachReceivers(task_state, state.thread_group orelse stopped_pid, @truncate(args[0]), processes, mach_wake_words);
+        wakeMachReceivers(task_state, @truncate(args[0]), processes, mach_wake_words);
         state.emulated_result = guestMachTimer(stopped_pid, number, args, task_state);
     }
     if (args[0] == mach.task_port) {
@@ -352,7 +352,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             state.emulated_result = localMachPort(stopped_pid, state.thread_group orelse stopped_pid, number, args, task_state, processes, mach_wake_words);
             if (state.emulated_result == 0 and (number == machNumber(19) or number == machNumber(25))) {
                 if (number == machNumber(25) or ((args[2] == 1 or args[2] == 3) and @as(i32, @bitCast(@as(u32, @truncate(args[3])))) == -1))
-                    wakeMachReceivers(task_state, state.thread_group orelse stopped_pid, @truncate(args[1]), processes, mach_wake_words);
+                    wakeMachReceivers(task_state, @truncate(args[1]), processes, mach_wake_words);
             }
             if (state.emulated_result == 0 and (number == machNumber(18) or number == machNumber(19) or number == machNumber(25)))
                 deliverPortNotifications(processes, mach_wake_words);

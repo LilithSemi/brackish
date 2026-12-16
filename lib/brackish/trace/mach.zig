@@ -470,6 +470,24 @@ fn popLocalMessage(port: *mach.LocalPort) void {
     port.message_head = (port.message_head + 1) % port.messages.len;
 }
 
+const PortEntry = std.AutoHashMapUnmanaged(u32, mach.LocalPort).Entry;
+
+/// A port receives from itself. A port set gives its members in the order they joined.
+fn nextReceiveEntry(task: *TraceState, receive: *MachReceive, receiver: *mach.LocalPort, cursor: *usize) ?PortEntry {
+    if (receiver.kind != .set) {
+        if (cursor.* != 0) return null;
+        cursor.* = 1;
+        return .{ .key_ptr = &receive.name, .value_ptr = receiver };
+    }
+    while (cursor.* < task.port_memberships.items.len) {
+        const link = task.port_memberships.items[cursor.*];
+        cursor.* += 1;
+        if (link.set != receive.name) continue;
+        if (task.local_ports.getEntry(link.port)) |entry| return entry;
+    }
+    return null;
+}
+
 pub fn receiveLocalMachMessage(pid: linux.pid_t, task: *TraceState, receive: MachReceive) isize {
     var copy = receive;
     return receiveLocalMachMessageWithMapping(pid, task, &copy);
@@ -478,15 +496,9 @@ pub fn receiveLocalMachMessage(pid: linux.pid_t, task: *TraceState, receive: Mac
 pub fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, receive: *MachReceive) isize {
     const receiver = task.local_ports.getPtr(receive.name) orelse return mach.receive_invalid_name;
     if (receiver.kind != .receive and receiver.kind != .set) return mach.receive_invalid_name;
-    const is_set = receiver.kind == .set;
-    var direct_pending = !is_set;
-    var entries = task.local_ports.iterator();
-    while (if (is_set) entries.next() else if (direct_pending) direct: {
-        direct_pending = false;
-        break :direct @as(@TypeOf(entries.next()), .{ .key_ptr = &receive.name, .value_ptr = receiver });
-    } else null) |entry| {
+    var cursor: usize = 0;
+    while (nextReceiveEntry(task, receive, receiver, &cursor)) |entry| {
         const port = entry.value_ptr;
-        if (is_set and !portMatches(task, receive.name, entry.key_ptr.*)) continue;
         if (port.message_count != 0) {
             const member = entry.key_ptr.*;
             const queued = &port.messages[port.message_head];
@@ -868,19 +880,33 @@ fn peekMachPort(task: *TraceState, body: *const [48]u8, reply: *[96]u8, peek_rep
     return mach.vmReply(id, null, null, 5, reply); // KERN_FAILURE: no matching message.
 }
 
-pub fn wakeMachReceivers(task: *TraceState, group: linux.pid_t, member: u32, processes: *TraceProcesses, words: *[scratch_slots]u32) void {
+pub fn wakeMachReceivers(task: *TraceState, member: u32, processes: *TraceProcesses, words: *[scratch_slots]u32) void {
     for (task.event_sources.items) |source| {
         if (source.filter == EventSource.mach_filter and portMatches(task, @intCast(source.ident), member))
             _ = triggerEventSource(source.descriptor);
     }
-    var threads = processes.iterator();
-    while (threads.next()) |entry| {
-        const thread = entry.value_ptr;
+    for (task.mach_receivers.items) |pid| {
+        const thread = processes.getPtr(pid) orelse continue;
+        std.debug.assert(thread.timer_wait != null);
         const receive = thread.timer_wait orelse continue;
-        if ((thread.thread_group orelse entry.key_ptr.*) != group or !portMatches(task, receive.name, member)) continue;
+        if (!portMatches(task, receive.name, member)) continue;
         const word = &words[receive.slot];
         @atomicStore(u32, word, 1, .release);
         _ = linux.futex_3arg(word, .{ .cmd = .WAKE, .private = false }, 1);
+    }
+}
+
+/// Adds the thread to the blocked receivers of its task.
+pub fn trackReceiver(task: *TraceState, pid: linux.pid_t) error{OutOfMemory}!void {
+    for (task.mach_receivers.items) |listed| if (listed == pid) return;
+    try task.mach_receivers.append(std.heap.page_allocator, pid);
+}
+
+pub fn untrackReceiver(task: *TraceState, pid: linux.pid_t) void {
+    for (task.mach_receivers.items, 0..) |listed, index| {
+        if (listed != pid) continue;
+        _ = task.mach_receivers.swapRemove(index);
+        return;
     }
 }
 
@@ -1073,10 +1099,10 @@ fn queuePortDestroyed(processes: *TraceProcesses, words: *[scratch_slots]u32, ta
     const refs = port.refs;
     port.* = .{ .kind = .send, .refs = refs, .target = identity, .dead_name_notify = port.dead_name_notify, .send_possible = port.send_possible };
     // The old name has lost its receive right even though the port survives.
-    wakeMachReceivers(task, group, name, processes, words);
+    wakeMachReceivers(task, name, processes, words);
     removePortMemberships(task, name);
     if (refs == 0) removeLocalPort(task, name);
-    wakeMachReceivers(destination_task, owner.task, owner.name, processes, words);
+    wakeMachReceivers(destination_task, owner.name, processes, words);
     return .queued;
 }
 
@@ -1114,7 +1140,7 @@ fn queuePortNotification(processes: *TraceProcesses, words: *[scratch_slots]u32,
     };
     port.message_count += 1;
     if (owner) |receiver|
-        wakeMachReceivers(receiver_task.?, receiver.task, receiver.name, processes, words);
+        wakeMachReceivers(receiver_task.?, receiver.name, processes, words);
     return .queued;
 }
 
@@ -1286,7 +1312,9 @@ fn beginMachReceive(pid: linux.pid_t, regs: *Registers, state: *TraceState, task
     }
     receive.slot = @ctz(~used);
     if (receive.slot == scratch_slots) return mach.receive_vm_space;
-    setArguments(regs, machWaitArguments(pid, task_state, receive, scratch_address, &words[receive.slot]) orelse return mach.invalid_data);
+    const wait_args = machWaitArguments(pid, task_state, receive, scratch_address, &words[receive.slot]) orelse return mach.invalid_data;
+    trackReceiver(task_state, pid) catch return mach.receive_vm_space;
+    setArguments(regs, wait_args);
     host_number.* = @backingInt(linux.SYS.futex);
     state.timer_wait = receive;
     return 0;
@@ -1745,7 +1773,7 @@ pub const KeychainJob = struct {
         port.message_count += 1;
         port.out_of_line_bytes += bytes;
         delivered = true;
-        wakeMachReceivers(task, self.recipient.task, self.recipient.name, processes, words);
+        wakeMachReceivers(task, self.recipient.name, processes, words);
     }
 };
 
@@ -2183,7 +2211,7 @@ fn queueMachException(processes: *TraceProcesses, words: *[scratch_slots]u32, ha
         .complex = behavior.identity,
     };
     port.message_count += 1;
-    wakeMachReceivers(receiver_task, owner.task, owner.name, processes, words);
+    wakeMachReceivers(receiver_task, owner.name, processes, words);
     return .{ .reply = reply, .port = handler.port, .id = id, .level = .thread, .state = behavior.state };
 }
 
@@ -2558,7 +2586,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                     moved.send_possible = .none;
                     const refs = right.refs;
                     right.* = .{ .kind = .send, .refs = refs, .target = moved_identity, .dead_name_notify = right.dead_name_notify, .send_possible = right.send_possible };
-                    wakeMachReceivers(task_state, task_pid, name, processes, wake_words);
+                    wakeMachReceivers(task_state, name, processes, wake_words);
                     removePortMemberships(task_state, name);
                     // Removing a different entry does not relocate hash-map values.
                     if (refs == 0) removeLocalPort(task_state, name);
@@ -2595,7 +2623,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             deliverPortNotifications(processes, wake_words);
         }
         if (endpoint) |owner|
-            wakeMachReceivers(processes.getPtr(owner.task).?, owner.task, owner.name, processes, wake_words);
+            wakeMachReceivers(processes.getPtr(owner.task).?, owner.name, processes, wake_words);
         if (sender_unmap) |range| unmap: {
             state.removed_mapping = range;
             // Without a host call the send itself is the result.
@@ -2868,7 +2896,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                     .dropped => {},
                 }
             };
-            wakeMachReceivers(task_state, task_pid, name, processes, wake_words);
+            wakeMachReceivers(task_state, name, processes, wake_words);
             removePortMemberships(task_state, name);
             removeLocalPort(task_state, name);
         }

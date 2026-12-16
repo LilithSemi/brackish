@@ -1677,7 +1677,7 @@ fn pipeTransfer(call: *Call, read: bool) u32 {
 
 // Completions and hotplug
 
-fn queueMessage(task: *TraceState, task_pid: linux.pid_t, name: u32, id: u32, payload: []const u8, remote_name: u32, processes: *TraceProcesses, words: *[scratch_slots]u32) bool {
+fn queueMessage(task: *TraceState, name: u32, id: u32, payload: []const u8, remote_name: u32, processes: *TraceProcesses, words: *[scratch_slots]u32) bool {
     const port = task.local_ports.getPtr(name) orelse return false;
     if (port.kind != .receive or port.message_count >= mach.port_queue_limit_kernel) return false;
     const owned = std.heap.page_allocator.dupe(u8, payload) catch return false;
@@ -1695,7 +1695,7 @@ fn queueMessage(task: *TraceState, task_pid: linux.pid_t, name: u32, id: u32, pa
         .remote_name = remote_name,
     };
     port.message_count += 1;
-    wakeMachReceivers(task, task_pid, name, processes, words);
+    wakeMachReceivers(task, name, processes, words);
     return true;
 }
 
@@ -1714,7 +1714,7 @@ fn deliverCompletion(host: *Host, transfer: *Transfer, processes: *TraceProcesse
     for (transfer.reference, 0..) |word, index| std.mem.writeInt(u64, payload[8 + index * 8 ..][0..8], word, .little);
     std.mem.writeInt(u32, payload[72..76], status_code, .little);
     std.mem.writeInt(u64, payload[76..84], actual, .little);
-    _ = queueMessage(task, transfer.task, transfer.wake, 53, &payload, 0, processes, words);
+    _ = queueMessage(task, transfer.wake, 53, &payload, 0, processes, words);
 }
 
 fn deliverSync(transfer: *Transfer, sync: Sync, processes: *TraceProcesses, words: *[scratch_slots]u32) void {
@@ -1737,7 +1737,7 @@ fn deliverSync(transfer: *Transfer, sync: Sync, processes: *TraceProcesses, word
     const bytes = methodReply(sync.id, code, if (code == 0) inband else &.{}, scalars[0..scalar_count], if (code == 0) ool_size else 0, &buffer);
     const size = std.mem.readInt(u32, bytes[4..8], .little);
     const reply_id = std.mem.readInt(u32, bytes[20..24], .little);
-    _ = queueMessage(task, transfer.task, sync.reply_port, reply_id, bytes[24..size], 0, processes, words);
+    _ = queueMessage(task, sync.reply_port, reply_id, bytes[24..size], 0, processes, words);
 }
 
 /// Discards the URBs of synchronous calls whose guest timeout ran out. The reaped URB then reports the timeout.
@@ -1790,7 +1790,7 @@ fn deliverEvent(host: *Host, event: Event, processes: *TraceProcesses, words: *[
         std.mem.writeInt(u32, payload[0..4], 0, .little);
         std.mem.writeInt(u32, payload[4..8], notification.kind, .little);
         for (notification.reference, 0..) |word, index| std.mem.writeInt(u64, payload[8 + index * 8 ..][0..8], word, .little);
-        _ = queueMessage(task, notification.task, notification.wake, 53, &payload, notification.iterator_port, processes, words);
+        _ = queueMessage(task, notification.wake, 53, &payload, notification.iterator_port, processes, words);
     }
 }
 

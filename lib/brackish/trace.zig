@@ -95,6 +95,7 @@ const MachExceptionWait = trace_mach.MachExceptionWait;
 const raiseMachException = trace_mach.raiseMachException;
 const RegisteredPort = trace_mach.RegisteredPort;
 const deinitLocalPorts = trace_mach.deinitLocalPorts;
+const untrackReceiver = trace_mach.untrackReceiver;
 const deinitMachMemory = trace_mach.deinitMachMemory;
 const deliverPortNotifications = trace_mach.deliverPortNotifications;
 const readyParkedStop = trace_mach.readyParkedStop;
@@ -831,6 +832,8 @@ pub const TraceState = struct {
     registered_ports: [3]RegisteredPort = @splat(.none),
     special_ports: [mach.special_port_slots]?mach.Endpoint = @splat(null),
     port_memberships: std.ArrayList(struct { port: u32, set: u32 }) = .empty,
+    /// The threads of this task that wait for a Mach message. Only the task state has it.
+    mach_receivers: std.ArrayList(linux.pid_t) = .empty,
     timer_wait: ?MachReceive = null,
     mach_send_wait: ?MachSendWait = null,
     mach_send_deadline: ?u64 = null,
@@ -1914,6 +1917,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             RegisteredPort.release(state.registered_ports);
             deinitLocalPorts(state, allocator);
             state.port_memberships.deinit(allocator);
+            state.mach_receivers.deinit(allocator);
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
             if (state.guest_pages) |*pages| pages.deinit(allocator);
@@ -2143,8 +2147,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             deinitMachMemory(state, allocator);
             RegisteredPort.release(state.registered_ports);
             usb_host.releaseTask(stopped_pid);
+            if (state.timer_wait != null) untrackReceiver(task_state, stopped_pid);
             deinitLocalPorts(state, allocator);
             state.port_memberships.deinit(allocator);
+            state.mach_receivers.deinit(allocator);
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
             if (state.guest_pages) |*pages| pages.deinit(allocator);
@@ -2376,6 +2382,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (inherited.* == .memory) inherited.memory.name = 0;
             }
             child_state.port_memberships = .empty;
+            child_state.mach_receivers = .empty;
+            child_state.timer_wait = null;
             child_state.mach_mappings = .empty;
             errdefer MachMapping.deinit(&child_state.mach_mappings, allocator);
             for (task_state.mach_mappings.items) |mapping| {
@@ -2540,6 +2548,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 deinitMachMemory(state, allocator);
                 deinitLocalPorts(state, allocator);
                 state.port_memberships.deinit(allocator);
+                state.mach_receivers.deinit(allocator);
                 MachMapping.deinit(&state.mach_mappings, allocator);
                 if (state.guest_pages) |*pages| pages.deinit(allocator);
                 task_state.islands.deinit(allocator);
