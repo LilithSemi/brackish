@@ -15,6 +15,9 @@ const trace_guest_memory = @import("guest_memory.zig");
 const trace_foreign_task = @import("foreign_task.zig");
 const trace_mach = @import("mach.zig");
 const trace_pages = @import("pages.zig");
+const Area = @import("../mach_server/Area.zig");
+const TraceMemory = @import("../TraceMemory.zig");
+const syscall_gate = @import("../syscall_gate.zig");
 
 const resolveGuestPid = trace_events.resolveGuestPid;
 const readGuest = trace_guest_memory.readGuest;
@@ -74,6 +77,9 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
     const number = syscall_entry.number;
     const args = syscall_entry.args;
     const host_number = syscall_entry.host_number;
+    if (number == machNumber(Area.register_trap)) {
+        state.emulated_result = @intCast(registerArea(ctx, args[0]));
+    }
     if (number == machNumber(61)) {
         const option: u32 = @truncate(args[1]);
         switch (option) {
@@ -514,4 +520,22 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         }
     }
     return .proceed;
+}
+
+/// Give the calling thread a request area. The result is the id plus 1, or 0 when the thread has none.
+fn registerArea(ctx: *const SyscallContext, owner: usize) usize {
+    if (!arm or !syscall_gate.installed(ctx.stopped_pid)) return 0;
+    const id = ctx.mach_server.registerThread(ctx.stopped_pid) orelse return 0;
+    const wake = @intFromPtr(ctx.wake_words);
+    const fields: [5]u64 = .{ owner, id, TraceMemory.replyWord(wake, id), TraceMemory.doorbell(wake), TraceMemory.pending(wake, id) };
+    const zero: [8]u8 = @splat(0);
+    const address = Area.address(id);
+    if (!writeGuest(ctx.stopped_pid, address, &zero) or
+        !writeGuest(ctx.stopped_pid, address + Area.reply_offset, zero[0..4]) or
+        !writeGuest(ctx.stopped_pid, address + Area.header_offset, std.mem.sliceAsBytes(&fields)))
+    {
+        _ = ctx.mach_server.unregisterThread(ctx.stopped_pid);
+        return 0;
+    }
+    return @as(usize, id) + 1;
 }

@@ -7,7 +7,7 @@ const darwin_signal = @import("darwin_signal");
 const darwin_stat = @import("darwin_stat");
 const linux = @import("std").os.linux;
 
-export const brackish_shim_version: u32 = 6;
+export const brackish_shim_version: u32 = 7;
 
 const commpage_end: usize = 0x0000000fffffc000;
 const int_max: usize = 0x7fffffff;
@@ -33,7 +33,8 @@ fn linuxCall(number: usize, a: usize, b: usize, c: usize, d: usize) isize {
 
 fn linuxCall5(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize) isize {
     var second: usize = undefined;
-    return asm volatile ("blr %[gate]"
+    // The gate call changes x30. A function without other calls does not save it, so keep it in x17.
+    return asm volatile ("mov x17, x30\n blr %[gate]\n mov x30, x17"
         : [ret] "={x0}" (-> isize),
           [second] "={x1}" (second),
         : [gate] "r" (gate.gate_base),
@@ -43,7 +44,7 @@ fn linuxCall5(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize) i
           [c] "{x2}" (c),
           [d] "{x3}" (d),
           [e] "{x4}" (e),
-        : .{ .x30 = true, .memory = true });
+        : .{ .x17 = true, .memory = true });
 }
 
 fn darwinResult(result: isize) isize {
@@ -397,4 +398,186 @@ export fn clock_get_time(clock: u32, out: *MachTimespec) c_int {
         }
     }
     return clockTimeMessage(clock, out);
+}
+
+const area_layout = gate.Area;
+
+fn tsdBase() usize {
+    return asm volatile ("mrs %[base], tpidr_el0"
+        : [base] "=r" (-> usize),
+    );
+}
+
+/// A Mach trap. The kernel may change x1 on return.
+fn machTrap4(number: u32, a: usize, b: usize, c: usize, d: usize) usize {
+    var second: usize = undefined;
+    return asm volatile ("svc #0x80"
+        : [ret] "={x0}" (-> usize),
+          [second] "={x1}" (second),
+        : [number] "{x16}" (0 -% @as(usize, number)),
+          [a] "{x0}" (a),
+          [b] "{x1}" (b),
+          [c] "{x2}" (c),
+          [d] "{x3}" (d),
+        : .{ .memory = true, .nzcv = true });
+}
+
+fn machTrap(number: u32, a: usize) usize {
+    return machTrap4(number, a, 0, 0, 0);
+}
+
+/// The request area of the calling thread. A thread registers on its first call.
+fn ownArea() ?*volatile area_layout.Area {
+    if (!gateReady()) return null;
+    const tsd = tsdBase();
+    if (tsd == 0) return null;
+    const slot: *volatile u64 = @ptrFromInt(tsd + area_layout.tsd_slot * @sizeOf(u64));
+    const value = slot.*;
+    if (value == area_layout.no_area) return null;
+    if (value != 0 and value <= area_layout.count) {
+        const found: *volatile area_layout.Area = @ptrFromInt(area_layout.address(value - 1));
+        if (found.owner == tsd) return found;
+    }
+    const id = machTrap(area_layout.register_trap, tsd);
+    if (id == 0 or id > area_layout.count) {
+        slot.* = area_layout.no_area;
+        return null;
+    }
+    slot.* = id;
+    return @ptrFromInt(area_layout.address(id - 1));
+}
+
+const futex_wait_shared: usize = 0;
+const futex_wake_shared: usize = 1;
+
+/// Post a Mach call to the server and wait for its reply. Null means use the trap.
+fn serverCall(number: u32, args: [6]usize) ?i64 {
+    const area = ownArea() orelse return null;
+    // A signal handler that runs during a call uses the trap.
+    if (area.busy != 0) return null;
+    area.busy = 1;
+    defer area.busy = 0;
+    area.call = .port_trap;
+    area.number = number;
+    for (args, 0..) |value, index| area.args[index] = value;
+    const sequence = area.request +% 1;
+    @atomicStore(u32, @volatileCast(&area.request), sequence, .release);
+    const bit = @as(u64, 1) << @intCast(area.id % 64);
+    _ = @atomicRmw(u64, @as(*u64, @ptrFromInt(area.pending)), .Or, bit, .release);
+    _ = @atomicRmw(u32, @as(*u32, @ptrFromInt(area.doorbell)), .Add, 1, .release);
+    _ = linuxCall(98, area.doorbell, futex_wake_shared, 1, 0);
+    const reply_word: *u32 = @ptrFromInt(area.reply_word);
+    while (@atomicLoad(u32, @volatileCast(&area.reply), .acquire) != sequence) {
+        const seen = @atomicLoad(u32, reply_word, .acquire);
+        if (@atomicLoad(u32, @volatileCast(&area.reply), .acquire) == sequence) break;
+        _ = linuxCall(98, area.reply_word, futex_wait_shared, seen, 0);
+    }
+    if (area.status != .answered) return null;
+    return area.result;
+}
+
+const send_invalid_dest: c_int = 0x10000003;
+const port_subsystem = 3200;
+
+fn trapResult(value: usize) c_int {
+    return @truncate(@as(isize, @bitCast(value)));
+}
+
+/// The MIG user stub of one mach_port routine. `words` is the request body after the NDR record.
+/// The reply has an optional out word.
+fn portMessage(routine: u32, task: u32, words: []const u32, out: ?*u32) c_int {
+    var message: [24]u32 align(8) = @splat(0);
+    const port = mig_get_reply_port();
+    const request_size: u32 = @intCast(32 + words.len * 4);
+    message[0] = 19 | (21 << 8);
+    message[1] = request_size;
+    message[2] = task;
+    message[3] = port;
+    message[5] = port_subsystem + routine;
+    message[7] = 1;
+    for (words, 0..) |value, index| message[8 + index] = value;
+    const status = mach_msg(&message, mach_send_msg | mach_rcv_msg, request_size, @sizeOf(@TypeOf(message)), port, 0, 0);
+    if (status != 0) {
+        for (send_invalid_errors) |invalid| {
+            if (status == invalid) {
+                mig_put_reply_port(port);
+                return status;
+            }
+        }
+        mig_dealloc_reply_port(port);
+        return status;
+    }
+    const error_size = 36;
+    const reply_size: u32 = if (out != null) 40 else 36;
+    const code: c_int = @bitCast(message[8]);
+    if (message[5] != port_subsystem + routine + 100) {
+        mach_msg_destroy(&message);
+        return if (message[5] == mach_notify_send_once) mig_server_died else mig_reply_mismatch;
+    }
+    if (message[0] & mach_msg_complex != 0 or (message[1] != reply_size and (message[1] != error_size or code == 0))) {
+        mach_msg_destroy(&message);
+        return mig_type_error;
+    }
+    if (code != 0) return code;
+    if (out) |name| name.* = message[9];
+    return 0;
+}
+
+export fn mach_port_allocate(task: u32, right: u32, name: *u32) c_int {
+    if (serverCall(16, .{ task, right, @intFromPtr(name), 0, 0, 0 })) |result| return @truncate(result);
+    const result = trapResult(machTrap4(16, task, right, @intFromPtr(name), 0));
+    if (result == send_invalid_dest) return portMessage(4, task, &.{right}, name);
+    return result;
+}
+
+export fn mach_port_deallocate(task: u32, name: u32) c_int {
+    if (serverCall(18, .{ task, name, 0, 0, 0, 0 })) |result| return @truncate(result);
+    const result = trapResult(machTrap4(18, task, name, 0, 0));
+    if (result == send_invalid_dest) return portMessage(6, task, &.{name}, null);
+    return result;
+}
+
+export fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: c_int) c_int {
+    if (serverCall(19, .{ task, name, right, @as(u32, @bitCast(delta)), 0, 0 })) |result| return @truncate(result);
+    const result = trapResult(machTrap4(19, task, name, right, @bitCast(@as(isize, delta))));
+    if (result == send_invalid_dest) return portMessage(8, task, &.{ name, right, @bitCast(delta) }, null);
+    return result;
+}
+
+export fn mach_port_move_member(task: u32, member: u32, after: u32) c_int {
+    if (serverCall(20, .{ task, member, after, 0, 0, 0 })) |result| return @truncate(result);
+    const result = trapResult(machTrap4(20, task, member, after, 0));
+    if (result == send_invalid_dest) return portMessage(12, task, &.{ member, after }, null);
+    return result;
+}
+
+export fn mach_port_insert_member(task: u32, name: u32, set: u32) c_int {
+    if (serverCall(22, .{ task, name, set, 0, 0, 0 })) |result| return @truncate(result);
+    const result = trapResult(machTrap4(22, task, name, set, 0));
+    if (result == send_invalid_dest) return portMessage(26, task, &.{ name, set }, null);
+    return result;
+}
+
+export fn mach_port_extract_member(task: u32, name: u32, set: u32) c_int {
+    if (serverCall(23, .{ task, name, set, 0, 0, 0 })) |result| return @truncate(result);
+    const result = trapResult(machTrap4(23, task, name, set, 0));
+    if (result == send_invalid_dest) return portMessage(27, task, &.{ name, set }, null);
+    return result;
+}
+
+export fn mach_port_construct(task: u32, options: *const [6]u32, context: u64, name: *u32) c_int {
+    if (serverCall(24, .{ task, @intFromPtr(options), context, @intFromPtr(name), 0, 0 })) |result| return @truncate(result);
+    const result = trapResult(machTrap4(24, task, @intFromPtr(options), context, @intFromPtr(name)));
+    if (result == send_invalid_dest) {
+        const body: [8]u32 = options.* ++ .{ @as(u32, @truncate(context)), @as(u32, @truncate(context >> 32)) };
+        return portMessage(31, task, &body, name);
+    }
+    return result;
+}
+
+export fn mach_port_destruct(task: u32, name: u32, delta: c_int, guard: u64) c_int {
+    if (serverCall(25, .{ task, name, @as(u32, @bitCast(delta)), guard, 0, 0 })) |result| return @truncate(result);
+    const result = trapResult(machTrap4(25, task, name, @bitCast(@as(isize, delta)), guard));
+    if (result == send_invalid_dest) return portMessage(32, task, &.{ name, @bitCast(delta), @as(u32, @truncate(guard)), @as(u32, @truncate(guard >> 32)) }, null);
+    return result;
 }

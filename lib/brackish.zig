@@ -36,6 +36,7 @@ test {
     _ = @import("brackish/cpu.zig");
     _ = @import("brackish/trace.zig");
     _ = @import("brackish/trace/events.zig");
+    _ = @import("brackish/trace/mach_rpc.zig");
     _ = @import("brackish/trace/exception_message.zig");
     _ = @import("brackish/trace/bootstrap_session.zig");
     _ = @import("brackish/trace/gpu.zig");

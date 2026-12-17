@@ -8,7 +8,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const guest_memory = @import("trace/guest_memory.zig");
 const commpage = @import("commpage.zig");
-const Area = @import("mach_server/Area.zig");
+pub const Area = @import("mach_server/Area.zig");
 
 /// Read and execute page that holds `svc #0` and `ret`.
 pub const gate_base: usize = 0x0000000ffff00000;

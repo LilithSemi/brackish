@@ -74,6 +74,7 @@ let
     "hello_volume_space"
     "hello_fastpath"
     "hello_fastpath2"
+    "hello_mach_rpc"
     "hello_limits"
     "hello_volumes"
     "hello_nullfs"

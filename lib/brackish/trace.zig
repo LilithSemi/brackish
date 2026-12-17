@@ -22,6 +22,7 @@ const mdnsd_socket = "var/run/mDNSResponder";
 const SecretService = @import("SecretService.zig");
 const TaskSpace = @import("mach_server/TaskSpace.zig");
 const MachServer = @import("mach_server/MachServer.zig");
+const MachArea = @import("mach_server/Area.zig");
 const darwin_errno = @import("darwin_errno.zig");
 pub const host_keychain_endpoint: mach.Endpoint = .{ .task = 0, .name = 1 };
 // x86_64 machine-dependent call 3, thread_fast_set_cthread_self64.
@@ -52,6 +53,7 @@ const trace_gpu = @import("trace/gpu.zig");
 const trace_usb = @import("trace/usb.zig");
 const trace_guest_memory = @import("trace/guest_memory.zig");
 const trace_mach_traps = @import("trace/mach_traps.zig");
+const mach_rpc = @import("trace/mach_rpc.zig");
 const trace_mach = @import("trace/mach.zig");
 const trace_foreign_task = @import("trace/foreign_task.zig");
 const trace_pages = @import("trace/pages.zig");
@@ -314,6 +316,12 @@ pub fn setArguments(regs: *Registers, args: [6]usize) void {
 
 pub fn syscallArguments(regs: Registers) [6]usize {
     return if (arm) regs.x[0..6].* else .{ regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9 };
+}
+
+/// Forget the guest thread that used this area, so a stale thread pointer cannot match it.
+fn clearAreaOwner(pid: linux.pid_t, id: usize) void {
+    const zero: [8]u8 = @splat(0);
+    _ = writeGuest(pid, MachArea.address(id) + MachArea.header_offset, &zero);
 }
 
 pub fn machNumber(comptime ordinal: usize) usize {
@@ -1704,6 +1712,7 @@ pub const SyscallContext = struct {
     kernel_identity: *GuestKernelIdentity,
     wake_words: *[scratch_slots]u32,
     mach_wake_words: *[scratch_slots]u32,
+    mach_server: *MachServer,
     cond_wake_words: *[scratch_slots]u32,
     workloop_wake_words: *[scratch_slots]u32,
     scratch_address: usize,
@@ -2020,6 +2029,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     defer if (desktop_job) |desktop| desktop.deinit();
     var polled_at: u64 = 0;
     var powering_off = false;
+    var rpc: mach_rpc.Context = .{ .server = &mach_server, .processes = &processes, .mach_words = mach_wake_words, .wake = wake_mapping };
+    const rpc_thread = try std.Thread.spawn(.{}, mach_rpc.run, .{&rpc});
+    defer {
+        mach_rpc.stop(&rpc);
+        rpc_thread.join();
+    }
     trace_events: while (true) {
         // Server threads change the Mach state between stops.
         mach_server.lock();
@@ -2149,6 +2164,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (task_state.mach_space) |space| space.untrackReceiver(stopped_pid);
             }
             mach_server.removeTask(stopped_pid);
+            if (mach_server.unregisterThread(stopped_pid)) |id| {
+                if (state.thread_group) |group| clearAreaOwner(group, id);
+            }
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
             if (state.guest_pages) |*pages| pages.deinit(allocator);
@@ -2347,6 +2365,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.backing_map = null;
             child_state.memory_call = null;
             child_state.mach_space = try mach_server.forkTask(parent, @intCast(new_pid));
+            if (mach_server.areaOf(stopped_pid)) |id| clearAreaOwner(@intCast(new_pid), id);
             child_state.task_category = 0;
             next_task_generation = std.math.add(u32, next_task_generation, 1) catch return error.GuestTaskPortExhausted;
             child_state.task_generation = next_task_generation;
@@ -2917,6 +2936,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             .kernel_identity = &kernel_identity,
             .wake_words = wake_words,
             .mach_wake_words = mach_wake_words,
+            .mach_server = &mach_server,
             .cond_wake_words = cond_wake_words,
             .workloop_wake_words = workloop_wake_words,
             .scratch_address = scratch_address,
