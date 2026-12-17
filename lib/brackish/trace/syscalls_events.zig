@@ -267,7 +267,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             for (batch, 0..) |submitted, index| {
                 var event = submitted;
                 event.flags &= ~@as(u16, 0x40);
-                const port = task_state.local_ports.getPtr(std.math.cast(u32, event.ident) orelse 0);
+                const port = task_state.mach_space.local_ports.getPtr(std.math.cast(u32, event.ident) orelse 0);
                 const waits_for_owner = event.filter == -17 and event.fflags == 4;
                 const result = if (waits_for_owner and (event.ident != state.thread_port_name or index + 1 != batch.len or submitted.flags & 0x40 != 0))
                     syscallError(.INVAL)
@@ -311,7 +311,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     break :workloop_call;
                 }
                 state.emulated_result = drainWorkloop(stopped_pid, state.thread_group orelse stopped_pid, state.thread_port_name, task_state, args, available);
-                if (task_state.notification_queue_full) deliverQueueNotifications(processes, mach_wake_words);
+                if (task_state.mach_space.notification_queue_full) deliverQueueNotifications(processes, mach_wake_words);
                 break :workloop_call;
             }
             const event = added orelse break :workloop_call;
@@ -359,7 +359,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                     const result = switch (change.filter) {
                         -1, -2 => task_state.workqueue.changeDescriptor(allocator, state.thread_group orelse stopped_pid, stopped_pid, root_fd, null, change),
                         -5 => task_state.workqueue.changeWorkloop(allocator, stopped_pid, session, null, 0, change, null, trace_events.resolveProcessEventTarget(processes, task_state, change.ident)),
-                        -8 => task_state.workqueue.changeMach(allocator, change, task_state.local_ports.getPtr(ident)),
+                        -8 => task_state.workqueue.changeMach(allocator, change, task_state.mach_space.local_ports.getPtr(ident)),
                         else => unreachable,
                     };
                     state.emulated_result = finishWorkqueueChange(stopped_pid, args, flags, submitted, result);

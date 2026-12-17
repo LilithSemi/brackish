@@ -770,7 +770,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             state.darwin_errno_override = 103; // ENOPOLICY
         },
         bsdNumber(334), bsdNumber(423) => {
-            const semaphore = task_state.local_ports.get(@truncate(args[0]));
+            const semaphore = task_state.mach_space.local_ports.get(@truncate(args[0]));
             if (semaphore != null and semaphore.?.semaphore_count != null and args[1] == 0 and args[2] == 1 and args[3] == 1 and
                 args[4] <= std.math.maxInt(i64) and args[5] < std.time.ns_per_s)
             {
@@ -1016,7 +1016,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                 }
                 for (batch) |change| {
                     const port = if (change.filter == -8)
-                        task_state.local_ports.getPtr(std.math.cast(u32, change.ident) orelse 0)
+                        task_state.mach_space.local_ports.getPtr(std.math.cast(u32, change.ident) orelse 0)
                     else
                         null;
                     const result = if (change.filter == -1 or change.filter == -2)

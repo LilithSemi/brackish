@@ -20,6 +20,7 @@ const mdnsd_service = "com.apple.mDNSResponder";
 /// mdnsd has no Mach service. It is ready when its socket exists.
 const mdnsd_socket = "var/run/mDNSResponder";
 const SecretService = @import("SecretService.zig");
+const TaskSpace = @import("mach_server/TaskSpace.zig");
 const darwin_errno = @import("darwin_errno.zig");
 pub const host_keychain_endpoint: mach.Endpoint = .{ .task = 0, .name = 1 };
 // x86_64 machine-dependent call 3, thread_fast_set_cthread_self64.
@@ -94,14 +95,10 @@ const MachExceptionHandler = trace_mach.MachExceptionHandler;
 const MachExceptionWait = trace_mach.MachExceptionWait;
 const raiseMachException = trace_mach.raiseMachException;
 const RegisteredPort = trace_mach.RegisteredPort;
-const deinitLocalPorts = trace_mach.deinitLocalPorts;
-const untrackReceiver = trace_mach.untrackReceiver;
 const deinitMachMemory = trace_mach.deinitMachMemory;
 const deliverPortNotifications = trace_mach.deliverPortNotifications;
 const readyParkedStop = trace_mach.readyParkedStop;
 const removeBootstrapServices = trace_mach.removeBootstrapServices;
-const removeLocalPort = trace_mach.removeLocalPort;
-const removePortMemberships = trace_mach.removePortMemberships;
 const WorkingDirectory = trace_paths.WorkingDirectory;
 const readGuestPath = trace_paths.readGuestPath;
 const DesktopJob = trace_processes.DesktopJob;
@@ -805,7 +802,8 @@ pub const TraceState = struct {
     mach_out_of_line: ?enum { processor_info, processor_ports, task_threads, iokit_property, port_set_members } = null,
     mach_port_set_members: ?[]u32 = null,
     memory_entries: std.ArrayList(MachMemoryEntry) = .empty,
-    local_ports: std.AutoHashMapUnmanaged(u32, mach.LocalPort) = .empty,
+    /// The Mach port space. Only the task state uses it.
+    mach_space: TaskSpace = .{},
     exception_port_metadata: [mach.exception_type_count]mach.ExceptionPortMetadata = @splat(.{}),
     /// The task exception handlers. Only the task state has them.
     exception_handlers: [mach.exception_type_count]?MachExceptionHandler = @splat(null),
@@ -816,11 +814,6 @@ pub const TraceState = struct {
     /// The IDs of a task that runs as another user than the tracer. Only the
     /// task state has them. Null means the tracer's IDs.
     guest_credentials: ?GuestCredentials = null,
-    clock_port: ?u32 = null,
-    /// The commpage clock port slot holds a name that the task does not own.
-    clock_slot_stale: bool = false,
-    host_port_refs: u16 = 0,
-    task_port_refs: u16 = 1,
     task_generation: u32 = 0,
     namespace_pid: ?linux.pid_t = null,
     guest_init: bool = false,
@@ -833,9 +826,6 @@ pub const TraceState = struct {
     launchd_root_bootstrap: ?mach.Endpoint = null,
     registered_ports: [3]RegisteredPort = @splat(.none),
     special_ports: [mach.special_port_slots]?mach.Endpoint = @splat(null),
-    port_memberships: std.ArrayList(struct { port: u32, set: u32 }) = .empty,
-    /// The threads of this task that wait for a Mach message. Only the task state has it.
-    mach_receivers: std.ArrayList(linux.pid_t) = .empty,
     timer_wait: ?MachReceive = null,
     mach_send_wait: ?MachSendWait = null,
     mach_send_deadline: ?u64 = null,
@@ -844,12 +834,7 @@ pub const TraceState = struct {
         length: usize,
         cleanup_result: ?isize = null,
     } = null,
-    has_port_notification_watch: bool = false,
-    has_send_possible_armed: bool = false,
-    notice_waiting: bool = false,
-    notification_queue_full: bool = false,
     mach_deadline_wait: bool = false,
-    next_local_port: u32 = mach.local_port_base,
     mach_mappings: std.ArrayList(MachMapping) = .empty,
     removed_mapping: ?struct { start: usize, end: usize, mmap: bool = false } = null,
     next_memory_port: u32 = mach.memory_port_base,
@@ -1917,9 +1902,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             state.event_sources.deinit(allocator);
             deinitMachMemory(state, allocator);
             RegisteredPort.release(state.registered_ports);
-            deinitLocalPorts(state, allocator);
-            state.port_memberships.deinit(allocator);
-            state.mach_receivers.deinit(allocator);
+            state.mach_space.deinit(allocator);
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
             if (state.guest_pages) |*pages| pages.deinit(allocator);
@@ -2132,7 +2115,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 break;
             }
             if (state.loader_exec) |phase| if (phase == .waiting) phase.waiting.deinit();
-            var ports = state.local_ports.iterator();
+            var ports = state.mach_space.local_ports.iterator();
             while (ports.next()) |entry| {
                 if (entry.value_ptr.semaphore_count != null)
                     _ = wakeSemaphoreWaiters(&processes, wake_words, .{ .task = stopped_pid, .name = entry.key_ptr.* }, 37, true, false);
@@ -2149,10 +2132,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             deinitMachMemory(state, allocator);
             RegisteredPort.release(state.registered_ports);
             usb_host.releaseTask(stopped_pid);
-            if (state.timer_wait != null) untrackReceiver(task_state, stopped_pid);
-            deinitLocalPorts(state, allocator);
-            state.port_memberships.deinit(allocator);
-            state.mach_receivers.deinit(allocator);
+            if (state.timer_wait != null) task_state.mach_space.untrackReceiver(stopped_pid);
+            state.mach_space.deinit(allocator);
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
             if (state.guest_pages) |*pages| pages.deinit(allocator);
@@ -2211,7 +2192,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             state.workqueue_retiring = true;
             state.bound_workloop = null;
             if (task_state != state and state.thread_port_refs != 0) {
-                try task_state.local_ports.put(allocator, state.thread_port_name, .{
+                try task_state.mach_space.local_ports.put(allocator, state.thread_port_name, .{
                     .kind = .dead,
                     .refs = state.thread_port_refs,
                 });
@@ -2350,15 +2331,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.next_memory_port = mach.memory_port_base;
             child_state.backing_map = null;
             child_state.memory_call = null;
-            child_state.local_ports = .empty;
-            child_state.has_port_notification_watch = false;
-            child_state.has_send_possible_armed = false;
-            child_state.notice_waiting = false;
-            child_state.notification_queue_full = false;
-            child_state.clock_port = null;
-            child_state.clock_slot_stale = task_state.clock_port != null or task_state.clock_slot_stale;
-            child_state.host_port_refs = 0;
-            child_state.task_port_refs = 1;
+            child_state.mach_space = TaskSpace.forkChild(&task_state.mach_space);
             child_state.task_category = 0;
             next_task_generation = std.math.add(u32, next_task_generation, 1) catch return error.GuestTaskPortExhausted;
             child_state.task_generation = next_task_generation;
@@ -2384,8 +2357,6 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 inherited.* = try port.duplicate();
                 if (inherited.* == .memory) inherited.memory.name = 0;
             }
-            child_state.port_memberships = .empty;
-            child_state.mach_receivers = .empty;
             child_state.timer_wait = null;
             child_state.mach_mappings = .empty;
             errdefer MachMapping.deinit(&child_state.mach_mappings, allocator);
@@ -2549,9 +2520,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 for (state.event_sources.items) |source| source.deinit();
                 state.event_sources.deinit(allocator);
                 deinitMachMemory(state, allocator);
-                deinitLocalPorts(state, allocator);
-                state.port_memberships.deinit(allocator);
-                state.mach_receivers.deinit(allocator);
+                state.mach_space.afterExec(allocator);
                 MachMapping.deinit(&state.mach_mappings, allocator);
                 if (state.guest_pages) |*pages| pages.deinit(allocator);
                 task_state.islands.deinit(allocator);
@@ -2572,7 +2541,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     .guest_sandbox = state.guest_sandbox,
                     .descriptor_listener = state.descriptor_listener,
                     .scratch_slot = state.scratch_slot,
-                    .next_local_port = state.next_local_port,
+                    .mach_space = state.mach_space,
                     .bootstrap_port = state.bootstrap_port,
                     .special_ports = state.special_ports,
                     .exception_port_metadata = state.exception_port_metadata,
@@ -3269,7 +3238,7 @@ fn wakeSemaphoreWaiter(waiter: *SemaphoreWait, words: *[scratch_slots]u32, resul
 
 pub fn semaphoreOwner(processes: *TraceProcesses, endpoint: mach.Endpoint) ?*mach.LocalPort {
     const owner = processes.getPtr(endpoint.task) orelse return null;
-    const port = owner.local_ports.getPtr(endpoint.name) orelse return null;
+    const port = owner.mach_space.local_ports.getPtr(endpoint.name) orelse return null;
     return if (port.semaphore_count != null) port else null;
 }
 
@@ -3331,9 +3300,9 @@ pub fn rewindForHostCall(regs: *Registers, number: linux.SYS, args: [6]usize) vo
 }
 
 fn startForkChild(pid: linux.pid_t, state: *TraceState) !void {
-    if (state.clock_slot_stale) {
+    if (state.mach_space.clock_slot_stale) {
         syscall_gate.publishClockPort(pid, 0);
-        state.clock_slot_stale = false;
+        state.mach_space.clock_slot_stale = false;
     }
     var regs: Registers = undefined;
     try readRegisters(pid, &regs);
@@ -4007,12 +3976,12 @@ pub fn updateMachTimer(port: *mach.LocalPort, now: u64) void {
 
 pub fn guestMachTimer(pid: linux.pid_t, number: usize, args: [6]usize, task: *TraceState) isize {
     const name: u32 = @truncate(args[0]);
-    const port = task.local_ports.getPtr(name) orelse return 15; // KERN_INVALID_NAME
+    const port = task.mach_space.local_ports.getPtr(name) orelse return 15; // KERN_INVALID_NAME
     if (!port.timer) return 17; // KERN_INVALID_RIGHT
     updateMachTimer(port, monotonicTicks());
     if (number == machNumber(92)) {
-        removePortMemberships(task, name);
-        removeLocalPort(task, name);
+        task.mach_space.removeMemberships(name);
+        task.mach_space.removePort(name);
     } else if (number == machNumber(94)) {
         // Deadlines are kept as CLOCK_MONOTONIC nanoseconds and given back as Mach time.
         const deadline = if (port.deadline) |wake| commpage.monotonicToMach(wake) else 0;

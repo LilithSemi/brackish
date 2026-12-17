@@ -16,7 +16,6 @@ const trace_processes = @import("processes.zig");
 const readGuest = trace_guest_memory.readGuest;
 const writeGuest = trace_guest_memory.writeGuest;
 const allocateLocalPort = trace_mach.allocateLocalPort;
-const removeLocalPort = trace_mach.removeLocalPort;
 const wakeMachReceivers = trace_mach.wakeMachReceivers;
 const GuestSandbox = trace_processes.GuestSandbox;
 const TraceProcesses = trace.TraceProcesses;
@@ -916,7 +915,7 @@ fn status(context: Context, code: u32) isize {
 }
 
 fn servicePort(context: Context, kind: @FieldType(mach.LocalPort, "kind"), key: u16, interface: u8) ?u32 {
-    var entries = context.task.local_ports.iterator();
+    var entries = context.task.mach_space.local_ports.iterator();
     while (entries.next()) |entry| {
         const port = entry.value_ptr;
         if (port.kind == kind and port.usb_key == key and port.usb_interface == interface) {
@@ -939,7 +938,7 @@ fn replyPort(context: Context, name: u32) isize {
 /// Answers the IOKit registry requests that name a USB service or a USB connection. Returns null for other requests.
 pub fn handle(context: Context) ?isize {
     const host = context.host;
-    const port = context.task.local_ports.get(context.destination) orelse return null;
+    const port = context.task.mach_space.local_ports.get(context.destination) orelse return null;
     switch (port.kind) {
         .iokit_main => switch (context.id) {
             get_matching_services_id, get_matching_service_id => return matchingRequest(context),
@@ -992,7 +991,7 @@ fn notificationRequest(context: Context) ?isize {
     if (count > 8 or bytes.len != cursor + 4 + @as(usize, count) * 8) return null;
     const match = Usb.Matching.parse(matching_text) orelse return null;
     const wake = std.mem.readInt(u32, bytes[28..32], .little);
-    const entry = context.task.local_ports.get(wake) orelse return null;
+    const entry = context.task.mach_space.local_ports.get(wake) orelse return null;
     if (entry.kind != .receive) return null;
     const kind: u32 = if (std.mem.eql(u8, kind_text, "IOServiceTerminate"))
         102
@@ -1198,7 +1197,7 @@ fn openRequest(context: Context, port: mach.LocalPort) isize {
     const bytes = mach.iokitOpenReply(name, &reply);
     if (!writeGuest(context.pid, context.address, bytes)) {
         host.closeConnection(index);
-        removeLocalPort(context.task, name);
+        context.task.mach_space.removePort(name);
         return mach.invalid_data;
     }
     return 0;
@@ -1247,7 +1246,7 @@ fn connectionRequest(context: Context, port: mach.LocalPort) isize {
     if (context.id == service_close_id) {
         if (context.sent != 24) return mach.invalid_data;
         if (port.usb_slot != 0) host.closeConnection(port.usb_slot - 1);
-        removeLocalPort(context.task, context.destination);
+        context.task.mach_space.removePort(context.destination);
         return status(context, 0);
     }
     const asynchronous = context.id == connect_async_method_id;
@@ -1678,7 +1677,7 @@ fn pipeTransfer(call: *Call, read: bool) u32 {
 // Completions and hotplug
 
 fn queueMessage(task: *TraceState, name: u32, id: u32, payload: []const u8, remote_name: u32, processes: *TraceProcesses, words: *[scratch_slots]u32) bool {
-    const port = task.local_ports.getPtr(name) orelse return false;
+    const port = task.mach_space.local_ports.getPtr(name) orelse return false;
     if (port.kind != .receive or port.message_count >= mach.port_queue_limit_kernel) return false;
     const owned = std.heap.page_allocator.dupe(u8, payload) catch return false;
     port.reserveMessage(std.heap.page_allocator) catch {

@@ -1037,7 +1037,7 @@ pub fn changeEventSource(pid: linux.pid_t, process: linux.pid_t, root: linux.fd_
         return syscallError(.INVAL);
     if (mach_event) {
         const name = std.math.cast(u32, change.ident) orelse return syscallError(.INVAL);
-        const port = task.local_ports.getPtr(name) orelse return syscallError(.NOENT);
+        const port = task.mach_space.local_ports.getPtr(name) orelse return syscallError(.NOENT);
         if ((port.kind != .receive and port.kind != .set) or change.fflags & ~@as(u32, 0x0f00000e) != 0 or
             (change.fflags & 2 != 0 and (mach.Trail.requested(change.fflags) == null or mach_buffer[0] == 0 or
                 mach_buffer[1] == 0 or mach_buffer[1] > std.math.maxInt(u32))))
@@ -1616,7 +1616,7 @@ fn takeWorkqueueMachEvent(pid: linux.pid_t, task: *TraceState, event_address: us
     for (task.workqueue.mach_events.items) |*slot| {
         const source = if (slot.*) |*entry| entry else continue;
         if (!source.enabled) continue;
-        if (!task.local_ports.contains(@intCast(source.event.ident))) {
+        if (!task.mach_space.local_ports.contains(@intCast(source.event.ident))) {
             slot.* = null;
             continue;
         }
@@ -1770,7 +1770,7 @@ pub fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch
         if (ready == null) {
             ready = takeWorkqueueMachEvent(pid, group, worker.workqueue_worker.?.args[4]);
             if (ready) |event| {
-                if (event.fflags == mach.receive_too_large or group.notification_queue_full)
+                if (event.fflags == mach.receive_too_large or group.mach_space.notification_queue_full)
                     deliverReceiveNotifications(processes, mach_words, event.fflags == mach.receive_too_large);
             }
         }
@@ -1799,13 +1799,13 @@ pub fn serviceWorkqueueSources(processes: *TraceProcesses, mach_words: *[scratch
                 break;
             }
             const name: u32 = @intCast(source.event.ident);
-            if (!group.local_ports.contains(name)) {
+            if (!group.mach_space.local_ports.contains(name)) {
                 slot.* = null;
                 continue;
             }
             if (source.event.fflags != 0) {
                 const event = receiveWorkqueueMachEvent(pid, group, worker.workqueue_worker.?.args[4], source.event) orelse continue;
-                if (event.fflags == mach.receive_too_large or group.notification_queue_full)
+                if (event.fflags == mach.receive_too_large or group.mach_space.notification_queue_full)
                     deliverReceiveNotifications(processes, mach_words, event.fflags == mach.receive_too_large);
                 if (event.flags & 0x80 != 0) source.enabled = false;
                 workloop_id = source.id;

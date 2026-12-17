@@ -22,7 +22,6 @@ const MachMapping = trace_mach.MachMapping;
 const allocateLocalPort = trace_mach.allocateLocalPort;
 const copyMachMemoryRight = trace_mach.copyMachMemoryRight;
 const dropMachMemoryRight = trace_mach.dropMachMemoryRight;
-const removeLocalPort = trace_mach.removeLocalPort;
 const GuestSandbox = trace_processes.GuestSandbox;
 const Registers = trace.Registers;
 const TraceProcesses = trace.TraceProcesses;
@@ -173,7 +172,7 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
     })) |result| return result;
     const no_device = 0xe00002c0;
     const not_found = 0xe00002f0;
-    const port = task.local_ports.get(destination);
+    const port = task.mach_space.local_ports.get(destination);
     const kind = if (port) |entry| entry.kind else null;
     var reply: [96]u8 = undefined;
     var iterator_entry: @FieldType(mach.LocalPort, "iokit_iterator_entry") = null;
@@ -227,7 +226,7 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
             const bytes = mach.vmReply(id, null, null, if (id == 2802) no_device else 0, &reply);
             if (bytes.len > capacity) return mach.receive_too_large;
             if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
-            if (id == 2803) task.local_ports.getPtr(destination).?.iokit_iterator_index = 0;
+            if (id == 2803) task.mach_space.local_ports.getPtr(destination).?.iokit_iterator_index = 0;
             return 0;
         } else return null,
         2804, 2868, 2873, 2884 => if (kind == .iokit_main) .iokit_iterator else return null,
@@ -502,7 +501,7 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
             const bytes = mach.vmReply(id, null, null, 0, &reply);
             if (bytes.len > capacity) return mach.receive_too_large;
             if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
-            if (kind != .framebuffer_connection) removeLocalPort(task, destination);
+            if (kind != .framebuffer_connection) task.mach_space.removePort(destination);
             return 0;
         } else return null,
         else => return null,
@@ -515,7 +514,7 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
             !validIOKitMatchingNotification(message[0..sent], id == 2884))
             return mach.invalid_data;
         const wake_port = std.mem.readInt(u32, message[28..32], .little);
-        const wake_entry = task.local_ports.get(wake_port) orelse return mach.invalid_data;
+        const wake_entry = task.mach_space.local_ports.get(wake_port) orelse return mach.invalid_data;
         if (wake_entry.kind != .receive) return mach.invalid_data;
     } else if (id == 2804 or id == 2873) {
         var matching_request: [mach.iokit_matching_request_max]u8 = undefined;
@@ -576,13 +575,13 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
     }
     if (capacity < @as(usize, if (id == 2862) 60 else 48)) return mach.receive_too_large;
     if (new_kind == .framebuffer_service or new_kind == .gpu_service or new_kind == .gpu_device) {
-        var entries = task.local_ports.iterator();
+        var entries = task.mach_space.local_ports.iterator();
         while (entries.next()) |entry| {
             if (entry.value_ptr.kind != new_kind or entry.value_ptr.iokit_gpu_minor != gpu_minor) continue;
             const bytes = mach.portReply(id, entry.key_ptr.*, &reply);
             if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
             entry.value_ptr.refs +|= 1;
-            if (id == 2802) task.local_ports.getPtr(destination).?.iokit_iterator_index += 1;
+            if (id == 2802) task.mach_space.local_ports.getPtr(destination).?.iokit_iterator_index += 1;
             return 0;
         }
     }
@@ -595,10 +594,10 @@ pub fn ioKitRegistry(pid: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, 
     }, task) orelse return mach.invalid_data;
     const bytes = if (id == 2862) mach.iokitOpenReply(name, &reply) else mach.portReply(id, name, &reply);
     if (!writeGuest(pid, address, bytes)) {
-        removeLocalPort(task, name);
+        task.mach_space.removePort(name);
         return mach.invalid_data;
     }
-    if (id == 2802) task.local_ports.getPtr(destination).?.iokit_iterator_index += 1;
+    if (id == 2802) task.mach_space.local_ports.getPtr(destination).?.iokit_iterator_index += 1;
     return 0;
 }
 
