@@ -1451,7 +1451,7 @@ test "a workqueue scan is due after a batch of stops and the interval" {
     try std.testing.expect(queue.scanDue());
 }
 
-fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, jobs: ?linux.fd_t, queue: *StopQueue, workers: *trace_events.WorkerRegistry) !?linux.pid_t {
+fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, jobs: ?linux.fd_t, queue: *StopQueue, workers: *trace_events.WorkerRegistry, mach_server: *MachServer) !?linux.pid_t {
     // __WALL includes ptrace stops. __WNOTHREAD keeps the wait local to
     // this host thread when the library is used concurrently.
     // While an event worker is parked at syscall exit, check its event sources
@@ -1481,7 +1481,10 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
         // A hint that is waiting for its turn must not sleep.
         if ((queue.hint_pid != 0 or queue.hints.pending()) and queue.hinting()) continue;
         // With hints the signalfd ends the sleep below, so no wait walks the traced threads here.
+        const blocking = !queue.hinting() and !(parked or deadline != null or jobs != null);
+        if (blocking) mach_server.unlock();
         const result = if (queue.hinting()) 0 else linux.waitpid(-1, status, trace_wait_flags | @as(u32, if (parked or deadline != null or jobs != null) 1 else 0));
+        if (blocking) mach_server.lock();
         switch (linux.errno(result)) {
             .SUCCESS => {
                 if (result != 0) return @intCast(result);
@@ -1494,6 +1497,8 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
                     delay = @min(delay, until - now);
                 }
                 var interval: linux.timespec = .{ .sec = 0, .nsec = @intCast(delay) };
+                mach_server.unlock();
+                defer mach_server.lock();
                 if (notification) |stop| {
                     if (stop.waitForStop(&interval, jobs, queue)) return null;
                 } else if (jobs) |fd| {
@@ -2016,6 +2021,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var polled_at: u64 = 0;
     var powering_off = false;
     trace_events: while (true) {
+        // Server threads change the Mach state between stops.
+        mach_server.lock();
+        defer mach_server.unlock();
         // Many stops can wait in the queue. Job, service and device checks run when the queue is empty or after this time.
         const poll_due = stop_queue.len == 0 or monotonicTicks() -% polled_at >= poll_interval;
         if (poll_due) {
@@ -2076,10 +2084,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             @min(reap_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 20 * std.time.ns_per_ms)
         else
             reap_deadline;
-        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stop_queue, &workers)) orelse continue;
-        // Server threads change the Mach state between stops.
-        mach_server.lock();
-        defer mach_server.unlock();
+        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stop_queue, &workers, &mach_server)) orelse continue;
         const status: u32 = @bitCast(raw_status);
         const state = processes.getPtr(stopped_pid) orelse {
             // The automatically attached child can report its initial stop

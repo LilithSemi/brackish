@@ -9,23 +9,22 @@ mutex: Mutex = .{},
 spaces: std.AutoHashMapUnmanaged(linux.pid_t, *TaskSpace) = .empty,
 
 const Mutex = struct {
-    state: std.atomic.Value(u32) = .init(unlocked),
-
-    const unlocked = 0;
-    const locked = 1;
-    const contended = 2;
+    next: std.atomic.Value(u32) = .init(0),
+    serving: std.atomic.Value(u32) = .init(0),
 
     fn lock(self: *Mutex) void {
-        if (self.state.cmpxchgStrong(unlocked, locked, .acquire, .monotonic) == null) return;
-        while (self.state.swap(contended, .acquire) != unlocked) {
-            _ = linux.futex_3arg(&self.state.raw, .{ .cmd = .WAIT, .private = true }, contended);
+        const ticket = self.next.fetchAdd(1, .monotonic);
+        while (true) {
+            const now = self.serving.load(.acquire);
+            if (now == ticket) return;
+            _ = linux.futex_3arg(&self.serving.raw, .{ .cmd = .WAIT, .private = true }, now);
         }
     }
 
     fn unlock(self: *Mutex) void {
-        if (self.state.swap(unlocked, .release) == contended) {
-            _ = linux.futex_3arg(&self.state.raw, .{ .cmd = .WAKE, .private = true }, 1);
-        }
+        const now = self.serving.fetchAdd(1, .release) +% 1;
+        if (self.next.load(.monotonic) != now)
+            _ = linux.futex_3arg(&self.serving.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
     }
 };
 
@@ -129,4 +128,36 @@ test "the lock keeps two threads from racing" {
     Shared.run(&shared);
     other.join();
     try std.testing.expectEqual(@as(u32, 200000), shared.counter);
+}
+
+test "the lock serves waiters in order" {
+    const Shared = struct {
+        server: MachServer,
+        order: [3]u32 = @splat(0),
+        count: u32 = 0,
+        started: std.atomic.Value(u32) = .init(0),
+
+        fn run(shared: *@This(), index: u32) void {
+            _ = shared.started.fetchAdd(1, .release);
+            shared.server.lock();
+            shared.order[shared.count] = index;
+            shared.count += 1;
+            shared.server.unlock();
+        }
+    };
+    var shared: Shared = .{ .server = init(std.testing.allocator) };
+    defer shared.server.deinit();
+    shared.server.lock();
+    const first = try std.Thread.spawn(.{}, Shared.run, .{ &shared, 1 });
+    while (shared.server.mutex.next.load(.acquire) != 2) std.atomic.spinLoopHint();
+    const second = try std.Thread.spawn(.{}, Shared.run, .{ &shared, 2 });
+    while (shared.server.mutex.next.load(.acquire) != 3) std.atomic.spinLoopHint();
+    shared.server.unlock();
+    shared.server.lock();
+    shared.order[shared.count] = 0;
+    shared.count += 1;
+    shared.server.unlock();
+    first.join();
+    second.join();
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 0 }, &shared.order);
 }
