@@ -6,7 +6,9 @@ const backing = @import("MachMemoryBacking.zig");
 const TraceMemory = @This();
 
 pub const max_slots = 512;
-const wake_word_groups = 4;
+const wake_word_groups = 6;
+const reply_group = 4;
+const control_group = 5;
 
 pub const Layout = extern struct {
     scratch: usize = 0,
@@ -43,6 +45,26 @@ pub fn scratchSize() usize {
 
 fn wakeSize(slots: usize) usize {
     return std.mem.alignForward(usize, slots * wake_word_groups * @sizeOf(u32), std.heap.pageSize());
+}
+
+/// The word that the server changes after each reply to the thread with this id.
+pub fn replyWord(wake: usize, id: usize) usize {
+    return wake + (reply_group * max_slots + id) * @sizeOf(u32);
+}
+
+/// The word that a guest thread changes after it posts a request.
+pub fn doorbell(wake: usize) usize {
+    return wake + control_group * max_slots * @sizeOf(u32);
+}
+
+/// The u64 that holds the pending bit of this id. The bit is `id % 64`.
+pub fn pending(wake: usize, id: usize) usize {
+    return doorbell(wake) + 64 + (id / 64) * @sizeOf(u64);
+}
+
+test "the control words fit in the wake memfd" {
+    try std.testing.expect(pending(0, max_slots - 1) + @sizeOf(u64) <= wakeSize(max_slots));
+    try std.testing.expect(replyWord(0, max_slots - 1) + @sizeOf(u32) <= doorbell(0));
 }
 
 /// Restore the layout in another address space using the same wake backing.

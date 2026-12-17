@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const guest_memory = @import("trace/guest_memory.zig");
 const commpage = @import("commpage.zig");
+const Area = @import("mach_server/Area.zig");
 
 /// Read and execute page that holds `svc #0` and `ret`.
 pub const gate_base: usize = 0x0000000ffff00000;
@@ -51,6 +52,9 @@ pub fn install(slot: *align(1) u64) void {
         _ = linux.munmap(@ptrFromInt(bitmap_base), region_size);
         return;
     }
+    // The areas are optional. Without them the registration trap fails and threads use the trap path.
+    const areas = linux.mmap(@ptrFromInt(Area.base), Area.count * Area.size, .{ .READ = true, .WRITE = true }, flags, -1, 0);
+    if (linux.errno(areas) == .SUCCESS and areas != Area.base) _ = linux.munmap(@ptrFromInt(areas), Area.count * Area.size);
     slot.* = gate_base;
 }
 
@@ -101,8 +105,9 @@ const sys_statx = 291;
 const at_empty_path = 0x1000;
 /// F_GETFD and F_GETFL. F_SETFD stays with the tracer, which keeps guarded descriptors.
 const fcntl_commands = [_]u32{ 1, 3 };
-/// FUTEX_WAIT_PRIVATE and FUTEX_WAKE_PRIVATE.
-const futex_operations = [_]u32{ 128, 129 };
+/// FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE, FUTEX_WAIT and FUTEX_WAKE.
+/// The shared forms serve the wake memfd that the tracer maps in each task.
+const futex_operations = [_]u32{ 128, 129, 0, 1 };
 
 const dispatch_at = 5 + allowed.len;
 const statx_at = dispatch_at + 4;
@@ -272,13 +277,13 @@ test "fcntl at the gate takes only the descriptor flag reads" {
     try std.testing.expectEqual(trace, runWith(&program, sys_fcntl, 0x1000, .{ 5, 1, 0, 0, 0, 0 }));
 }
 
-test "futex at the gate takes only the private wait and wake" {
+test "futex at the gate takes only the wait and wake operations" {
     const program = filter(8193);
     const allow = linux.SECCOMP.RET.ALLOW;
     const trace = linux.SECCOMP.RET.TRACE;
-    for ([_]u64{ 128, 129 }) |operation|
+    for ([_]u64{ 128, 129, 0, 1 }) |operation|
         try std.testing.expectEqual(allow, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
-    // FUTEX_WAIT, FUTEX_WAKE, FUTEX_REQUEUE, FUTEX_LOCK_PI, the shared forms and a wide operation
-    for ([_]u64{ 0, 1, 3, 6, 130, 1 << 32 | 128, 1 << 32 | 129 }) |operation| try std.testing.expectEqual(trace, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
+    // FUTEX_REQUEUE, FUTEX_LOCK_PI, FUTEX_WAKE_OP and wide operations
+    for ([_]u64{ 3, 6, 130, 1 << 32 | 128, 1 << 32 | 129, 1 << 32 }) |operation| try std.testing.expectEqual(trace, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
     try std.testing.expectEqual(trace, runWith(&program, sys_futex, 0x1000, .{ 0x1000, 128, 0, 0, 0, 0 }));
 }

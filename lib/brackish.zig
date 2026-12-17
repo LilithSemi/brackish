@@ -66,6 +66,9 @@ test {
     _ = @import("brackish/descriptor_notification.zig");
     _ = @import("brackish/MachMemoryBacking.zig");
     _ = @import("brackish/TraceMemory.zig");
+    _ = @import("brackish/mach_server/Area.zig");
+    _ = @import("brackish/mach_server/MachServer.zig");
+    _ = @import("brackish/mach_server/TaskSpace.zig");
     _ = @import("brackish/xpc_dictionary.zig");
     _ = @import("brackish/launch_message.zig");
     _ = @import("brackish/keychain_request.zig");

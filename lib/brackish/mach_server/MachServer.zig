@@ -2,11 +2,13 @@
 const std = @import("std");
 const linux = std.os.linux;
 const TaskSpace = @import("TaskSpace.zig");
+const Area = @import("Area.zig");
 const MachServer = @This();
 
 allocator: std.mem.Allocator,
 mutex: Mutex = .{},
 spaces: std.AutoHashMapUnmanaged(linux.pid_t, *TaskSpace) = .empty,
+area_owners: [Area.count]linux.pid_t = @splat(0),
 
 const Mutex = struct {
     next: std.atomic.Value(u32) = .init(0),
@@ -39,6 +41,32 @@ pub fn deinit(self: *MachServer) void {
         self.allocator.destroy(space_ptr.*);
     }
     self.spaces.deinit(self.allocator);
+}
+
+pub fn registerThread(self: *MachServer, tid: linux.pid_t) ?u16 {
+    if (self.areaOf(tid)) |id| return id;
+    for (&self.area_owners, 0..) |*owner, id| {
+        if (owner.* != 0) continue;
+        owner.* = tid;
+        return @intCast(id);
+    }
+    return null;
+}
+
+pub fn unregisterThread(self: *MachServer, tid: linux.pid_t) ?u16 {
+    const id = self.areaOf(tid) orelse return null;
+    self.area_owners[id] = 0;
+    return id;
+}
+
+pub fn areaOf(self: *const MachServer, tid: linux.pid_t) ?u16 {
+    for (self.area_owners, 0..) |owner, id| if (owner == tid) return @intCast(id);
+    return null;
+}
+
+pub fn areaOwner(self: *const MachServer, id: usize) ?linux.pid_t {
+    if (id >= Area.count or self.area_owners[id] == 0) return null;
+    return self.area_owners[id];
 }
 
 pub fn createTask(self: *MachServer, pid: linux.pid_t) error{OutOfMemory}!*TaskSpace {
@@ -160,4 +188,18 @@ test "the lock serves waiters in order" {
     first.join();
     second.join();
     try std.testing.expectEqualSlices(u32, &.{ 1, 2, 0 }, &shared.order);
+}
+
+test "threads get distinct area ids that are reused after unregistering" {
+    var server = MachServer.init(std.testing.allocator);
+    defer server.deinit();
+    const first = server.registerThread(100).?;
+    const second = server.registerThread(101).?;
+    try std.testing.expect(first != second);
+    try std.testing.expectEqual(first, server.registerThread(100).?);
+    try std.testing.expectEqual(@as(?linux.pid_t, 101), server.areaOwner(second));
+    try std.testing.expectEqual(first, server.unregisterThread(100).?);
+    try std.testing.expectEqual(@as(?linux.pid_t, null), server.areaOwner(first));
+    try std.testing.expectEqual(@as(?u16, null), server.unregisterThread(100));
+    try std.testing.expectEqual(first, server.registerThread(102).?);
 }
