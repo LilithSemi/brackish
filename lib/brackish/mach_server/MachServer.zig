@@ -15,17 +15,18 @@ const Mutex = struct {
     serving: std.atomic.Value(u32) = .init(0),
 
     fn lock(self: *Mutex) void {
-        const ticket = self.next.fetchAdd(1, .monotonic);
+        // Lock and unlock each write one counter and then read the other, so both need seq_cst.
+        const ticket = self.next.fetchAdd(1, .seq_cst);
         while (true) {
-            const now = self.serving.load(.acquire);
+            const now = self.serving.load(.seq_cst);
             if (now == ticket) return;
-            _ = linux.futex_3arg(&self.serving.raw, .{ .cmd = .WAIT, .private = true }, now);
+            _ = linux.futex_4arg(&self.serving.raw, .{ .cmd = .WAIT, .private = true }, now, null);
         }
     }
 
     fn unlock(self: *Mutex) void {
-        const now = self.serving.fetchAdd(1, .release) +% 1;
-        if (self.next.load(.monotonic) != now)
+        const now = self.serving.fetchAdd(1, .seq_cst) +% 1;
+        if (self.next.load(.seq_cst) != now)
             _ = linux.futex_3arg(&self.serving.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
     }
 };
