@@ -1,4 +1,4 @@
-// hello_mach_rpc.c - port calls through the Mach server thread, which answers "use the trap" for now
+// hello_mach_rpc.c - port calls through the Mach server thread, which answers them
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR Apache-2.0
 
 #include <dlfcn.h>
@@ -48,8 +48,8 @@ static void check_area(const char *who)
 	check(*area_word(slot, 0) != 0, text);
 	snprintf(text, sizeof text, "%s reply equals request", who);
 	check(*area_word(slot, 64) == *area_word(slot, 0), text);
-	snprintf(text, sizeof text, "%s status says use the trap", who);
-	check(*area_word(slot, 68) == 1, text);
+	snprintf(text, sizeof text, "%s status says answered", who);
+	check(*area_word(slot, 68) == 0, text);
 }
 
 static void port_cases(const char *who)

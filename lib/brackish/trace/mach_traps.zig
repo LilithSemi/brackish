@@ -38,6 +38,8 @@ const wakeMachReceivers = trace_mach.wakeMachReceivers;
 const SyscallContext = trace.SyscallContext;
 const SyscallEntry = trace.SyscallEntry;
 const SyscallOutcome = trace.SyscallOutcome;
+const TraceProcesses = trace.TraceProcesses;
+const TraceState = trace.TraceState;
 const guestMachTimer = trace.guestMachTimer;
 const machNumber = trace.machNumber;
 const nextSemaphoreSlot = trace.nextSemaphoreSlot;
@@ -339,31 +341,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         wakeMachReceivers(task_state, @truncate(args[0]), processes, mach_wake_words);
         state.emulated_result = guestMachTimer(stopped_pid, number, args, task_state);
     }
-    if (args[0] == mach.task_port) {
-        if (number == machNumber(18) or number == machNumber(19) or number == machNumber(76)) {
-            if (builtinSendRefs(task_state, processes, state.thread_group orelse stopped_pid, @truncate(args[1]))) |refs| {
-                state.emulated_result = if (number == machNumber(76))
-                    (if (refs.* == 0) 15 else if (writeGuest(stopped_pid, args[2], std.mem.asBytes(&mach.port_type_send))) 0 else 1)
-                else
-                    builtinSendModRefs(refs, number == machNumber(18), args);
-            }
-        }
-        const local_name = (args[1] >= mach.local_port_base and args[1] < mach.local_port_limit) or
-            (args[1] >= thread_port_base and args[1] < thread_port_limit and state.emulated_result == null);
-        if (number == machNumber(16) or number == machNumber(24) or
-            (local_name and (number == machNumber(18) or number == machNumber(19) or
-                number == machNumber(20) or number == machNumber(21) or number == machNumber(22) or number == machNumber(23) or
-                number == machNumber(25) or number == machNumber(76))))
-        {
-            state.emulated_result = localMachPort(stopped_pid, state.thread_group orelse stopped_pid, number, args, task_state, processes, mach_wake_words);
-            if (state.emulated_result == 0 and (number == machNumber(19) or number == machNumber(25))) {
-                if (number == machNumber(25) or ((args[2] == 1 or args[2] == 3) and @as(i32, @bitCast(@as(u32, @truncate(args[3])))) == -1))
-                    wakeMachReceivers(task_state, @truncate(args[1]), processes, mach_wake_words);
-            }
-            if (state.emulated_result == 0 and (number == machNumber(18) or number == machNumber(19) or number == machNumber(25)))
-                deliverPortNotifications(processes, mach_wake_words);
-        }
-    }
+    if (ownTaskPortTrap(stopped_pid, state, task_state, number, args, processes, mach_wake_words)) |result| state.emulated_result = result;
     const memory_port = args[1] >= mach.memory_port_base and args[1] < mach.memory_port_limit;
     const port_type = number == machNumber(76);
     const mod_refs = number == machNumber(19);
@@ -538,4 +516,35 @@ fn registerArea(ctx: *const SyscallContext, owner: usize) usize {
         return 0;
     }
     return @as(usize, id) + 1;
+}
+
+/// Answer a port call on the own task port. Null means this call is not handled here.
+pub fn ownTaskPortTrap(pid: linux.pid_t, state: *TraceState, task_state: *TraceState, number: usize, args: [6]usize, processes: *TraceProcesses, mach_words: *[scratch_slots]u32) ?isize {
+    if (args[0] != mach.task_port) return null;
+    var result: ?isize = null;
+    if (number == machNumber(18) or number == machNumber(19) or number == machNumber(76)) {
+        if (builtinSendRefs(task_state, processes, state.thread_group orelse pid, @truncate(args[1]))) |refs| {
+            result = if (number == machNumber(76))
+                (if (refs.* == 0) 15 else if (writeGuest(pid, args[2], std.mem.asBytes(&mach.port_type_send))) 0 else 1)
+            else
+                builtinSendModRefs(refs, number == machNumber(18), args);
+        }
+    }
+    const local_name = (args[1] >= mach.local_port_base and args[1] < mach.local_port_limit) or
+        (args[1] >= thread_port_base and args[1] < thread_port_limit and result == null);
+    if (number == machNumber(16) or number == machNumber(24) or
+        (local_name and (number == machNumber(18) or number == machNumber(19) or
+            number == machNumber(20) or number == machNumber(21) or number == machNumber(22) or number == machNumber(23) or
+            number == machNumber(25) or number == machNumber(76))))
+    {
+        const status = localMachPort(pid, state.thread_group orelse pid, number, args, task_state, processes, mach_words);
+        result = status;
+        if (status == 0 and (number == machNumber(19) or number == machNumber(25))) {
+            if (number == machNumber(25) or ((args[2] == 1 or args[2] == 3) and @as(i32, @bitCast(@as(u32, @truncate(args[3])))) == -1))
+                wakeMachReceivers(task_state, @truncate(args[1]), processes, mach_words);
+        }
+        if (status == 0 and (number == machNumber(18) or number == machNumber(19) or number == machNumber(25)))
+            deliverPortNotifications(processes, mach_words);
+    }
+    return result;
 }

@@ -7,12 +7,17 @@ const Area = @import("../mach_server/Area.zig");
 const MachServer = @import("../mach_server/MachServer.zig");
 const TraceMemory = @import("../TraceMemory.zig");
 const guest_memory = @import("guest_memory.zig");
+const mach = @import("../mach.zig");
+const mach_traps = @import("mach_traps.zig");
+const trace_paths = @import("paths.zig");
+const syscall_gate = @import("../syscall_gate.zig");
 
 pub const Context = struct {
     server: *MachServer,
     processes: *trace.TraceProcesses,
     mach_words: *[trace.scratch_slots]u32,
     wake: usize,
+    area_base: usize = Area.base,
     running: std.atomic.Value(bool) = .init(true),
 };
 
@@ -52,28 +57,69 @@ fn serve(ctx: *Context, id: usize) void {
     ctx.server.lock();
     defer ctx.server.unlock();
     const tid = ctx.server.areaOwner(id) orelse return;
+    const address = ctx.area_base + id * Area.size;
     var area: Area.Area = undefined;
     const head = std.mem.asBytes(&area)[0..Area.header_offset];
-    if (!guest_memory.readGuest(tid, Area.address(id), head)) return;
+    if (!guest_memory.readGuest(tid, address, head)) return;
     if (area.request == area.reply) return;
     const result = answer(ctx, tid, &area);
     area.status = if (result != null) .answered else .use_trap;
     area.result = result orelse 0;
     const server_bytes = std.mem.asBytes(&area)[Area.server_offset..Area.header_offset];
-    if (!guest_memory.writeGuest(tid, Area.address(id) + Area.server_offset, server_bytes)) return;
+    if (!guest_memory.writeGuest(tid, address + Area.server_offset, server_bytes)) return;
     // The reply number must become visible after the status and the result.
     fullFence();
-    if (!guest_memory.writeGuest(tid, Area.address(id) + Area.reply_offset, std.mem.asBytes(&area.request))) return;
+    if (!guest_memory.writeGuest(tid, address + Area.reply_offset, std.mem.asBytes(&area.request))) return;
     const word: *u32 = @ptrFromInt(TraceMemory.replyWord(ctx.wake, id));
     _ = @atomicRmw(u32, word, .Add, 1, .release);
     _ = linux.futex_4arg(word, .{ .cmd = .WAKE, .private = false }, 1, null);
 }
 
 fn answer(ctx: *Context, tid: linux.pid_t, area: *const Area.Area) ?i64 {
-    _ = ctx;
-    _ = tid;
-    _ = area;
+    if (area.call != .port_trap) return null;
+    const state = ctx.processes.getPtr(tid) orelse return null;
+    const task_state = ctx.processes.getPtr(state.thread_group orelse tid) orelse return null;
+    if (task_state.mach_space == null) return null;
+    inline for (.{ 16, 18, 19, 20, 22, 23, 24, 25 }) |ordinal| {
+        if (area.number == ordinal) {
+            const result = mach_traps.ownTaskPortTrap(tid, state, task_state, trace.machNumber(ordinal), area.args, ctx.processes, ctx.mach_words);
+            if (task_state.mach_space.?.clock_slot_stale) {
+                task_state.mach_space.?.clock_slot_stale = false;
+                syscall_gate.publishClockPort(tid, 0);
+            }
+            return result;
+        }
+    }
     return null;
+}
+
+test "the server answers an allocate call" {
+    const memory = try TraceMemory.init(trace.scratch_slots);
+    defer memory.deinit();
+    var server = MachServer.init(std.heap.page_allocator);
+    defer server.deinit();
+    const pid = linux.gettid();
+    _ = try server.createTask(pid);
+    var processes: trace.TraceProcesses = .empty;
+    defer processes.deinit(std.heap.page_allocator);
+    try processes.put(std.heap.page_allocator, pid, .{
+        .working_directory = try trace_paths.WorkingDirectory.init("/"),
+        .mach_space = server.space(pid),
+    });
+    const id = server.registerThread(pid).?;
+    try std.testing.expectEqual(@as(u16, 0), id);
+    var area: Area.Area align(4096) = .{};
+    var name: u32 = 0;
+    area.call = .port_trap;
+    area.number = 16;
+    area.args = .{ mach.task_port, 1, @intFromPtr(&name), 0, 0, 0 };
+    area.request = 1;
+    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(memory.layout.wake), .wake = memory.layout.wake, .area_base = @intFromPtr(&area) };
+    serve(&ctx, id);
+    try std.testing.expectEqual(area.request, area.reply);
+    try std.testing.expectEqual(Area.Status.answered, area.status);
+    try std.testing.expectEqual(@as(i64, 0), area.result);
+    try std.testing.expect(name >= mach.local_port_base and name < mach.local_port_limit);
 }
 
 test "stop ends the server thread" {
