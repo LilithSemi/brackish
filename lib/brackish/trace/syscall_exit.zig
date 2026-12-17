@@ -111,8 +111,8 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
         state.tty_signal_mask = null;
     }
     readRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
-    if (task_state.mach_space.clock_slot_stale) {
-        task_state.mach_space.clock_slot_stale = false;
+    if (task_state.mach_space.?.clock_slot_stale) {
+        task_state.mach_space.?.clock_slot_stale = false;
         syscall_gate.publishClockPort(stopped_pid, 0);
     }
     if (state.terminate_requested) state.terminating_thread = true;
@@ -419,7 +419,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
     }
     if (state.timer_wait) |receive| {
         state.timer_wait = null;
-        task_state.mach_space.untrackReceiver(stopped_pid);
+        task_state.mach_space.?.untrackReceiver(stopped_pid);
         if (result == 0 or result == syscallError(.AGAIN) or result == syscallError(.TIMEDOUT)) {
             result = receiveLocalMachMessage(stopped_pid, task_state, receive);
             if (result == mach.receive_invalid_name) result = mach.receive_port_died;
@@ -431,11 +431,11 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             }
-            if (result == mach.receive_too_large or task_state.mach_space.notification_queue_full)
+            if (result == mach.receive_too_large or task_state.mach_space.?.notification_queue_full)
                 deliverReceiveNotifications(processes, mach_wake_words, result == mach.receive_too_large);
             if (result == mach.receive_timed_out and monotonicTicks() < receive.deadline) {
                 const wait_args = machWaitArguments(stopped_pid, task_state, receive, scratch_address, &mach_wake_words[receive.slot]) orelse return error.GuestScratchUnavailable;
-                task_state.mach_space.trackReceiver(stopped_pid) catch return error.OutOfMemory;
+                task_state.mach_space.?.trackReceiver(stopped_pid) catch return error.OutOfMemory;
                 state.timer_wait = receive;
                 rewindForHostCall(regs, .futex, wait_args);
                 writeRegisters(stopped_pid, regs) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;

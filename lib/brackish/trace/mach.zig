@@ -27,6 +27,7 @@ const machLookupDenied = @import("processes.zig").machLookupDenied;
 const guestThreadId = @import("processes.zig").guestThreadId;
 const GuestPages = @import("../GuestPages.zig");
 const syscall_gate = @import("../syscall_gate.zig");
+const MachServer = @import("../mach_server/MachServer.zig");
 
 const EventSource = trace_events.EventSource;
 const triggerEventSource = trace_events.triggerEventSource;
@@ -417,20 +418,21 @@ pub const MachReceive = struct {
 };
 
 pub fn allocateLocalPort(pid: linux.pid_t, output: ?usize, port: mach.LocalPort, task: *TraceState) ?u32 {
-    const name = task.mach_space.next_local_port;
+    const name = task.mach_space.?.next_local_port;
     if (name >= mach.local_port_limit) return null;
-    task.mach_space.local_ports.ensureUnusedCapacity(std.heap.page_allocator, 1) catch return null;
+    task.mach_space.?.local_ports.ensureUnusedCapacity(std.heap.page_allocator, 1) catch return null;
     if (output) |address| {
         if (!writeGuest(pid, address, std.mem.asBytes(&name))) return null;
     }
-    task.mach_space.local_ports.putAssumeCapacity(name, port);
-    task.mach_space.next_local_port += mach.local_port_stride;
+    task.mach_space.?.local_ports.putAssumeCapacity(name, port);
+    task.mach_space.?.next_local_port += mach.local_port_stride;
     return name;
 }
 
 test "local Mach port names use distinct Darwin indexes" {
-    var task: TraceState = .{ .working_directory = try WorkingDirectory.init("/") };
-    defer task.mach_space.local_ports.deinit(std.heap.page_allocator);
+    var server = MachServer.init(std.heap.page_allocator);
+    defer server.deinit();
+    var task: TraceState = .{ .working_directory = try WorkingDirectory.init("/"), .mach_space = try server.createTask(10) };
     const first = allocateLocalPort(0, null, .{}, &task).?;
     const second = allocateLocalPort(0, null, .{}, &task).?;
     try std.testing.expectEqual((first >> 8) + 1, second >> 8);
@@ -468,11 +470,11 @@ fn nextReceiveEntry(task: *TraceState, receive: *MachReceive, receiver: *mach.Lo
         cursor.* = 1;
         return .{ .key_ptr = &receive.name, .value_ptr = receiver };
     }
-    while (cursor.* < task.mach_space.port_memberships.items.len) {
-        const link = task.mach_space.port_memberships.items[cursor.*];
+    while (cursor.* < task.mach_space.?.port_memberships.items.len) {
+        const link = task.mach_space.?.port_memberships.items[cursor.*];
         cursor.* += 1;
         if (link.set != receive.name) continue;
-        if (task.mach_space.local_ports.getEntry(link.port)) |entry| return entry;
+        if (task.mach_space.?.local_ports.getEntry(link.port)) |entry| return entry;
     }
     return null;
 }
@@ -483,7 +485,7 @@ pub fn receiveLocalMachMessage(pid: linux.pid_t, task: *TraceState, receive: Mac
 }
 
 pub fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, receive: *MachReceive) isize {
-    const receiver = task.mach_space.local_ports.getPtr(receive.name) orelse return mach.receive_invalid_name;
+    const receiver = task.mach_space.?.local_ports.getPtr(receive.name) orelse return mach.receive_invalid_name;
     if (receiver.kind != .receive and receiver.kind != .set) return mach.receive_invalid_name;
     var cursor: usize = 0;
     while (nextReceiveEntry(task, receive, receiver, &cursor)) |entry| {
@@ -539,7 +541,7 @@ pub fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, r
                     if (name >= mach.memory_port_base and name < mach.memory_port_limit)
                         dropMachMemoryRight(task, name)
                     else
-                        task.mach_space.removePort(name);
+                        task.mach_space.?.removePort(name);
                 }
             };
             if (queued.out_of_line) |regions| {
@@ -608,11 +610,11 @@ pub fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, r
             std.mem.writeInt(u32, message[0..4], complex | (disposition << 8) | reply_disposition, .little);
             std.mem.writeInt(u32, message[8..12], if (reply != 0) reply else queued.remote_name, .little);
             if (!writeGuest(pid, receive.address, message[0..length])) {
-                if (reply != 0) task.mach_space.removePort(reply);
+                if (reply != 0) task.mach_space.?.removePort(reply);
                 return mach.invalid_data;
             }
             if (reply == 0 and queued.remote_name != 0) {
-                if (task.mach_space.local_ports.getPtr(queued.remote_name)) |remote| remote.refs +|= 1;
+                if (task.mach_space.?.local_ports.getPtr(queued.remote_name)) |remote| remote.refs +|= 1;
             }
             delivered = true;
             if (descriptors) |rights| {
@@ -622,8 +624,8 @@ pub fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, r
                     // Publish the receive right only after copying the message out.
                     if (right == .receive) {
                         const moved = right.receive.?;
-                        task.mach_space.local_ports.getPtr(installed[index]).?.* = moved.*;
-                        if (moved.no_senders != null) task.mach_space.has_port_notification_watch = true;
+                        task.mach_space.?.local_ports.getPtr(installed[index]).?.* = moved.*;
+                        if (moved.no_senders != null) task.mach_space.?.has_port_notification_watch = true;
                         moved.messages = &.{};
                         moved.message_count = 0;
                         moved.out_of_line_bytes = 0;
@@ -632,7 +634,7 @@ pub fn receiveLocalMachMessageWithMapping(pid: linux.pid_t, task: *TraceState, r
                 }
             }
             if (has_out_of_line) receive.mapping_length = 0;
-            popLocalMessage(task.mach_space.local_ports.getPtr(member).?);
+            popLocalMessage(task.mach_space.?.local_ports.getPtr(member).?);
             return 0;
         }
         if (!port.timer) continue;
@@ -692,11 +694,11 @@ pub fn localMachPort(pid: linux.pid_t, group: linux.pid_t, number: usize, args: 
     }
 
     const name: u32 = @intCast(args[1]);
-    const port = task.mach_space.local_ports.getPtr(name) orelse return invalid_name;
+    const port = task.mach_space.?.local_ports.getPtr(name) orelse return invalid_name;
     if (number == machNumber(18) and port.kind == .send_once) {
         if (queuePortNotification(processes, words, port.target.?, mach.send_once_notification, null) == .retry)
             return 6; // KERN_RESOURCE_SHORTAGE.
-        task.mach_space.removePort(name);
+        task.mach_space.?.removePort(name);
         return 0;
     }
     switch (number) {
@@ -710,21 +712,21 @@ pub fn localMachPort(pid: linux.pid_t, group: linux.pid_t, number: usize, args: 
             const extract = number == machNumber(23);
             const set_name: u32 = @truncate(args[2]);
             if (set_name != 0 or !move) {
-                const set = task.mach_space.local_ports.get(set_name) orelse return invalid_name;
+                const set = task.mach_space.?.local_ports.get(set_name) orelse return invalid_name;
                 if (set.kind != .set) return invalid_right;
             }
             if (!move) {
-                for (task.mach_space.port_memberships.items, 0..) |member, i| {
+                for (task.mach_space.?.port_memberships.items, 0..) |member, i| {
                     if (member.port != name or member.set != set_name) continue;
                     if (!extract) return 11; // KERN_ALREADY_IN_SET
-                    _ = task.mach_space.port_memberships.swapRemove(i);
+                    _ = task.mach_space.?.port_memberships.swapRemove(i);
                     return 0;
                 }
                 if (extract) return 12; // KERN_NOT_IN_SET
             }
-            if (set_name != 0) task.mach_space.port_memberships.ensureUnusedCapacity(allocator, 1) catch return 6;
-            if (move) task.mach_space.removeMemberships(name);
-            if (set_name != 0) task.mach_space.port_memberships.appendAssumeCapacity(.{ .port = name, .set = set_name });
+            if (set_name != 0) task.mach_space.?.port_memberships.ensureUnusedCapacity(allocator, 1) catch return 6;
+            if (move) task.mach_space.?.removeMemberships(name);
+            if (set_name != 0) task.mach_space.?.port_memberships.appendAssumeCapacity(.{ .port = name, .set = set_name });
             return 0;
         },
         machNumber(21) => {
@@ -760,12 +762,12 @@ pub fn localMachPort(pid: linux.pid_t, group: linux.pid_t, number: usize, args: 
                 .dropped => {},
             }
         }
-        task.mach_space.removeMemberships(name);
+        task.mach_space.?.removeMemberships(name);
         if (port.refs != 0 or port.dead_name_notify != null) {
             port.discardMessages(allocator);
             port.kind = .dead;
             port.guard = null;
-        } else task.mach_space.removePort(name);
+        } else task.mach_space.?.removePort(name);
         return 0;
     }
     const right: usize = if (deallocate) (if (port.kind == .dead) 4 else 0) else args[2];
@@ -781,18 +783,18 @@ pub fn localMachPort(pid: linux.pid_t, group: linux.pid_t, number: usize, args: 
         }
     }
     if (port.refs != maximum or refs == 0) port.refs = @intCast(@min(maximum, refs));
-    if (port.kind != .receive and port.refs == 0) task.mach_space.removePort(name);
+    if (port.kind != .receive and port.refs == 0) task.mach_space.?.removePort(name);
     return 0;
 }
 
 pub fn machWaitArguments(pid: linux.pid_t, task: *TraceState, receive: MachReceive, scratch_address: usize, word: *u32) ?[6]usize {
     var wake = receive.deadline;
-    if (task.mach_space.local_ports.getPtr(receive.name)) |receiver| {
+    if (task.mach_space.?.local_ports.getPtr(receive.name)) |receiver| {
         if (receiver.deadline) |deadline| wake = @min(wake, deadline);
         if (receiver.kind == .set) {
-            for (task.mach_space.port_memberships.items) |membership| {
+            for (task.mach_space.?.port_memberships.items) |membership| {
                 if (membership.set != receive.name) continue;
-                const member = task.mach_space.local_ports.getPtr(membership.port) orelse continue;
+                const member = task.mach_space.?.local_ports.getPtr(membership.port) orelse continue;
                 if (member.deadline) |deadline| wake = @min(wake, deadline);
             }
         }
@@ -809,17 +811,17 @@ pub fn machWaitArguments(pid: linux.pid_t, task: *TraceState, receive: MachRecei
 }
 
 pub fn pendingMachMember(task: *TraceState, name: u32, check_timers: bool) ?u32 {
-    const receiver = task.mach_space.local_ports.getPtr(name) orelse return null;
+    const receiver = task.mach_space.?.local_ports.getPtr(name) orelse return null;
     if (receiver.kind != .set) {
         if (check_timers and receiver.timer) updateMachTimer(receiver, monotonicTicks());
         return if (receiver.message_count != 0 or (check_timers and receiver.timer_pending)) name else null;
     }
-    var ports = task.mach_space.local_ports.iterator();
+    var ports = task.mach_space.?.local_ports.iterator();
     while (ports.next()) |entry| {
         const member = entry.key_ptr.*;
         const port = entry.value_ptr;
         if (port.message_count == 0 and !(check_timers and port.timer)) continue;
-        if (!task.mach_space.portMatches(name, member)) continue;
+        if (!task.mach_space.?.portMatches(name, member)) continue;
         if (check_timers and port.timer) updateMachTimer(port, monotonicTicks());
         if (port.message_count != 0 or (check_timers and port.timer_pending)) return member;
     }
@@ -836,7 +838,7 @@ fn peekMachPort(task: *TraceState, body: *const [48]u8, reply: *[96]u8, peek_rep
     const trailer = mach.Trail.requested(options) orelse return mach.vmReply(id, null, null, 18, reply);
     if (@backingInt(trailer) > @backingInt(mach.Trail.audit) or @backingInt(trailer) > capacity)
         return mach.vmReply(id, null, null, 18, reply);
-    const port = task.mach_space.local_ports.getPtr(name) orelse return mach.vmReply(id, null, null, 15, reply);
+    const port = task.mach_space.?.local_ports.getPtr(name) orelse return mach.vmReply(id, null, null, 15, reply);
     if (port.kind != .receive) return mach.vmReply(id, null, null, 17, reply);
     const sequence = if (requested_sequence == 0) port.receive_sequence else requested_sequence;
     const index = sequence -% port.receive_sequence;
@@ -853,14 +855,14 @@ fn peekMachPort(task: *TraceState, body: *const [48]u8, reply: *[96]u8, peek_rep
 
 pub fn wakeMachReceivers(task: *TraceState, member: u32, processes: *TraceProcesses, words: *[scratch_slots]u32) void {
     for (task.event_sources.items) |source| {
-        if (source.filter == EventSource.mach_filter and task.mach_space.portMatches(@intCast(source.ident), member))
+        if (source.filter == EventSource.mach_filter and task.mach_space.?.portMatches(@intCast(source.ident), member))
             _ = triggerEventSource(source.descriptor);
     }
-    for (task.mach_space.mach_receivers.items) |pid| {
+    for (task.mach_space.?.mach_receivers.items) |pid| {
         const thread = processes.getPtr(pid) orelse continue;
         std.debug.assert(thread.timer_wait != null);
         const receive = thread.timer_wait orelse continue;
-        if (!task.mach_space.portMatches(receive.name, member)) continue;
+        if (!task.mach_space.?.portMatches(receive.name, member)) continue;
         const word = &words[receive.slot];
         @atomicStore(u32, word, 1, .release);
         _ = linux.futex_3arg(word, .{ .cmd = .WAKE, .private = false }, 1);
@@ -874,7 +876,7 @@ pub fn sameEndpoint(a: mach.Endpoint, b: mach.Endpoint) bool {
 pub fn guestMachPortAttributes(pid: linux.pid_t, group: linux.pid_t, task: *TraceState, processes: *TraceProcesses, args: [6]usize) isize {
     if (args[0] != mach.task_port) return mach.invalid_destination;
     const name: u32 = @truncate(args[1]);
-    const port = task.mach_space.local_ports.getPtr(name) orelse return 15; // KERN_INVALID_NAME
+    const port = task.mach_space.?.local_ports.getPtr(name) orelse return 15; // KERN_INVALID_NAME
     if (port.kind != .receive or port.semaphore_count != null) return 17; // KERN_INVALID_RIGHT
     var available: u32 = undefined;
     if (!readGuest(pid, args[4], std.mem.asBytes(&available))) return mach.invalid_data;
@@ -889,7 +891,7 @@ pub fn guestMachPortAttributes(pid: linux.pid_t, group: linux.pid_t, task: *Trac
         info[0] = port.queue_limit;
     } else {
         var sets: u32 = 0;
-        for (task.mach_space.port_memberships.items) |membership| {
+        for (task.mach_space.?.port_memberships.items) |membership| {
             if (membership.port == name) sets += 1;
         }
         const identity = port.receiveIdentity(.{ .task = group, .name = name });
@@ -913,14 +915,16 @@ pub fn guestMachPortAttributes(pid: linux.pid_t, group: linux.pid_t, task: *Trac
 
 fn machReceiveOwner(processes: *TraceProcesses, identity: mach.Endpoint) ?mach.Endpoint {
     if (processes.getPtr(identity.task)) |task| {
-        if (task.mach_space.local_ports.getPtr(identity.name)) |port| {
+        const found = if (task.mach_space) |space| space.local_ports.getPtr(identity.name) else null;
+        if (found) |port| {
             if (port.kind == .receive and sameEndpoint(port.receiveIdentity(identity), identity))
                 return identity;
         }
     }
     var tasks = processes.iterator();
     while (tasks.next()) |task| {
-        var ports = task.value_ptr.mach_space.local_ports.iterator();
+        const space = task.value_ptr.mach_space orelse continue;
+        var ports = space.local_ports.iterator();
         while (ports.next()) |entry| {
             const port = entry.value_ptr;
             if (port.kind == .receive and port.receive_identity != null and sameEndpoint(port.receive_identity.?, identity))
@@ -933,7 +937,8 @@ fn machReceiveOwner(processes: *TraceProcesses, identity: mach.Endpoint) ?mach.E
 fn machReceiveInTransit(processes: *TraceProcesses, identity: mach.Endpoint) ?*mach.LocalPort {
     var tasks = processes.valueIterator();
     while (tasks.next()) |task| {
-        var ports = task.mach_space.local_ports.valueIterator();
+        const space = task.mach_space orelse continue;
+        var ports = space.local_ports.valueIterator();
         while (ports.next()) |port| {
             for (0..port.message_count) |offset| {
                 const message = &port.messages[(port.message_head + offset) % port.messages.len];
@@ -954,21 +959,21 @@ test "Mach send routing resolves the current owner of a receive identity" {
     var processes: TraceProcesses = .empty;
     defer processes.deinit(allocator);
     const cwd = try WorkingDirectory.init("/");
-    try processes.put(allocator, 10, .{ .working_directory = cwd });
-    try processes.put(allocator, 20, .{ .working_directory = cwd });
+    var server = MachServer.init(allocator);
+    defer server.deinit();
+    try processes.put(allocator, 10, .{ .working_directory = cwd, .mach_space = try server.createTask(10) });
+    try processes.put(allocator, 20, .{ .working_directory = cwd, .mach_space = try server.createTask(20) });
     const old = processes.getPtr(10).?;
     const current = processes.getPtr(20).?;
-    defer old.mach_space.local_ports.deinit(allocator);
-    defer current.mach_space.local_ports.deinit(allocator);
     const identity: mach.Endpoint = .{ .task = 10, .name = 30 };
     const new_owner: mach.Endpoint = .{ .task = 20, .name = 40 };
-    try old.mach_space.local_ports.put(allocator, 30, .{});
+    try old.mach_space.?.local_ports.put(allocator, 30, .{});
     try std.testing.expectEqual(identity, machReceiveOwner(&processes, identity).?);
-    old.mach_space.local_ports.getPtr(30).?.* = .{ .kind = .send, .refs = 1, .target = identity };
-    try current.mach_space.local_ports.put(allocator, 40, .{ .receive_identity = identity });
+    old.mach_space.?.local_ports.getPtr(30).?.* = .{ .kind = .send, .refs = 1, .target = identity };
+    try current.mach_space.?.local_ports.put(allocator, 40, .{ .receive_identity = identity });
     try std.testing.expectEqual(new_owner, machReceiveOwner(&processes, identity).?);
     try std.testing.expect(machReceiveOwner(&processes, new_owner) == null);
-    _ = current.mach_space.local_ports.remove(40);
+    _ = current.mach_space.?.local_ports.remove(40);
     try std.testing.expect(machReceiveOwner(&processes, identity) == null);
 }
 
@@ -987,7 +992,8 @@ fn hasMachSendRights(processes: *TraceProcesses, endpoint: mach.Endpoint) bool {
         for (task.exception_handlers ++ task.thread_exception_handlers) |held| {
             if (held != null and sameEndpoint(held.?.port, endpoint)) return true;
         }
-        var ports = task.mach_space.local_ports.valueIterator();
+        const space = task.mach_space orelse continue;
+        var ports = space.local_ports.valueIterator();
         while (ports.next()) |port| {
             if (port.kind == .send and port.refs != 0) {
                 if (port.target) |target| {
@@ -1016,7 +1022,7 @@ fn hasMachSendRights(processes: *TraceProcesses, endpoint: mach.Endpoint) bool {
 fn queuePortDestroyed(processes: *TraceProcesses, words: *[scratch_slots]u32, task: *TraceState, group: linux.pid_t, name: u32, port: *mach.LocalPort, target: mach.Endpoint) enum { queued, dropped, retry } {
     const owner = machReceiveOwner(processes, target) orelse return .dropped;
     const destination_task = processes.getPtr(owner.task).?;
-    const destination = destination_task.mach_space.local_ports.getPtr(owner.name).?;
+    const destination = destination_task.mach_space.?.local_ports.getPtr(owner.name).?;
     if (destination == port) return .dropped;
     if (destination.message_count == mach.port_queue_limit_kernel) return .retry;
     const allocator = std.heap.page_allocator;
@@ -1057,8 +1063,8 @@ fn queuePortDestroyed(processes: *TraceProcesses, words: *[scratch_slots]u32, ta
     port.* = .{ .kind = .send, .refs = refs, .target = identity, .dead_name_notify = port.dead_name_notify, .send_possible = port.send_possible };
     // The old name has lost its receive right even though the port survives.
     wakeMachReceivers(task, name, processes, words);
-    task.mach_space.removeMemberships(name);
-    if (refs == 0) task.mach_space.removePort(name);
+    task.mach_space.?.removeMemberships(name);
+    if (refs == 0) task.mach_space.?.removePort(name);
     wakeMachReceivers(destination_task, owner.name, processes, words);
     return .queued;
 }
@@ -1069,13 +1075,13 @@ fn queuePortNotification(processes: *TraceProcesses, words: *[scratch_slots]u32,
     const owner = machReceiveOwner(processes, target);
     const receiver_task = if (owner) |receiver| processes.getPtr(receiver.task).? else null;
     const port = if (owner) |receiver|
-        receiver_task.?.mach_space.local_ports.getPtr(receiver.name).?
+        receiver_task.?.mach_space.?.local_ports.getPtr(receiver.name).?
     else
         machReceiveInTransit(processes, target) orelse return .dropped;
     if (port.message_count == mach.port_queue_limit_kernel) {
         if (receiver_task) |receiver| {
-            receiver.mach_space.notification_queue_full = true;
-            receiver.mach_space.notice_waiting = true;
+            receiver.mach_space.?.notification_queue_full = true;
+            receiver.mach_space.?.notice_waiting = true;
         }
         return .retry;
     }
@@ -1104,16 +1110,18 @@ fn queuePortNotification(processes: *TraceProcesses, words: *[scratch_slots]u32,
 /// Let each blocked sender retry when its destination queue has room.
 fn wakeSendWaiters(processes: *TraceProcesses, words: *[scratch_slots]u32) void {
     var receivers = processes.valueIterator();
-    while (receivers.next()) |receiver| receiver.mach_space.notification_queue_full = false;
+    while (receivers.next()) |receiver| {
+        if (receiver.mach_space) |space| space.notification_queue_full = false;
+    }
     var senders = processes.valueIterator();
     while (senders.next()) |sender| {
         const waiting = sender.mach_send_wait orelse continue;
         if (machReceiveOwner(processes, waiting.destination)) |owner| {
             const receiver = processes.getPtr(owner.task).?;
-            const destination = receiver.mach_space.local_ports.getPtr(owner.name).?;
+            const destination = receiver.mach_space.?.local_ports.getPtr(owner.name).?;
             const limit = if (waiting.bypass_limit) mach.port_queue_limit_kernel else destination.queue_limit;
             if (destination.message_count >= limit) {
-                receiver.mach_space.notification_queue_full = true;
+                receiver.mach_space.?.notification_queue_full = true;
                 continue;
             }
         }
@@ -1127,13 +1135,13 @@ fn deliverSendPossible(processes: *TraceProcesses, words: *[scratch_slots]u32, o
     const watched = port.target orelse port.receiveIdentity(owner);
     const owner_endpoint = machReceiveOwner(processes, watched);
     const receiver = if (owner_endpoint) |destination|
-        processes.getPtr(destination.task).?.mach_space.local_ports.getPtr(destination.name)
+        processes.getPtr(destination.task).?.mach_space.?.local_ports.getPtr(destination.name)
     else
         machReceiveInTransit(processes, watched);
     if (receiver) |queue| {
         if (queue.message_count >= queue.queue_limit) {
             if (owner_endpoint) |destination|
-                processes.getPtr(destination.task).?.mach_space.notification_queue_full = true;
+                processes.getPtr(destination.task).?.mach_space.?.notification_queue_full = true;
         }
         if (queue.message_count < queue.queue_limit and
             queuePortNotification(processes, words, target, mach.send_possible_notification, owner.name) != .retry)
@@ -1149,21 +1157,22 @@ fn deliverSendPossible(processes: *TraceProcesses, words: *[scratch_slots]u32, o
 pub fn deliverQueueNotifications(processes: *TraceProcesses, words: *[scratch_slots]u32) void {
     var waiting = processes.valueIterator();
     while (waiting.next()) |task| {
-        if (task.mach_space.notice_waiting) return deliverPortNotifications(processes, words);
+        if (task.mach_space) |space| if (space.notice_waiting) return deliverPortNotifications(processes, words);
     }
     wakeSendWaiters(processes, words);
     var tasks = processes.iterator();
     while (tasks.next()) |task_entry| {
         const task = task_entry.value_ptr;
-        if (!task.mach_space.has_send_possible_armed) continue;
-        task.mach_space.has_send_possible_armed = false;
-        var ports = task.mach_space.local_ports.iterator();
+        const space = task.mach_space orelse continue;
+        if (!space.has_send_possible_armed) continue;
+        space.has_send_possible_armed = false;
+        var ports = space.local_ports.iterator();
         while (ports.next()) |entry| {
             const port = entry.value_ptr;
             const target = port.dead_name_notify orelse continue;
             if (port.send_possible != .armed or port.kind == .dead) continue;
             deliverSendPossible(processes, words, .{ .task = task_entry.key_ptr.*, .name = entry.key_ptr.* }, port, target);
-            if (port.send_possible == .armed) task.mach_space.has_send_possible_armed = true;
+            if (port.send_possible == .armed) space.has_send_possible_armed = true;
         }
     }
 }
@@ -1174,18 +1183,21 @@ pub fn deliverReceiveNotifications(processes: *TraceProcesses, words: *[scratch_
 
 pub fn deliverPortNotifications(processes: *TraceProcesses, words: *[scratch_slots]u32) void {
     var waiting = processes.valueIterator();
-    while (waiting.next()) |task| task.mach_space.notice_waiting = false;
+    while (waiting.next()) |task| {
+        if (task.mach_space) |space| space.notice_waiting = false;
+    }
     wakeSendWaiters(processes, words);
     var tasks = processes.iterator();
     while (tasks.next()) |task_entry| {
         const task = task_entry.value_ptr;
-        if (!task.mach_space.has_port_notification_watch) continue;
-        task.mach_space.has_port_notification_watch = false;
-        var ports = task.mach_space.local_ports.iterator();
+        const space = task.mach_space orelse continue;
+        if (!space.has_port_notification_watch) continue;
+        space.has_port_notification_watch = false;
+        var ports = space.local_ports.iterator();
         while (ports.next()) |entry| {
             const port = entry.value_ptr;
             if (port.dead_name_notify) |target| {
-                task.mach_space.has_port_notification_watch = true;
+                space.has_port_notification_watch = true;
                 if (port.kind == .send and port.target != null and
                     machReceiveOwner(processes, port.target.?) == null and machReceiveInTransit(processes, port.target.?) == null)
                 {
@@ -1205,7 +1217,7 @@ pub fn deliverPortNotifications(processes: *TraceProcesses, words: *[scratch_slo
             }
             const notification = port.no_senders orelse continue;
             if (port.kind != .receive) continue;
-            task.mach_space.has_port_notification_watch = true;
+            space.has_port_notification_watch = true;
             if (port.make_send_count < notification.sync or port.refs != 0) continue;
             const endpoint: mach.Endpoint = .{ .task = task_entry.key_ptr.*, .name = entry.key_ptr.* };
             if (hasMachSendRights(processes, port.receiveIdentity(endpoint))) continue;
@@ -1270,7 +1282,7 @@ fn beginMachReceive(pid: linux.pid_t, regs: *Registers, state: *TraceState, task
     receive.slot = @ctz(~used);
     if (receive.slot == scratch_slots) return mach.receive_vm_space;
     const wait_args = machWaitArguments(pid, task_state, receive, scratch_address, &words[receive.slot]) orelse return mach.invalid_data;
-    task_state.mach_space.trackReceiver(pid) catch return mach.receive_vm_space;
+    task_state.mach_space.?.trackReceiver(pid) catch return mach.receive_vm_space;
     setArguments(regs, wait_args);
     host_number.* = @backingInt(linux.SYS.futex);
     state.timer_wait = receive;
@@ -1353,7 +1365,7 @@ fn bootstrapMessage(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, 
     };
     const bytes = mach.bootstrapReply(id, port, if (endpoint) |target| target.task else task_pid, trusted_service, &reply);
     if (!writeGuest(pid, address, bytes)) {
-        task.mach_space.removePort(port);
+        task.mach_space.?.removePort(port);
         if (owned_name) |key| allocator.free(key);
         return mach.invalid_data;
     }
@@ -1378,7 +1390,7 @@ fn launchdRootBootstrap(processes: *TraceProcesses) ?mach.Endpoint {
 
 /// Answers a look up of the security service that goes to launchd. Returns null for every other message.
 fn launchdKeychainLookup(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceState, processes: *TraceProcesses, destination: u32, id: u32, address: usize, sent_size: usize, capacity: usize, kernel_log: *sysctl.KernelMessages) ?isize {
-    const right = task.mach_space.local_ports.get(destination) orelse return null;
+    const right = task.mach_space.?.local_ports.get(destination) orelse return null;
     const target = right.target orelse return null;
     const root = launchdRootBootstrap(processes) orelse return null;
     var input: [188]u8 = undefined;
@@ -1402,7 +1414,7 @@ fn launchdKeychainLookup(pid: linux.pid_t, task_pid: linux.pid_t, task: *TraceSt
     const port = allocateLocalPort(pid, null, .{ .kind = .send, .refs = 1, .target = host_keychain_endpoint }, task) orelse return mach.receive_vm_space;
     const bytes = mach.bootstrapReply(id, port, host_keychain_endpoint.task, false, &reply);
     if (!writeGuest(pid, address, bytes)) {
-        task.mach_space.removePort(port);
+        task.mach_space.?.removePort(port);
         return mach.invalid_data;
     }
     kernel_log.print("Keychain: pid {d} security service look up served by host bridge\n", .{task_pid});
@@ -1418,10 +1430,10 @@ test "host keychain lookup decision" {
 }
 
 pub fn builtinSendRefs(task: *TraceState, processes: *TraceProcesses, group: linux.pid_t, name: u32) ?*u16 {
-    if (name == mach.task_port) return &task.mach_space.task_port_refs;
-    if (name == mach.host_port) return &task.mach_space.host_port_refs;
+    if (name == mach.task_port) return &task.mach_space.?.task_port_refs;
+    if (name == mach.host_port) return &task.mach_space.?.host_port_refs;
     if (name == mach.thread_port) return &task.thread_port_refs;
-    if (name < thread_port_base or name >= thread_port_limit or task.mach_space.local_ports.contains(name)) return null;
+    if (name < thread_port_base or name >= thread_port_limit or task.mach_space.?.local_ports.contains(name)) return null;
     var entries = processes.valueIterator();
     while (entries.next()) |thread| {
         if (thread.thread_port_name == name and thread.thread_group == group and thread.exit_status == null)
@@ -1464,8 +1476,8 @@ fn parseMachPortDescriptors(payload: []const u8, offsets: []const usize, task: *
             }
         }
         if (name == mach.task_port) {
-            if ((descriptor[10] != 17 and descriptor[10] != 19) or task.mach_space.task_port_refs == 0 or
-                (descriptor[10] == 17 and moves > task.mach_space.task_port_refs)) return null;
+            if ((descriptor[10] != 17 and descriptor[10] != 19) or task.mach_space.?.task_port_refs == 0 or
+                (descriptor[10] == 17 and moves > task.mach_space.?.task_port_refs)) return null;
             right.* = .{ .task = .{ .task = pid, .name = task.task_generation } };
             continue;
         }
@@ -1479,7 +1491,7 @@ fn parseMachPortDescriptors(payload: []const u8, offsets: []const usize, task: *
             } else return null;
             continue;
         }
-        const port = task.mach_space.local_ports.getPtr(name) orelse return null;
+        const port = task.mach_space.?.local_ports.getPtr(name) orelse return null;
         if (port.timer) return null;
         if (port.kind == .task) {
             if ((descriptor[10] != 17 and descriptor[10] != 19) or port.refs == 0 or
@@ -1631,7 +1643,7 @@ fn copyMachOutOfLine(pid: linux.pid_t, allocator: std.mem.Allocator, payload: []
                     } else return error.InvalidDescriptor;
                     continue;
                 }
-                const port = sender.task.mach_space.local_ports.getPtr(name) orelse return error.InvalidDescriptor;
+                const port = sender.task.mach_space.?.local_ports.getPtr(name) orelse return error.InvalidDescriptor;
                 if (port.timer or port.semaphore_count != null or
                     (port.kind != .receive and (make_send or port.kind != .send)) or
                     (!make_send and port.refs == 0) or (move_send and moves > port.refs)) return error.InvalidDescriptor;
@@ -1719,7 +1731,8 @@ pub const KeychainJob = struct {
         defer if (!delivered) reply.deinit(std.heap.page_allocator);
         const task = processes.getPtr(self.recipient.task) orelse return;
         if (task.task_generation != self.generation) return;
-        const port = task.mach_space.local_ports.getPtr(self.recipient.name) orelse return;
+        const space = task.mach_space orelse return;
+        const port = space.local_ports.getPtr(self.recipient.name) orelse return;
         const identity = port.receiveIdentity(self.recipient);
         if (port.kind != .receive or identity.task != self.identity.task or identity.name != self.identity.name or
             port.message_count == mach.port_queue_limit_kernel) return;
@@ -1737,7 +1750,7 @@ pub const KeychainJob = struct {
 fn queueHostKeychainReply(pid: linux.pid_t, address: usize, sent_size: usize, id: u32, bits: u32, reply_identity: ?mach.Endpoint, reply_name: u32, task_pid: linux.pid_t, task: *TraceState, host: SecretService.Host, job: *KeychainJob, kernel_log: *sysctl.KernelMessages) ?isize {
     const executable = task.executable_identity orelse return null;
     const target = reply_identity orelse return null;
-    const port = task.mach_space.local_ports.getPtr(reply_name) orelse return null;
+    const port = task.mach_space.?.local_ports.getPtr(reply_name) orelse return null;
     var payload: [56]u8 = undefined;
     if (id != 0 or bits & mach.LocalMessage.complex_bit == 0 or sent_size != 24 + payload.len or
         !readGuest(pid, address + 24, &payload)) return null;
@@ -2077,7 +2090,7 @@ fn exceptionPortsChange(task: *TraceState, task_pid: linux.pid_t, request: Excep
     const behavior = exception_message.Behavior.parse(request.behavior) orelse return .{ .code = 4, .handler = null };
     if (!arm or (behavior.state and armStateHeader(request.flavor) == null))
         return .{ .code = 46, .handler = null }; // KERN_NOT_SUPPORTED
-    const port = task.mach_space.local_ports.getPtr(request.name) orelse return .{ .code = 4, .handler = null };
+    const port = task.mach_space.?.local_ports.getPtr(request.name) orelse return .{ .code = 4, .handler = null };
     if ((port.kind != .receive and port.kind != .send) or port.refs == 0) return .{ .code = 4, .handler = null };
     return .{ .code = 0, .handler = .{
         .port = port.target orelse port.receiveIdentity(.{ .task = task_pid, .name = request.name }),
@@ -2143,7 +2156,7 @@ fn queueMachException(processes: *TraceProcesses, words: *[scratch_slots]u32, ha
     const behavior = exception_message.Behavior.parse(handler.behavior) orelse return null;
     const owner = machReceiveOwner(processes, handler.port) orelse return null;
     const receiver_task = processes.getPtr(owner.task).?;
-    const port = receiver_task.mach_space.local_ports.getPtr(owner.name).?;
+    const port = receiver_task.mach_space.?.local_ports.getPtr(owner.name).?;
     if (port.message_count >= mach.port_queue_limit_kernel) return null;
     const allocator = std.heap.page_allocator;
     port.reserveMessage(allocator) catch return null;
@@ -2227,7 +2240,8 @@ fn machExceptionPending(processes: *TraceProcesses, state: *TraceState) bool {
     const right: mach.Endpoint = .{ .task = 0, .name = wait.reply };
     var tasks = processes.valueIterator();
     while (tasks.next()) |task| {
-        var ports = task.mach_space.local_ports.valueIterator();
+        const space = task.mach_space orelse continue;
+        var ports = space.local_ports.valueIterator();
         while (ports.next()) |port| {
             if (port.kind == .send_once and port.target != null and sameEndpoint(port.target.?, right)) return true;
         }
@@ -2251,7 +2265,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
     if (!msg2 and (args[2] < 24 or !readGuest(pid, address, request_bytes[0..24]))) return mach.invalid_data;
     const sent_size = if (msg2) args[2] >> 32 else args[2];
     const destination: u32 = if (msg2) @truncate(args[3]) else std.mem.readInt(u32, request_bytes[8..12], .little);
-    if (destination == mach.host_port and task_state.mach_space.host_port_refs == 0) return mach.invalid_destination;
+    if (destination == mach.host_port and task_state.mach_space.?.host_port_refs == 0) return mach.invalid_destination;
     const message_id = if (msg2) args[4] >> 32 else std.mem.readInt(u32, request_bytes[20..24], .little);
     const task_pid = state.thread_group orelse pid;
     if (destination == mach.bootstrap_port and options & 3 == 3)
@@ -2280,7 +2294,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             .receive_size = receive_size,
         })) |result| return result;
         if (framebuffer_session) |display| {
-            if (task_state.mach_space.local_ports.get(destination)) |port| {
+            if (task_state.mach_space.?.local_ports.get(destination)) |port| {
                 if (port.kind == .framebuffer_connection) switch (id) {
                     2863 => return mapFramebuffer(pid, task_pid, regs, state, processes, host_number, display, destination, address, sent_size, receive_size),
                     2864 => return unmapFramebuffer(pid, regs, state, task_state, host_number, display.geometry, destination, address, sent_size, receive_size),
@@ -2293,7 +2307,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             return result;
         }
         if (id == 3405) { // task_info: a task name permits metadata queries.
-            if (task_state.mach_space.local_ports.getPtr(destination)) |right| {
+            if (task_state.mach_space.?.local_ports.getPtr(destination)) |right| {
                 if (right.kind == .task) {
                     const identity = right.target orelse return mach.invalid_destination;
                     const owner = processes.getPtr(identity.task) orelse return mach.invalid_destination;
@@ -2310,7 +2324,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             }
         }
     }
-    if (task_state.mach_space.clock_port == destination) {
+    if (task_state.mach_space.?.clock_port == destination) {
         if (message_id != 1000 or options & 3 != 3) return mach.invalid_destination;
         if (sent_size != 24) return mach.invalid_data;
         var reply: [96]u8 = undefined;
@@ -2318,10 +2332,10 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if (bytes.len > receive_size) return mach.receive_too_large;
         return if (writeGuest(pid, address, bytes)) 0 else mach.invalid_data;
     }
-    if (options & 3 == 1 or task_state.mach_space.local_ports.contains(destination)) {
+    if (options & 3 == 1 or task_state.mach_space.?.local_ports.contains(destination)) {
         if (sent_size < 24 or sent_size > 24 + mach.LocalMessage.payload_capacity) return mach.invalid_data;
         const bits: u32 = if (msg2) @truncate(args[2]) else std.mem.readInt(u32, request_bytes[0..4], .little);
-        const destination_right = task_state.mach_space.local_ports.getPtr(destination) orelse return mach.invalid_destination;
+        const destination_right = task_state.mach_space.?.local_ports.getPtr(destination) orelse return mach.invalid_destination;
         const disposition = bits & 0xff;
         const move_send = disposition == 17; // MOVE_SEND
         const once = disposition == 18; // MOVE_SEND_ONCE
@@ -2338,7 +2352,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         };
         const reply_target: u32 = if (local == 0) 0 else if (msg2) @truncate(args[3] >> 32) else std.mem.readInt(u32, request_bytes[12..16], .little);
         const reply_identity = if (local != 0) blk: {
-            const response_port = task_state.mach_space.local_ports.getPtr(reply_target) orelse return mach.invalid_data;
+            const response_port = task_state.mach_space.?.local_ports.getPtr(reply_target) orelse return mach.invalid_data;
             if (response_port.kind != .receive or response_port.semaphore_count != null) return mach.invalid_data;
             break :blk response_port.receiveIdentity(.{ .task = task_pid, .name = reply_target });
         } else null;
@@ -2350,7 +2364,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const identity = destination_right.target orelse destination_right.receiveIdentity(.{ .task = task_pid, .name = destination });
         if (once and identity.task == 0) {
             if (finishMachException(processes, identity.name, pid, address, sent_size)) |result| {
-                task_state.mach_space.removePort(destination);
+                task_state.mach_space.?.removePort(destination);
                 if (result != 0 or options & 3 == 1) return result;
                 return beginMachReceive(pid, regs, state, task_state, scratch_address, host_number, processes, wake_words, args, receive_size);
             }
@@ -2368,14 +2382,14 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         }
         const endpoint = machReceiveOwner(processes, identity);
         const port = if (endpoint) |owner|
-            processes.getPtr(owner.task).?.mach_space.local_ports.getPtr(owner.name).?
+            processes.getPtr(owner.task).?.mach_space.?.local_ports.getPtr(owner.name).?
         else
             machReceiveInTransit(processes, identity) orelse return mach.invalid_destination;
         if (port.kind != .receive or port.semaphore_count != null) return mach.invalid_destination;
         if (port.message_count >= port.queue_limit and options & 0x80 != 0 and destination_right.send_possible == .registered) {
             destination_right.send_possible = .armed;
-            task_state.mach_space.has_send_possible_armed = true;
-            if (endpoint) |owner| processes.getPtr(owner.task).?.mach_space.notification_queue_full = true;
+            task_state.mach_space.?.has_send_possible_armed = true;
+            if (endpoint) |owner| processes.getPtr(owner.task).?.mach_space.?.notification_queue_full = true;
         }
         const bypass_limit = once or make_once;
         const limit = if (bypass_limit) mach.port_queue_limit_kernel else port.queue_limit;
@@ -2406,7 +2420,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             @atomicStore(u32, word, 0, .release);
             const operation: u32 = @bitCast(linux.FUTEX_OP{ .cmd = .WAIT_BITSET, .private = false });
             state.mach_send_wait = .{ .registers = regs.*, .destination = identity, .deadline = deadline, .slot = slot, .bypass_limit = bypass_limit };
-            processes.getPtr(owner.task).?.mach_space.notification_queue_full = true;
+            processes.getPtr(owner.task).?.mach_space.?.notification_queue_full = true;
             setArguments(regs, .{ @intFromPtr(word), operation, 0, until_address, 0, std.math.maxInt(u32) });
             host_number.* = @backingInt(linux.SYS.futex);
             return 0;
@@ -2508,7 +2522,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                 for (region.send_rights.?, 0..) |right, index| {
                     if (right == null) continue;
                     const name = std.mem.readInt(u32, region.bytes[index * 4 ..][0..4], .little);
-                    task_state.mach_space.local_ports.getPtr(name).?.make_send_count +%= 1;
+                    task_state.mach_space.?.local_ports.getPtr(name).?.make_send_count +%= 1;
                 }
             }
             if (region.move_send) {
@@ -2517,15 +2531,15 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                     if (memory != null) {
                         dropMachMemoryRight(task_state, name);
                     } else if (right != null) {
-                        const held = task_state.mach_space.local_ports.getPtr(name).?;
+                        const held = task_state.mach_space.?.local_ports.getPtr(name).?;
                         held.refs -= 1;
-                        if (held.kind == .send and held.refs == 0) task_state.mach_space.removePort(name);
+                        if (held.kind == .send and held.refs == 0) task_state.mach_space.?.removePort(name);
                     }
                 }
             }
         };
         if (make_send) port.make_send_count +%= 1;
-        if (local == 20) task_state.mach_space.local_ports.getPtr(reply_target).?.make_send_count +%= 1;
+        if (local == 20) task_state.mach_space.?.local_ports.getPtr(reply_target).?.make_send_count +%= 1;
         if (descriptors) |rights| {
             const size = mach.LocalMessage.port_descriptor_size;
             for (rights, layout.ports) |transferred, offset| {
@@ -2533,7 +2547,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                 const descriptor = payload[offset..][0..size];
                 const name = std.mem.readInt(u32, descriptor[0..4], .little);
                 if (transferred == .receive) {
-                    const right = task_state.mach_space.local_ports.getPtr(name).?;
+                    const right = task_state.mach_space.?.local_ports.getPtr(name).?;
                     const moved = transferred.receive.?;
                     moved.* = right.*;
                     const moved_identity = right.receiveIdentity(.{ .task = task_pid, .name = name });
@@ -2544,18 +2558,18 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                     const refs = right.refs;
                     right.* = .{ .kind = .send, .refs = refs, .target = moved_identity, .dead_name_notify = right.dead_name_notify, .send_possible = right.send_possible };
                     wakeMachReceivers(task_state, name, processes, wake_words);
-                    task_state.mach_space.removeMemberships(name);
+                    task_state.mach_space.?.removeMemberships(name);
                     // Removing a different entry does not relocate hash-map values.
-                    if (refs == 0) task_state.mach_space.removePort(name);
+                    if (refs == 0) task_state.mach_space.?.removePort(name);
                     continue;
                 }
                 if (descriptor[10] == 18) {
-                    task_state.mach_space.removePort(name);
+                    task_state.mach_space.?.removePort(name);
                     continue;
                 }
                 if (descriptor[10] != 17 and descriptor[10] != 20) continue;
                 if (descriptor[10] == 20) {
-                    task_state.mach_space.local_ports.getPtr(name).?.make_send_count +%= 1;
+                    task_state.mach_space.?.local_ports.getPtr(name).?.make_send_count +%= 1;
                     continue;
                 }
                 if (transferred == .memory) {
@@ -2563,20 +2577,20 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                     continue;
                 }
                 if (name == mach.task_port) {
-                    task_state.mach_space.task_port_refs -= 1;
+                    task_state.mach_space.?.task_port_refs -= 1;
                     continue;
                 }
-                const right = task_state.mach_space.local_ports.getPtr(name).?;
+                const right = task_state.mach_space.?.local_ports.getPtr(name).?;
                 right.refs -= 1;
-                if ((right.kind == .send or right.kind == .task) and right.refs == 0) task_state.mach_space.removePort(name);
+                if ((right.kind == .send or right.kind == .task) and right.refs == 0) task_state.mach_space.?.removePort(name);
             }
         }
         if (once) {
-            task_state.mach_space.removePort(destination);
+            task_state.mach_space.?.removePort(destination);
         } else if (move_send) {
             destination_right.refs -= 1;
             if (destination_right.kind == .send and destination_right.refs == 0)
-                task_state.mach_space.removePort(destination);
+                task_state.mach_space.?.removePort(destination);
             deliverPortNotifications(processes, wake_words);
         }
         if (endpoint) |owner|
@@ -2630,7 +2644,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                 break;
             }
             if (slot.* != .none) continue;
-            const port = task_state.mach_space.local_ports.getPtr(name) orelse break :blk mach.vmReply(3403, null, null, 17, &reply);
+            const port = task_state.mach_space.?.local_ports.getPtr(name) orelse break :blk mach.vmReply(3403, null, null, 17, &reply);
             if ((port.kind != .send and port.kind != .receive) or port.refs == 0 or port.semaphore_count != null)
                 break :blk mach.vmReply(3403, null, null, 17, &reply);
             slot.* = .{ .endpoint = port.target orelse port.receiveIdentity(.{ .task = task_pid, .name = name }) };
@@ -2651,7 +2665,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             if (name >= mach.memory_port_base and name < mach.memory_port_limit)
                 dropMachMemoryRight(task_state, name)
             else if (name != 0)
-                task_state.mach_space.removePort(name);
+                task_state.mach_space.?.removePort(name);
         };
         for (&task_state.registered_ports, &names) |*slot, *name| switch (slot.*) {
             .none => {},
@@ -2689,7 +2703,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                 break :blk mach.vmReply(3409, null, null, 6, &reply);
             const message = mach.portReply(3409, port_name, &reply);
             if (message.len > receive_size or !writeGuest(pid, address, message)) {
-                task_state.mach_space.removePort(port_name);
+                task_state.mach_space.?.removePort(port_name);
                 return if (message.len > receive_size) mach.receive_too_large else mach.invalid_data;
             }
             return 0;
@@ -2715,10 +2729,10 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         }, task_state) orelse break :blk mach.vmReply(3409, null, null, 6, &reply);
         const message = mach.portReply(3409, port_name, &reply);
         var delivered = false;
-        defer if (!local and !delivered) task_state.mach_space.removePort(port_name);
+        defer if (!local and !delivered) task_state.mach_space.?.removePort(port_name);
         if (message.len > receive_size) return mach.receive_too_large;
         if (!writeGuest(pid, address, message)) return mach.invalid_data;
-        if (local) task_state.mach_space.local_ports.getPtr(port_name).?.refs +|= 1;
+        if (local) task_state.mach_space.?.local_ports.getPtr(port_name).?.refs +|= 1;
         delivered = true;
         return 0;
     } else if (destination == mach.task_port and message_id == 3410) blk: { // task_set_special_port
@@ -2734,7 +2748,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if (extra) |index| {
             var target: ?mach.Endpoint = null;
             if (name != 0) {
-                const port = task_state.mach_space.local_ports.getPtr(name) orelse break :blk mach.vmReply(3410, null, null, 17, &reply);
+                const port = task_state.mach_space.?.local_ports.getPtr(name) orelse break :blk mach.vmReply(3410, null, null, 17, &reply);
                 if ((port.kind != .receive and port.kind != .send) or port.refs == 0 or port.semaphore_count != null)
                     break :blk mach.vmReply(3410, null, null, 17, &reply);
                 target = port.target orelse port.receiveIdentity(.{ .task = task_pid, .name = name });
@@ -2747,7 +2761,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             return 0;
         }
         const replacement: @FieldType(TraceState, "bootstrap_port") = if (name == 0) .none else replacement: {
-            const port = task_state.mach_space.local_ports.getPtr(name) orelse break :blk mach.vmReply(3410, null, null, 17, &reply); // KERN_INVALID_RIGHT
+            const port = task_state.mach_space.?.local_ports.getPtr(name) orelse break :blk mach.vmReply(3410, null, null, 17, &reply); // KERN_INVALID_RIGHT
             if ((port.kind != .receive and port.kind != .send) or port.refs == 0 or port.semaphore_count != null)
                 break :blk mach.vmReply(3410, null, null, 17, &reply);
             break :replacement .{ .endpoint = port.target orelse port.receiveIdentity(.{ .task = task_pid, .name = name }) };
@@ -2788,7 +2802,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if (sent_size != request_bytes.len or !readGuest(pid, address, &request_bytes)) return mach.invalid_data;
         const name = std.mem.readInt(u32, request_bytes[32..36], .little);
         const disposition = std.mem.readInt(u32, request_bytes[36..40], .little);
-        const port = task_state.mach_space.local_ports.getPtr(name) orelse
+        const port = task_state.mach_space.?.local_ports.getPtr(name) orelse
             break :blk mach.vmReply(mach.port_extract_right_id, null, null, 15, &reply); // KERN_INVALID_NAME
         switch (disposition) {
             19 => if ((port.kind != .send and port.kind != .receive) or port.refs == 0)
@@ -2805,7 +2819,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             const message = mach.portReply(mach.port_extract_right_id, extracted, &reply);
             reply[38] = 18; // MACH_MSG_TYPE_PORT_SEND_ONCE
             if (!writeGuest(pid, address, message)) {
-                task_state.mach_space.removePort(extracted);
+                task_state.mach_space.?.removePort(extracted);
                 return mach.invalid_data;
             }
             return 0;
@@ -2825,7 +2839,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const name = std.mem.readInt(u32, body[32..36], .little);
         const message = mach.vmReply(id, null, null, 0, &reply);
         if (message.len > receive_size) return mach.receive_too_large;
-        const port = task_state.mach_space.local_ports.getPtr(name) orelse
+        const port = task_state.mach_space.?.local_ports.getPtr(name) orelse
             break :blk mach.vmReply(id, null, null, 15, &reply); // KERN_INVALID_NAME
         if (port.guard != null)
             break :blk mach.vmReply(id, null, null, 17, &reply); // KERN_INVALID_RIGHT
@@ -2854,8 +2868,8 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                 }
             };
             wakeMachReceivers(task_state, name, processes, wake_words);
-            task_state.mach_space.removeMemberships(name);
-            task_state.mach_space.removePort(name);
+            task_state.mach_space.?.removeMemberships(name);
+            task_state.mach_space.?.removePort(name);
         }
         deliverPortNotifications(processes, wake_words);
         break :blk message;
@@ -2872,7 +2886,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             (name >= thread_port_base and name < thread_port_limit))
         {
             if (right >= 6) break :blk mach.portRefsReply(null, 18, &reply);
-            const port = task_state.mach_space.local_ports.get(name) orelse break :blk mach.portRefsReply(null, 15, &reply);
+            const port = task_state.mach_space.?.local_ports.get(name) orelse break :blk mach.portRefsReply(null, 15, &reply);
             break :blk mach.portRefsReply(port.references(right), 0, &reply);
         }
         if (name < mach.memory_port_base or name >= mach.memory_port_limit) return mach.invalid_destination;
@@ -2889,14 +2903,14 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         var body: [36]u8 = undefined;
         if (sent_size != body.len or !readGuest(pid, address, &body)) return mach.invalid_data;
         const name = std.mem.readInt(u32, body[32..36], .little);
-        const port = task_state.mach_space.local_ports.get(name);
+        const port = task_state.mach_space.?.local_ports.get(name);
         if (port == null or port.?.kind != .set) {
             const failure = mach.vmReply(mach.port_get_set_status_id, null, null, if (port == null) 15 else 17, &reply);
             if (failure.len > receive_size) return mach.receive_too_large;
             return if (writeGuest(pid, address, failure)) 0 else mach.invalid_data;
         }
         var count: u32 = 0;
-        for (task_state.mach_space.port_memberships.items) |membership| {
+        for (task_state.mach_space.?.port_memberships.items) |membership| {
             if (membership.set == name) count += 1;
         }
         const response = mach.portSetStatusReply(count, &reply);
@@ -2907,7 +2921,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         var kept = false;
         defer if (!kept) allocator.free(members);
         var index: usize = 0;
-        for (task_state.mach_space.port_memberships.items) |membership| {
+        for (task_state.mach_space.?.port_memberships.items) |membership| {
             if (membership.set != name) continue;
             members[index] = membership.port;
             index += 1;
@@ -2925,10 +2939,10 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const flavor = std.mem.readInt(u32, body[36..40], .little);
         const count = std.mem.readInt(u32, body[40..44], .little);
         if (flavor != 2 or count < 10) break :blk mach.vmReply(id, null, null, 4, &reply);
-        const port = task_state.mach_space.local_ports.get(name) orelse break :blk mach.vmReply(id, null, null, 15, &reply);
+        const port = task_state.mach_space.?.local_ports.get(name) orelse break :blk mach.vmReply(id, null, null, 15, &reply);
         if (port.kind != .receive) break :blk mach.vmReply(id, null, null, 17, &reply);
         var sets: u32 = 0;
-        for (task_state.mach_space.port_memberships.items) |membership| {
+        for (task_state.mach_space.?.port_memberships.items) |membership| {
             if (membership.port == name) sets += 1;
         }
         break :blk mach.portReceiveStatusReply(.{
@@ -2945,7 +2959,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const limit = if (count == 1) std.mem.readInt(u32, body[44..48], .little) else 0;
         if (!((flavor == 1 and count == 1 and limit <= mach.port_queue_limit_max) or (flavor == 5 and count == 0)))
             break :blk mach.vmReply(mach.port_set_attributes_id, null, null, 4, &reply); // KERN_INVALID_ARGUMENT
-        const port = task_state.mach_space.local_ports.getPtr(name) orelse
+        const port = task_state.mach_space.?.local_ports.getPtr(name) orelse
             break :blk mach.vmReply(mach.port_set_attributes_id, null, null, 15, &reply); // KERN_INVALID_NAME
         if (port.kind != .receive or port.semaphore_count != null)
             break :blk mach.vmReply(mach.port_set_attributes_id, null, null, 17, &reply); // KERN_INVALID_RIGHT
@@ -2970,7 +2984,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             (!dead_name and !destroyed and id != mach.no_senders_notification) or (notify != 0 and body[38] != 21) or
             (destroyed and (sync != 0 or notify == name)))
             break :blk mach.vmReply(mach.port_request_notification_id, null, null, 4, &reply);
-        const watched = task_state.mach_space.local_ports.getPtr(name) orelse
+        const watched = task_state.mach_space.?.local_ports.getPtr(name) orelse
             break :blk mach.vmReply(mach.port_request_notification_id, null, null, 15, &reply);
         if ((!dead_name and watched.kind != .receive) or
             (dead_name and watched.kind != .send and watched.kind != .dead and watched.kind != .receive) or watched.semaphore_count != null)
@@ -2984,7 +2998,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
                 break :blk mach.vmReply(mach.port_request_notification_id, null, null, 4, &reply);
         }
         const notify_destination = if (notify != 0) destination: {
-            const receiver = task_state.mach_space.local_ports.getPtr(notify) orelse
+            const receiver = task_state.mach_space.?.local_ports.getPtr(notify) orelse
                 break :blk mach.vmReply(mach.port_request_notification_id, null, null, 15, &reply);
             if (receiver.kind != .receive or receiver.semaphore_count != null)
                 break :blk mach.vmReply(mach.port_request_notification_id, null, null, 17, &reply);
@@ -2999,21 +3013,21 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             0;
         const bytes = mach.notificationReply(previous, &reply);
         if (!writeGuest(pid, address, bytes)) {
-            if (previous != 0) task_state.mach_space.removePort(previous);
+            if (previous != 0) task_state.mach_space.?.removePort(previous);
             return mach.invalid_data;
         }
-        const port = task_state.mach_space.local_ports.getPtr(name).?;
+        const port = task_state.mach_space.?.local_ports.getPtr(name).?;
         if (destroyed) {
             port.port_destroyed_notify = notify_destination;
         } else if (dead_name) {
             port.dead_name_notify = notify_destination;
             port.send_possible = if (!send_possible or notify_destination == null) .none else if (sync != 0) .armed else .registered;
-            if (port.send_possible == .armed) task_state.mach_space.has_send_possible_armed = true;
+            if (port.send_possible == .armed) task_state.mach_space.?.has_send_possible_armed = true;
         } else {
             port.no_senders = if (notify_destination) |receiver| .{ .sync = sync, .destination = receiver } else null;
         }
         if (notify_destination != null) {
-            task_state.mach_space.has_port_notification_watch = true;
+            task_state.mach_space.?.has_port_notification_watch = true;
             deliverPortNotifications(processes, wake_words);
         }
         return 0;
@@ -3248,19 +3262,19 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const clock_id = std.mem.readInt(u32, request_bytes[32..36], .little);
         if (clock_id != 0) return mach.invalid_destination;
         if (receive_size < 48) return mach.receive_too_large;
-        const existing = task_state.mach_space.clock_port;
+        const existing = task_state.mach_space.?.clock_port;
         const name = existing orelse allocateLocalPort(pid, null, .{ .kind = .clock }, task_state) orelse return mach.receive_vm_space;
         if (!writeGuest(pid, address, mach.portReply(206, name, &reply))) {
-            if (existing == null) task_state.mach_space.removePort(name);
+            if (existing == null) task_state.mach_space.?.removePort(name);
             return mach.invalid_data;
         }
-        task_state.mach_space.clock_port = name;
+        task_state.mach_space.?.clock_port = name;
         if (existing == null) syscall_gate.publishClockPort(pid, name);
-        task_state.mach_space.clock_slot_stale = false;
-        task_state.mach_space.local_ports.getPtr(name).?.refs +|= 1;
+        task_state.mach_space.?.clock_slot_stale = false;
+        task_state.mach_space.?.local_ports.getPtr(name).?.refs +|= 1;
         return 0;
     } else if (destination == mach.task_port and (message_id == mach.task_policy_set_id or message_id == mach.task_policy_get_id)) blk: {
-        if (task_state.mach_space.task_port_refs == 0) return mach.invalid_destination;
+        if (task_state.mach_space.?.task_port_refs == 0) return mach.invalid_destination;
         const id: u32 = @intCast(message_id);
         const setting = id == mach.task_policy_set_id;
         var policy_request: [40 + 16 * 4]u8 = undefined;
@@ -3300,7 +3314,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         const name = allocateLocalPort(pid, null, .{ .refs = 1, .semaphore_count = @intCast(count), .semaphore_lifo = policy == 2 }, task_state) orelse return mach.invalid_data;
         const message = mach.portReply(3418, name, &reply);
         if (!writeGuest(pid, address, message)) {
-            task_state.mach_space.removePort(name);
+            task_state.mach_space.?.removePort(name);
             return mach.invalid_data;
         }
         return 0;
@@ -3308,13 +3322,13 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if (sent_size != request_bytes.len or !readGuest(pid, address, &request_bytes)) return mach.invalid_data;
         if (std.mem.readInt(u32, request_bytes[24..28], .little) != 1 or request_bytes[39] != 0) return mach.invalid_data;
         const name = std.mem.readInt(u32, request_bytes[28..32], .little);
-        const port = task_state.mach_space.local_ports.get(name);
+        const port = task_state.mach_space.?.local_ports.get(name);
         const exists = port != null and port.?.semaphore_count != null;
         const message = mach.vmReply(3419, null, null, if (exists) 0 else 4, &reply);
         if (message.len > receive_size) return mach.receive_too_large;
         if (!writeGuest(pid, address, message)) return mach.invalid_data;
         if (exists) {
-            task_state.mach_space.removePort(name);
+            task_state.mach_space.?.removePort(name);
             state.destroyed_semaphore = name;
         }
         return 0;
@@ -3347,7 +3361,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
     } else return mach.invalid_destination;
     if (bytes.len > receive_size) return mach.receive_too_large;
     if (!writeGuest(pid, address, bytes)) return mach.invalid_data;
-    if (returns_host_port) task_state.mach_space.host_port_refs +|= 1;
+    if (returns_host_port) task_state.mach_space.?.host_port_refs +|= 1;
     if (task_category) |role| task_state.task_category = role;
     state.mach_out_of_line = out_of_line;
     return 0;

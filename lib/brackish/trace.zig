@@ -21,6 +21,7 @@ const mdnsd_service = "com.apple.mDNSResponder";
 const mdnsd_socket = "var/run/mDNSResponder";
 const SecretService = @import("SecretService.zig");
 const TaskSpace = @import("mach_server/TaskSpace.zig");
+const MachServer = @import("mach_server/MachServer.zig");
 const darwin_errno = @import("darwin_errno.zig");
 pub const host_keychain_endpoint: mach.Endpoint = .{ .task = 0, .name = 1 };
 // x86_64 machine-dependent call 3, thread_fast_set_cthread_self64.
@@ -803,7 +804,7 @@ pub const TraceState = struct {
     mach_port_set_members: ?[]u32 = null,
     memory_entries: std.ArrayList(MachMemoryEntry) = .empty,
     /// The Mach port space. Only the task state uses it.
-    mach_space: TaskSpace = .{},
+    mach_space: ?*TaskSpace = null,
     exception_port_metadata: [mach.exception_type_count]mach.ExceptionPortMetadata = @splat(.{}),
     /// The task exception handlers. Only the task state has them.
     exception_handlers: [mach.exception_type_count]?MachExceptionHandler = @splat(null),
@@ -1835,6 +1836,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var inotify_pool: trace_events.InotifyPool = .{};
     defer inotify_pool.deinit();
     var processes: TraceProcesses = .empty;
+    var mach_server = MachServer.init(std.heap.page_allocator);
+    defer mach_server.deinit();
     var next_sandbox_id: u64 = 1;
     var next_thread_port: u32 = thread_port_base;
     var next_task_generation: u32 = 1;
@@ -1902,7 +1905,6 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             state.event_sources.deinit(allocator);
             deinitMachMemory(state, allocator);
             RegisteredPort.release(state.registered_ports);
-            state.mach_space.deinit(allocator);
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
             if (state.guest_pages) |*pages| pages.deinit(allocator);
@@ -1960,6 +1962,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         .task_generation = next_task_generation,
         .namespace_pid = guest_process.nestedPid(main_pid),
         .guest_init = starts_launchd,
+        .mach_space = try mach_server.createTask(main_pid),
     });
     const trust_agent = linux.geteuid() != 0;
     const trust_name = if (trust_agent) "com.apple.trustd.agent" else "com.apple.trustd";
@@ -1985,7 +1988,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     for (services) |item| {
         const daemon = item orelse continue;
         next_task_generation += 1;
-        processes.putAssumeCapacity(daemon.pid, .{ .working_directory = service_directory, .task_generation = next_task_generation, .launching = true });
+        processes.putAssumeCapacity(daemon.pid, .{ .working_directory = service_directory, .task_generation = next_task_generation, .launching = true, .mach_space = try mach_server.createTask(daemon.pid) });
     }
     if (services[1]) |service| config_pid = service.pid;
     if (services[4]) |service| notify_pid = service.pid;
@@ -2018,7 +2021,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         if (poll_due) {
             polled_at = monotonicTicks();
             if (active_job_channel) |fd| {
-                if (!dispatchJob(fd, root_fd, session, memory.wake_fd, main_pid, &joined_job_namespace, &processes, &next_task_generation, &desktop_job, &x11_sockets, &usb_host))
+                if (!dispatchJob(fd, root_fd, session, memory.wake_fd, main_pid, &joined_job_namespace, &processes, &next_task_generation, &desktop_job, &x11_sockets, &usb_host, &mach_server))
                     active_job_channel = null;
             }
             if (desktop_job) |desktop| {
@@ -2074,6 +2077,9 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         else
             reap_deadline;
         const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stop_queue, &workers)) orelse continue;
+        // Server threads change the Mach state between stops.
+        mach_server.lock();
+        defer mach_server.unlock();
         const status: u32 = @bitCast(raw_status);
         const state = processes.getPtr(stopped_pid) orelse {
             // The automatically attached child can report its initial stop
@@ -2115,10 +2121,12 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 break;
             }
             if (state.loader_exec) |phase| if (phase == .waiting) phase.waiting.deinit();
-            var ports = state.mach_space.local_ports.iterator();
-            while (ports.next()) |entry| {
-                if (entry.value_ptr.semaphore_count != null)
-                    _ = wakeSemaphoreWaiters(&processes, wake_words, .{ .task = stopped_pid, .name = entry.key_ptr.* }, 37, true, false);
+            if (state.mach_space) |space| {
+                var ports = space.local_ports.iterator();
+                while (ports.next()) |entry| {
+                    if (entry.value_ptr.semaphore_count != null)
+                        _ = wakeSemaphoreWaiters(&processes, wake_words, .{ .task = stopped_pid, .name = entry.key_ptr.* }, 37, true, false);
+                }
             }
             state.workqueue.closeSources(allocator);
             if (state.socket_path_fd) |fd| _ = linux.close(fd);
@@ -2132,8 +2140,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             deinitMachMemory(state, allocator);
             RegisteredPort.release(state.registered_ports);
             usb_host.releaseTask(stopped_pid);
-            if (state.timer_wait != null) task_state.mach_space.untrackReceiver(stopped_pid);
-            state.mach_space.deinit(allocator);
+            if (state.timer_wait != null) {
+                if (task_state.mach_space) |space| space.untrackReceiver(stopped_pid);
+            }
+            mach_server.removeTask(stopped_pid);
             if (state.mach_port_set_members) |members| std.heap.page_allocator.free(members);
             MachMapping.deinit(&state.mach_mappings, allocator);
             if (state.guest_pages) |*pages| pages.deinit(allocator);
@@ -2192,7 +2202,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             state.workqueue_retiring = true;
             state.bound_workloop = null;
             if (task_state != state and state.thread_port_refs != 0) {
-                try task_state.mach_space.local_ports.put(allocator, state.thread_port_name, .{
+                try task_state.mach_space.?.local_ports.put(allocator, state.thread_port_name, .{
                     .kind = .dead,
                     .refs = state.thread_port_refs,
                 });
@@ -2233,7 +2243,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             request(ptrace.GETEVENTMSG, stopped_pid, 0, @intFromPtr(&new_pid)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             const child: linux.pid_t = @intCast(new_pid);
             const stopped_early = processes.contains(child);
-            try processes.put(allocator, child, .{ .host_exec = true, .working_directory = state.working_directory });
+            try processes.put(allocator, child, .{ .host_exec = true, .working_directory = state.working_directory, .mach_space = try mach_server.createTask(child) });
             if (stopped_early) request(ptrace.CONT, child, 0, 0) catch |err| if (err != error.TraceeUnavailable) return err;
             request(ptrace.CONT, stopped_pid, 0, 0) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             continue;
@@ -2331,7 +2341,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.next_memory_port = mach.memory_port_base;
             child_state.backing_map = null;
             child_state.memory_call = null;
-            child_state.mach_space = TaskSpace.forkChild(&task_state.mach_space);
+            child_state.mach_space = try mach_server.forkTask(parent, @intCast(new_pid));
             child_state.task_category = 0;
             next_task_generation = std.math.add(u32, next_task_generation, 1) catch return error.GuestTaskPortExhausted;
             child_state.task_generation = next_task_generation;
@@ -2520,7 +2530,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 for (state.event_sources.items) |source| source.deinit();
                 state.event_sources.deinit(allocator);
                 deinitMachMemory(state, allocator);
-                state.mach_space.afterExec(allocator);
+                mach_server.execTask(stopped_pid);
                 MachMapping.deinit(&state.mach_mappings, allocator);
                 if (state.guest_pages) |*pages| pages.deinit(allocator);
                 task_state.islands.deinit(allocator);
@@ -2541,7 +2551,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     .guest_sandbox = state.guest_sandbox,
                     .descriptor_listener = state.descriptor_listener,
                     .scratch_slot = state.scratch_slot,
-                    .mach_space = state.mach_space,
+                    .mach_space = mach_server.space(stopped_pid) orelse try mach_server.createTask(stopped_pid),
                     .bootstrap_port = state.bootstrap_port,
                     .special_ports = state.special_ports,
                     .exception_port_metadata = state.exception_port_metadata,
@@ -3238,7 +3248,8 @@ fn wakeSemaphoreWaiter(waiter: *SemaphoreWait, words: *[scratch_slots]u32, resul
 
 pub fn semaphoreOwner(processes: *TraceProcesses, endpoint: mach.Endpoint) ?*mach.LocalPort {
     const owner = processes.getPtr(endpoint.task) orelse return null;
-    const port = owner.mach_space.local_ports.getPtr(endpoint.name) orelse return null;
+    const space = owner.mach_space orelse return null;
+    const port = space.local_ports.getPtr(endpoint.name) orelse return null;
     return if (port.semaphore_count != null) port else null;
 }
 
@@ -3300,9 +3311,11 @@ pub fn rewindForHostCall(regs: *Registers, number: linux.SYS, args: [6]usize) vo
 }
 
 fn startForkChild(pid: linux.pid_t, state: *TraceState) !void {
-    if (state.mach_space.clock_slot_stale) {
-        syscall_gate.publishClockPort(pid, 0);
-        state.mach_space.clock_slot_stale = false;
+    if (state.mach_space) |space| {
+        if (space.clock_slot_stale) {
+            syscall_gate.publishClockPort(pid, 0);
+            space.clock_slot_stale = false;
+        }
     }
     var regs: Registers = undefined;
     try readRegisters(pid, &regs);
@@ -3976,12 +3989,12 @@ pub fn updateMachTimer(port: *mach.LocalPort, now: u64) void {
 
 pub fn guestMachTimer(pid: linux.pid_t, number: usize, args: [6]usize, task: *TraceState) isize {
     const name: u32 = @truncate(args[0]);
-    const port = task.mach_space.local_ports.getPtr(name) orelse return 15; // KERN_INVALID_NAME
+    const port = task.mach_space.?.local_ports.getPtr(name) orelse return 15; // KERN_INVALID_NAME
     if (!port.timer) return 17; // KERN_INVALID_RIGHT
     updateMachTimer(port, monotonicTicks());
     if (number == machNumber(92)) {
-        task.mach_space.removeMemberships(name);
-        task.mach_space.removePort(name);
+        task.mach_space.?.removeMemberships(name);
+        task.mach_space.?.removePort(name);
     } else if (number == machNumber(94)) {
         // Deadlines are kept as CLOCK_MONOTONIC nanoseconds and given back as Mach time.
         const deadline = if (port.deadline) |wake| commpage.monotonicToMach(wake) else 0;

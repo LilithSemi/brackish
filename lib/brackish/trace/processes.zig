@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const JobChannel = @import("../JobChannel.zig");
+const MachServer = @import("../mach_server/MachServer.zig");
 const ptrace = linux.PTRACE;
 const arm = builtin.cpu.arch == .aarch64;
 const darwin_signal = @import("../darwin_signal.zig");
@@ -1166,7 +1167,7 @@ pub const DesktopJob = struct {
     }
 };
 
-pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob, x11_sockets: *X11.Sockets, usb: *trace_usb.Host) bool {
+pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob, x11_sockets: *X11.Sockets, usb: *trace_usb.Host, mach_server: *MachServer) bool {
     var buffer: [JobChannel.max_payload]u8 = undefined;
     const received = JobChannel.receive(channel, &buffer) catch |err| return err == error.InvalidJobRequest;
     const job = received orelse return true;
@@ -1189,7 +1190,7 @@ pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, 
         if (index != 3) _ = linux.close(fd);
     };
     const client = job.descriptors[3];
-    startJob(job, root, session, wake, main, joined, processes, generation, desktop, x11_sockets) catch |err| {
+    startJob(job, root, session, wake, main, joined, processes, generation, desktop, x11_sockets, mach_server) catch |err| {
         defer _ = linux.close(client);
         var failure: [128]u8 = undefined;
         const message = std.fmt.bufPrint(&failure, "E{s}", .{@errorName(err)}) catch "EGuestJobFailed";
@@ -1200,7 +1201,7 @@ pub fn dispatchJob(channel: linux.fd_t, root: linux.fd_t, session: linux.pid_t, 
     return true;
 }
 
-fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob, x11_sockets: *X11.Sockets) !void {
+fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wake: linux.fd_t, main: linux.pid_t, joined: *bool, processes: *TraceProcesses, generation: *u32, desktop: *?DesktopJob, x11_sockets: *X11.Sockets, mach_server: *MachServer) !void {
     var argv: [JobChannel.max_arguments][*:0]const u8 = undefined;
     var payload = job.payload;
     // The daemon puts the caller's account first.
@@ -1324,6 +1325,7 @@ fn startJob(job: JobChannel.Request, root: linux.fd_t, session: linux.pid_t, wak
     generation.* = next_generation;
     processes.putAssumeCapacity(pid, .{
         .launching = true,
+        .mach_space = try mach_server.createTask(pid),
         .working_directory = working_directory,
         // launchd clears its own bootstrap port, so the job gets the root bootstrap that launchd serves.
         .bootstrap_port = if (launchd.launchd_root_bootstrap) |bootstrap| .{ .endpoint = bootstrap } else if (launchd.bootstrap_port == .none) .builtin else launchd.bootstrap_port,

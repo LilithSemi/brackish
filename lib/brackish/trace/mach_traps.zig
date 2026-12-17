@@ -113,20 +113,20 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             4;
     }
     if (number == machNumber(28)) {
-        task_state.mach_space.task_port_refs +|= 1;
+        task_state.mach_space.?.task_port_refs +|= 1;
         state.emulated_result = mach.task_port;
     }
     if (number == machNumber(44)) {
         const target = resolveGuestPid(processes, task_state, @as(u32, @truncate(args[1]))) orelse 0;
         const candidate = processes.getPtr(target);
         var granted = false;
-        if (args[0] == mach.task_port and task_state.mach_space.task_port_refs != 0) {
+        if (args[0] == mach.task_port and task_state.mach_space.?.task_port_refs != 0) {
             if (candidate) |owner| {
                 if (owner.thread_group == null and owner.task_generation != 0 and
                     owner.exit_status == null and !owner.host_exec and guest_process.contains(session, target))
                 {
                     const identity: mach.Endpoint = .{ .task = target, .name = owner.task_generation };
-                    var ports = task_state.mach_space.local_ports.iterator();
+                    var ports = task_state.mach_space.?.local_ports.iterator();
                     while (ports.next()) |entry| {
                         const right = entry.value_ptr;
                         if (right.kind != .task or !sameEndpoint(right.target.?, identity)) continue;
@@ -148,20 +148,20 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         const target = resolveGuestPid(processes, task_state, @as(u32, @truncate(args[1]))) orelse 0;
         const own = state.thread_group orelse stopped_pid;
         const live = trace_foreign_task.liveTask(processes, target);
-        const allowed = args[0] == mach.task_port and task_state.mach_space.task_port_refs != 0 and live;
+        const allowed = args[0] == mach.task_port and task_state.mach_space.?.task_port_refs != 0 and live;
         const name: u32 = if (!allowed) 0 else if (target == own) mach.task_port else mach.task_read_prefix | @as(u32, @intCast(target));
-        if (allowed and target == own) task_state.mach_space.task_port_refs +|= 1;
+        if (allowed and target == own) task_state.mach_space.?.task_port_refs +|= 1;
         _ = writeGuest(stopped_pid, args[2], std.mem.asBytes(&name));
         state.emulated_result = if (allowed) 0 else 5; // KERN_SUCCESS / KERN_FAILURE
     }
     if (number == machNumber(46)) {
         const name: u32 = @truncate(args[0]);
         const group = state.thread_group orelse stopped_pid;
-        const host_target = if (name == mach.task_port and task_state.mach_space.task_port_refs != 0)
+        const host_target = if (name == mach.task_port and task_state.mach_space.?.task_port_refs != 0)
             group
         else if (trace_foreign_task.isTaskName(name))
             (if (trace_foreign_task.knownTask(processes, trace_foreign_task.taskPid(name))) trace_foreign_task.taskPid(name) else -1)
-        else if (task_state.mach_space.local_ports.getPtr(name)) |right| target: {
+        else if (task_state.mach_space.?.local_ports.getPtr(name)) |right| target: {
             if (right.kind != .task) break :target -1;
             const identity = right.target orelse break :target -1;
             const owner = processes.getPtr(identity.task) orelse break :target -1;
@@ -176,7 +176,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         state.emulated_result = if (target == -1) 5 else 0; // KERN_FAILURE / KERN_SUCCESS
     }
     if (number == machNumber(29)) {
-        task_state.mach_space.host_port_refs +|= 1;
+        task_state.mach_space.?.host_port_refs +|= 1;
         state.emulated_result = mach.host_port;
     }
     if (number == machNumber(26))
@@ -196,7 +196,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
     semaphore: {
         const name: u32 = @truncate(args[0]);
         const group = state.thread_group orelse stopped_pid;
-        const right = task_state.mach_space.local_ports.getPtr(name) orelse {
+        const right = task_state.mach_space.?.local_ports.getPtr(name) orelse {
             state.emulated_result = 15; // KERN_INVALID_NAME
             break :semaphore;
         };
@@ -232,7 +232,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
         }
         const signal_name: u32 = @truncate(args[1]);
         const signal_endpoint = if (combined) signal: {
-            const signal_right = task_state.mach_space.local_ports.getPtr(signal_name) orelse {
+            const signal_right = task_state.mach_space.?.local_ports.getPtr(signal_name) orelse {
                 state.emulated_result = 15; // KERN_INVALID_NAME
                 break :semaphore;
             };
@@ -303,7 +303,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             parked_stops.* += 1;
             return .next_event;
         }
-        if (result == mach.receive_too_large or task_state.mach_space.notification_queue_full)
+        if (result == mach.receive_too_large or task_state.mach_space.?.notification_queue_full)
             deliverReceiveNotifications(processes, mach_wake_words, result == mach.receive_too_large);
         if (state.destroyed_semaphore) |name| {
             state.destroyed_semaphore = null;
