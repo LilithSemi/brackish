@@ -2105,6 +2105,10 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             // The automatically attached child can report its initial stop
             // before the parent's PTRACE_EVENT_FORK arrives.
             if (isForkStop(status)) try processes.put(allocator, stopped_pid, .{ .newborn = true, .working_directory = try WorkingDirectory.init("/") });
+            // A child that gets SIGKILL before its first stop goes directly to its
+            // exit stop, and its parent reports no clone or fork event. Let it exit.
+            if (status >> 16 == ptrace.EVENT.EXIT)
+                request(ptrace.CONT, stopped_pid, 0, 0) catch |err| if (err != error.TraceeUnavailable) return err;
             continue;
         };
         if (state.parked_stop != null) {
