@@ -48,8 +48,11 @@ if [ -n "$bus" ]; then
 	timeout 60 "$B" exec tests /usr/local/bin/hello_keychain_lookup > "$OUT/hello_keychain_lookup.out" 2>&1
 	rc=$?
 	if [ $rc -eq 0 ]; then echo "PASS hello_keychain_lookup"; else echo "FAIL hello_keychain_lookup (exit $rc)"; fail=1; fi
+	timeout 60 "$B" exec tests /usr/local/bin/hello_keychain_threads > "$OUT/hello_keychain_threads.out" 2>&1
+	rc=$?
+	if [ $rc -eq 0 ]; then echo "PASS hello_keychain_threads"; else echo "FAIL hello_keychain_threads (exit $rc)"; fail=1; fi
 else
-	echo "SKIP hello_keychain_lookup (no socat)"
+	echo "SKIP hello_keychain_lookup hello_keychain_threads (no socat)"
 fi
 if [ -n "${BRACKISH_TEST_USB:-}" ]; then
 	for t in usbmatch usbftdi; do

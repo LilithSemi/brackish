@@ -5,7 +5,8 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const arm = builtin.cpu.arch == .aarch64;
 const SecretService = @import("../SecretService.zig");
-const KeychainCall = @import("../keychain_message.zig").Call;
+const keychain_message = @import("../keychain_message.zig");
+const KeychainCall = keychain_message.Call;
 const filesystem = @import("../filesystem.zig");
 const mach = @import("../mach.zig");
 const Framebuffer = @import("../Framebuffer.zig");
@@ -1721,40 +1722,138 @@ fn logMachMapShortage(log: *sysctl.KernelMessages, pid: linux.pid_t, reason: []c
 }
 
 pub const KeychainJob = struct {
+    /// The host serves one request at a time, and a request can wait for a user
+    /// prompt. A request holds at most 64 KiB, so a full queue holds at most 512 KiB.
+    pub const queue_limit = 8;
+    /// errSecInteractionNotAllowed. The client sees a temporary failure and does
+    /// not replace an item that it did not find.
+    const busy_status = -25308;
+
     const Result = struct {
         message: ?mach.LocalMessage = null,
         failure: ?anyerror = null,
     };
 
+    /// The reply port of a client and the task generation that sent the request.
+    const Client = struct {
+        recipient: mach.Endpoint,
+        identity: mach.Endpoint,
+        generation: u32,
+
+        /// The reply port of the client, while the task that sent the request has it.
+        /// An exec removes the ports of a task, so a request from before an exec has none.
+        fn replyPort(self: Client, processes: *TraceProcesses) ?*mach.LocalPort {
+            const task = processes.getPtr(self.recipient.task) orelse return null;
+            if (task.task_generation != self.generation) return null;
+            const space = task.mach_space orelse return null;
+            const port = space.local_ports.getPtr(self.recipient.name) orelse return null;
+            const identity = port.receiveIdentity(self.recipient);
+            if (port.kind != .receive or identity.task != self.identity.task or identity.name != self.identity.name) return null;
+            return port;
+        }
+
+        fn alive(self: Client, processes: *TraceProcesses) bool {
+            return self.replyPort(processes) != null;
+        }
+    };
+
+    const Request = struct {
+        call: KeychainCall,
+        regions: []mach.LocalMessage.OutOfLine,
+        executable: [32]u8,
+        client: Client,
+    };
+
+    const Queue = struct {
+        items: [queue_limit]Request = undefined,
+        head: usize = 0,
+        count: usize = 0,
+
+        fn push(self: *Queue, request: Request) error{QueueFull}!void {
+            if (self.count == queue_limit) return error.QueueFull;
+            self.items[(self.head + self.count) % queue_limit] = request;
+            self.count += 1;
+        }
+
+        /// Removes the oldest request of a live client. Frees the requests of clients that exited.
+        fn popLive(self: *Queue, processes: *TraceProcesses) ?Request {
+            while (self.count != 0) {
+                const request = self.items[self.head];
+                self.head = (self.head + 1) % queue_limit;
+                self.count -= 1;
+                if (request.client.alive(processes)) return request;
+                freeRequest(request.regions);
+            }
+            return null;
+        }
+
+        /// Frees the requests of clients that exited and keeps the order of the others.
+        fn prune(self: *Queue, processes: *TraceProcesses) void {
+            var kept: usize = 0;
+            for (0..self.count) |offset| {
+                const request = self.items[(self.head + offset) % queue_limit];
+                if (!request.client.alive(processes)) {
+                    freeRequest(request.regions);
+                    continue;
+                }
+                self.items[(self.head + kept) % queue_limit] = request;
+                kept += 1;
+            }
+            self.count = kept;
+        }
+
+        fn clear(self: *Queue) void {
+            while (self.count != 0) {
+                freeRequest(self.items[self.head].regions);
+                self.head = (self.head + 1) % queue_limit;
+                self.count -= 1;
+            }
+        }
+    };
+
     ready: std.atomic.Value(bool) = .init(false),
     future: ?std.Io.Future(Result) = null,
-    recipient: mach.Endpoint = undefined,
-    identity: mach.Endpoint = undefined,
-    generation: u32 = 0,
+    client: Client = undefined,
+    queue: Queue = .{},
+    lost_replies: u32 = 0,
 
-    pub fn prepare(io: std.Io) !void {
+    /// Returns false when only one worker started. The bridge then works, but the
+    /// next request can need a new thread, which fails after the namespace change.
+    pub fn prepare(io: std.Io) !bool {
         // The tracer selects the guest PID namespace for future children
         // when dispatching its first job. Linux rejects new threads after
-        // that, so create the worker before then. Only one keychain request
-        // can be in flight per tracer.
-        var future = try io.concurrent(warmWorker, .{});
-        future.await(io);
+        // that, so create the workers before then. A finished job can keep
+        // its worker for a short time after the tracer reads the result, so
+        // the next job needs a second worker.
+        var started: std.atomic.Value(u32) = .init(0);
+        var first = try io.concurrent(warmWorker, .{&started});
+        var second = io.concurrent(warmWorker, .{&started}) catch {
+            started.store(2, .release);
+            first.await(io);
+            return false;
+        };
+        first.await(io);
+        second.await(io);
+        return true;
     }
 
-    fn warmWorker() void {}
+    fn warmWorker(started: *std.atomic.Value(u32)) void {
+        _ = started.fetchAdd(1, .acq_rel);
+        while (started.load(.acquire) < 2) std.atomic.spinLoopHint();
+    }
 
     fn work(ready: *std.atomic.Value(bool), host: SecretService.Host, call: KeychainCall, regions: []mach.LocalMessage.OutOfLine, executable: [32]u8) Result {
         defer ready.store(true, .release);
         const allocator = std.heap.page_allocator;
         defer freeRequest(regions);
         var backend = host.connectInteractive(allocator) catch |err| return .{
-            .message = call.encodeReply(allocator, @import("../keychain_message.zig").backendFailure(err)) catch null,
+            .message = call.encodeReply(allocator, keychain_message.backendFailure(err)) catch null,
             .failure = err,
         };
         defer backend.deinit();
         const application = std.fmt.bytesToHex(executable, .lower);
         const message = call.handle(allocator, &backend, &host.guest_scope, &application) catch |err| return .{
-            .message = call.encodeReply(allocator, @import("../keychain_message.zig").backendFailure(err)) catch null,
+            .message = call.encodeReply(allocator, keychain_message.backendFailure(err)) catch null,
             .failure = err,
         };
         return .{ .message = message };
@@ -1773,40 +1872,262 @@ pub const KeychainJob = struct {
         if (self.future) |*future| {
             const result = future.cancel(io);
             if (result.message) |message| message.deinit(std.heap.page_allocator);
+            self.future = null;
+        }
+        self.queue.clear();
+    }
+
+    /// Adds the request after it removes the requests of clients that exited.
+    /// Returns false when the queue is still full.
+    fn admit(self: *KeychainJob, request: Request, processes: *TraceProcesses) bool {
+        self.queue.prune(processes);
+        self.queue.push(request) catch return false;
+        return true;
+    }
+
+    /// Takes the request, and serves it now or after the requests before it.
+    fn submit(self: *KeychainJob, host: SecretService.Host, request: Request, processes: *TraceProcesses, words: *[scratch_slots]u32, log: *sysctl.KernelMessages) void {
+        if (!self.admit(request, processes)) {
+            self.fail(request, busy_status, processes, words, log);
+            freeRequest(request.regions);
+            return;
+        }
+        self.startNext(host, processes, words, log);
+    }
+
+    fn startNext(self: *KeychainJob, host: SecretService.Host, processes: *TraceProcesses, words: *[scratch_slots]u32, log: *sysctl.KernelMessages) void {
+        while (self.future == null) {
+            const request = self.queue.popLive(processes) orelse return;
+            self.client = request.client;
+            self.ready.store(false, .monotonic);
+            self.future = host.io.concurrent(work, .{ &self.ready, host, request.call, request.regions, request.executable }) catch |err| {
+                self.fail(request, keychain_message.backendFailure(err).failure, processes, words, log);
+                freeRequest(request.regions);
+                continue;
+            };
         }
     }
 
-    pub fn deliver(self: *KeychainJob, io: std.Io, processes: *TraceProcesses, words: *[scratch_slots]u32, log: *sysctl.KernelMessages) void {
+    /// Puts an error reply on the reply port of the client.
+    fn fail(self: *KeychainJob, request: Request, status: i32, processes: *TraceProcesses, words: *[scratch_slots]u32, log: *sysctl.KernelMessages) void {
+        const reply = request.call.encodeReply(std.heap.page_allocator, .{ .failure = status }) catch {
+            self.lose(request.client, "reply not encoded", processes, log);
+            return;
+        };
+        self.send(request.client, reply, processes, words, log);
+    }
+
+    fn send(self: *KeychainJob, client: Client, reply: mach.LocalMessage, processes: *TraceProcesses, words: *[scratch_slots]u32, log: *sysctl.KernelMessages) void {
+        if (queueKeychainMessage(processes, words, client.recipient, client.identity, client.generation, reply)) return;
+        reply.deinit(std.heap.page_allocator);
+        self.lose(client, "reply port full or no memory", processes, log);
+    }
+
+    /// Logs a client that waits for a reply that does not come. A client that
+    /// exited waits for nothing. The log has the 1st, 2nd, 4th, 8th and so on.
+    fn lose(self: *KeychainJob, client: Client, reason: []const u8, processes: *TraceProcesses, log: *sysctl.KernelMessages) void {
+        if (!client.alive(processes)) return;
+        self.lost_replies +|= 1;
+        if (!std.math.isPowerOfTwo(self.lost_replies)) return;
+        log.print("Keychain: pid {d} gets no reply ({s}), {d} lost replies\n", .{ client.recipient.task, reason, self.lost_replies });
+    }
+
+    pub fn deliver(self: *KeychainJob, host: SecretService.Host, processes: *TraceProcesses, words: *[scratch_slots]u32, log: *sysctl.KernelMessages) void {
         const future = if (self.future) |*future| future else return;
         if (!self.ready.load(.acquire)) return;
-        const result = future.await(io);
+        const result = future.await(host.io);
         self.future = null;
         if (result.failure) |err| switch (err) {
             error.DuplicateKeychainItem => {},
             else => log.print("Keychain: host request failed ({s})\n", .{@errorName(err)}),
         };
-        const reply = result.message orelse return;
-        if (!queueKeychainMessage(processes, words, self.recipient, self.identity, self.generation, reply))
-            reply.deinit(std.heap.page_allocator);
+        if (result.message) |reply|
+            self.send(self.client, reply, processes, words, log)
+        else
+            self.lose(self.client, "reply not encoded", processes, log);
+        self.startNext(host, processes, words, log);
+    }
+
+    /// True while a request runs on the host or waits for it.
+    pub fn busy(self: *const KeychainJob) bool {
+        return self.future != null or self.queue.count != 0;
     }
 };
 
+const KeychainTestTask = struct {
+    server: MachServer,
+    processes: TraceProcesses = .empty,
+
+    const reply_name = 7;
+
+    fn init(self: *KeychainTestTask) void {
+        self.* = .{ .server = MachServer.init(std.testing.allocator) };
+    }
+
+    fn deinit(self: *KeychainTestTask) void {
+        var pids = self.processes.keyIterator();
+        while (pids.next()) |pid| self.drain(pid.*);
+        self.processes.deinit(std.testing.allocator);
+        self.server.deinit();
+    }
+
+    /// A task with a receive port at `reply_name`.
+    fn add(self: *KeychainTestTask, pid: linux.pid_t, generation: u32) !void {
+        const allocator = std.testing.allocator;
+        try self.processes.put(allocator, pid, .{
+            .working_directory = try WorkingDirectory.init("/"),
+            .task_generation = generation,
+            .mach_space = try self.server.createTask(pid),
+        });
+        try self.processes.getPtr(pid).?.mach_space.?.local_ports.put(allocator, reply_name, .{ .kind = .receive });
+    }
+
+    /// Frees the replies on the reply port. The bridge allocates them from the page allocator.
+    fn drain(self: *KeychainTestTask, pid: linux.pid_t) void {
+        const port = self.processes.getPtr(pid).?.mach_space.?.local_ports.getPtr(reply_name) orelse return;
+        port.discardMessages(std.heap.page_allocator);
+    }
+
+    /// Removes the task as an exit does.
+    fn remove(self: *KeychainTestTask, pid: linux.pid_t) void {
+        self.drain(pid);
+        _ = self.processes.remove(pid);
+        self.server.removeTask(pid);
+    }
+};
+
+fn testKeychainRequest(sequence: u64, task: linux.pid_t, generation: u32) !KeychainJob.Request {
+    const allocator = std.heap.page_allocator;
+    const regions = try allocator.alloc(mach.LocalMessage.OutOfLine, 1);
+    regions[0] = .{ .bytes = try allocator.dupe(u8, "query"), .descriptor_offset = 4 };
+    const endpoint: mach.Endpoint = .{ .task = task, .name = KeychainTestTask.reply_name };
+    return .{
+        .call = .{ .sequence = sequence, .request = undefined },
+        .regions = regions,
+        .executable = @splat(0),
+        .client = .{ .recipient = endpoint, .identity = endpoint, .generation = generation },
+    };
+}
+
+test "keychain queue serves requests in order" {
+    var tasks: KeychainTestTask = undefined;
+    tasks.init();
+    defer tasks.deinit();
+    try tasks.add(10, 1);
+    var queue: KeychainJob.Queue = .{};
+    defer queue.clear();
+    for (1..4) |sequence| try queue.push(try testKeychainRequest(sequence, 10, 1));
+    for (1..4) |sequence| {
+        const request = queue.popLive(&tasks.processes).?;
+        defer KeychainJob.freeRequest(request.regions);
+        try std.testing.expectEqual(sequence, request.call.sequence);
+    }
+    try std.testing.expect(queue.popLive(&tasks.processes) == null);
+}
+
+test "keychain queue refuses a request when it is full" {
+    var tasks: KeychainTestTask = undefined;
+    tasks.init();
+    defer tasks.deinit();
+    try tasks.add(10, 1);
+    var job: KeychainJob = .{};
+    defer job.queue.clear();
+    for (0..KeychainJob.queue_limit) |sequence| try std.testing.expect(job.admit(try testKeychainRequest(sequence + 1, 10, 1), &tasks.processes));
+    const extra = try testKeychainRequest(99, 10, 1);
+    defer KeychainJob.freeRequest(extra.regions);
+    try std.testing.expect(!job.admit(extra, &tasks.processes));
+    const first = job.queue.popLive(&tasks.processes).?;
+    KeychainJob.freeRequest(first.regions);
+    try std.testing.expectEqual(1, first.call.sequence);
+    try std.testing.expect(job.admit(try testKeychainRequest(100, 10, 1), &tasks.processes));
+    try std.testing.expectEqual(KeychainJob.queue_limit, job.queue.count);
+}
+
+test "keychain queue makes space from the requests of clients that exited" {
+    var tasks: KeychainTestTask = undefined;
+    tasks.init();
+    defer tasks.deinit();
+    try tasks.add(10, 1);
+    try tasks.add(20, 2);
+    var job: KeychainJob = .{};
+    defer job.queue.clear();
+    for (0..KeychainJob.queue_limit) |index| {
+        const pid: linux.pid_t = if (index % 2 == 0) 10 else 20;
+        try std.testing.expect(job.admit(try testKeychainRequest(index + 1, pid, if (pid == 10) 1 else 2), &tasks.processes));
+    }
+    tasks.remove(20);
+    try std.testing.expect(job.admit(try testKeychainRequest(100, 10, 1), &tasks.processes));
+    try std.testing.expectEqual(KeychainJob.queue_limit / 2 + 1, job.queue.count);
+    for ([_]u64{ 1, 3, 5, 7, 100 }) |sequence| {
+        const request = job.queue.popLive(&tasks.processes).?;
+        defer KeychainJob.freeRequest(request.regions);
+        try std.testing.expectEqual(sequence, request.call.sequence);
+    }
+}
+
+test "keychain queue skips the requests of a client that exited" {
+    var tasks: KeychainTestTask = undefined;
+    tasks.init();
+    defer tasks.deinit();
+    try tasks.add(10, 1);
+    try tasks.add(20, 2);
+    var queue: KeychainJob.Queue = .{};
+    defer queue.clear();
+    try queue.push(try testKeychainRequest(1, 10, 1));
+    try queue.push(try testKeychainRequest(2, 20, 2));
+    try queue.push(try testKeychainRequest(3, 30, 3));
+    try queue.push(try testKeychainRequest(4, 10, 1));
+    try queue.push(try testKeychainRequest(5, 20, 2));
+    // A new task with the same PID is a different client.
+    tasks.remove(10);
+    try tasks.add(10, 4);
+    try queue.push(try testKeychainRequest(6, 20, 2));
+    const request = queue.popLive(&tasks.processes).?;
+    defer KeychainJob.freeRequest(request.regions);
+    try std.testing.expectEqual(2, request.call.sequence);
+    // An exec removes the reply port.
+    tasks.server.execTask(20);
+    try std.testing.expect(queue.popLive(&tasks.processes) == null);
+    try std.testing.expectEqual(0, queue.count);
+}
+
+test "keychain failure reply reaches the reply port of the client" {
+    var tasks: KeychainTestTask = undefined;
+    tasks.init();
+    defer tasks.deinit();
+    try tasks.add(10, 1);
+    var words: [scratch_slots]u32 = @splat(0);
+    var log: sysctl.KernelMessages = .{};
+    var job: KeychainJob = .{};
+    const request = try testKeychainRequest(42, 10, 1);
+    defer KeychainJob.freeRequest(request.regions);
+    job.fail(request, KeychainJob.busy_status, &tasks.processes, &words, &log);
+    const port = tasks.processes.getPtr(10).?.mach_space.?.local_ports.getPtr(KeychainTestTask.reply_name).?;
+    try std.testing.expectEqual(1, port.message_count);
+    const expected = try request.call.encodeReply(std.testing.allocator, .{ .failure = KeychainJob.busy_status });
+    defer expected.deinit(std.testing.allocator);
+    const reply = port.messages[port.message_head];
+    try std.testing.expectEqualSlices(u8, expected.payload, reply.payload);
+    try std.testing.expectEqualSlices(u8, expected.out_of_line.?[0].bytes, reply.out_of_line.?[0].bytes);
+    try std.testing.expectEqual(0, job.lost_replies);
+    // A client that exited gets no reply and no log line.
+    tasks.remove(10);
+    job.fail(request, KeychainJob.busy_status, &tasks.processes, &words, &log);
+    try std.testing.expectEqual(0, job.lost_replies);
+}
+
 /// Puts a keychain reply on the reply port of the client. Returns false when the port is gone or full.
 fn queueKeychainMessage(processes: *TraceProcesses, words: *[scratch_slots]u32, recipient: mach.Endpoint, expected: mach.Endpoint, generation: u32, reply: mach.LocalMessage) bool {
-    const task = processes.getPtr(recipient.task) orelse return false;
-    if (task.task_generation != generation) return false;
-    const space = task.mach_space orelse return false;
-    const port = space.local_ports.getPtr(recipient.name) orelse return false;
-    const identity = port.receiveIdentity(recipient);
-    if (port.kind != .receive or identity.task != expected.task or identity.name != expected.name or
-        port.message_count == mach.port_queue_limit_kernel) return false;
+    const client: KeychainJob.Client = .{ .recipient = recipient, .identity = expected, .generation = generation };
+    const port = client.replyPort(processes) orelse return false;
+    if (port.message_count == mach.port_queue_limit_kernel) return false;
     const bytes = reply.out_of_line.?[0].bytes.len;
     if (bytes > mach.port_out_of_line_capacity - port.out_of_line_bytes) return false;
     port.reserveMessage(std.heap.page_allocator) catch return false;
     port.messages[(port.message_head + port.message_count) % port.messages.len] = reply;
     port.message_count += 1;
     port.out_of_line_bytes += bytes;
-    wakeMachReceivers(task, recipient.name, processes, words);
+    wakeMachReceivers(processes.getPtr(recipient.task).?, recipient.name, processes, words);
     return true;
 }
 
@@ -1835,12 +2156,15 @@ fn queueHostKeychainReply(pid: linux.pid_t, address: usize, sent_size: usize, id
         .received_disposition = 17,
     }) catch return null;
     const supported = if (call.request.genericPassword()) |_| true else |err| unsupported: {
-        const persistent = ((call.request.query.find("r_PersistentRef") catch null) != null or
-            (call.request.query.find("v_PersistentRef") catch null) != null);
-        var names: [120]u8 = undefined;
-        kernel_log.print("Keychain: pid {d} {s} not handled by host bridge ({s}{s}) query: {s}\n", .{
-            task_pid, @tagName(call.request.operation), @errorName(err), if (persistent) ", persistent reference" else "", call.request.query.names(&names),
-        });
+        if (!task.keychain_query_logged) {
+            task.keychain_query_logged = true;
+            const persistent = ((call.request.query.find("r_PersistentRef") catch null) != null or
+                (call.request.query.find("v_PersistentRef") catch null) != null);
+            var names: [120]u8 = undefined;
+            kernel_log.print("Keychain: pid {d} {s} not handled by host bridge ({s}{s}) query: {s}, later queries of this process not logged\n", .{
+                task_pid, @tagName(call.request.operation), @errorName(err), if (persistent) ", persistent reference" else "", call.request.query.names(&names),
+            });
+        }
         break :unsupported false;
     };
     if (!supported and !bridge_only) return null;
@@ -1857,13 +2181,14 @@ fn queueHostKeychainReply(pid: linux.pid_t, address: usize, sent_size: usize, id
         }
         return 0;
     }
-    if (job.future != null or port.message_count >= port.queue_limit) return 0x10000004; // MACH_SEND_TIMED_OUT
-    job.recipient = .{ .task = task_pid, .name = reply_name };
-    job.identity = target;
-    job.generation = task.task_generation;
-    job.ready.store(false, .monotonic);
-    job.future = host.io.concurrent(KeychainJob.work, .{ &job.ready, host, call, regions, executable }) catch return mach.receive_vm_space;
+    if (port.message_count >= port.queue_limit) return 0x10000004; // MACH_SEND_TIMED_OUT
     submitted = true;
+    job.submit(host, .{
+        .call = call,
+        .regions = regions,
+        .executable = executable,
+        .client = .{ .recipient = .{ .task = task_pid, .name = reply_name }, .identity = target, .generation = task.task_generation },
+    }, processes, words, kernel_log);
     return 0;
 }
 

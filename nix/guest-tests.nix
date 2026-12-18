@@ -71,6 +71,7 @@ let
     "hello_exception_handler"
     "hello_bootstrap_root"
     "hello_keychain_lookup"
+    "hello_keychain_threads"
     "hello_volume_space"
     "hello_fastpath"
     "hello_fastpath2"

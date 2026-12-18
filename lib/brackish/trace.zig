@@ -831,6 +831,8 @@ pub const TraceState = struct {
     guest_init: bool = false,
     audit_pid_version: u32 = 0,
     task_category: u32 = 0,
+    /// True after the kernel log has a keychain query that the host bridge cannot serve.
+    keychain_query_logged: bool = false,
     thread_port_refs: u16 = 0,
     thread_port_name: u32 = mach.thread_port,
     bootstrap_port: union(enum) { builtin, none, endpoint: mach.Endpoint } = .builtin,
@@ -2031,10 +2033,11 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     const notification = if (dedicated_tracer) TraceStopNotification.init() else null;
     defer if (notification) |stop| stop.deinit();
     const keychain_host = if (configured_keychain_host) |host| host: {
-        KeychainJob.prepare(host.io) catch |err| {
+        const two_workers = KeychainJob.prepare(host.io) catch |err| {
             kernel_log.print("Keychain: host worker unavailable ({s})\n", .{@errorName(err)});
             break :host null;
         };
+        if (!two_workers) kernel_log.print("Keychain: one host worker only, a request can fail to start\n", .{});
         break :host host;
     } else null;
     defer if (keychain_host) |host| keychain_job.cancel(host.io);
@@ -2086,7 +2089,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                     _ = linux.kill(desktop.pid, .KILL);
                 }
             }
-            if (keychain_host) |host| keychain_job.deliver(host.io, &processes, mach_wake_words, &kernel_log);
+            if (keychain_host) |host| keychain_job.deliver(host, &processes, mach_wake_words, &kernel_log);
             trace_usb.deliver(&usb_host, &processes, mach_wake_words);
             if (service_deadline) |deadline| {
                 const ready = for (services) |item| {
@@ -2115,7 +2118,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
         var raw_status: i32 = undefined;
         const ready = if (parked_stops != 0) readyParkedStop(&processes, &raw_status) else null;
         const pending_deadline = service_deadline orelse launchd_deadline;
-        const base_deadline = if (keychain_job.future != null)
+        const base_deadline = if (keychain_job.busy())
             @min(pending_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 10 * std.time.ns_per_ms)
         else if (desktop_job != null)
             @min(pending_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 100 * std.time.ns_per_ms)
@@ -2403,6 +2406,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.mach_space = try mach_server.forkTask(parent, @intCast(new_pid));
             if (mach_server.areaOf(stopped_pid)) |id| clearAreaOwner(@intCast(new_pid), id);
             child_state.task_category = 0;
+            child_state.keychain_query_logged = false;
             next_task_generation = std.math.add(u32, next_task_generation, 1) catch return error.GuestTaskPortExhausted;
             child_state.task_generation = next_task_generation;
             child_state.audit_pid_version = 0;
