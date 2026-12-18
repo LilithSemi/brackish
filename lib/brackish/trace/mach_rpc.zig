@@ -187,6 +187,60 @@ test "the server answers a send to an own port and leaves other sends to the tra
     try std.testing.expectEqual(@as(usize, 1), port.message_count);
 }
 
+test "the server answers a receive that does not wait and leaves a wait to the trap" {
+    const memory = try TraceMemory.init(trace.scratch_slots);
+    defer memory.deinit();
+    var server = MachServer.init(std.heap.page_allocator);
+    defer server.deinit();
+    const pid = linux.gettid();
+    _ = try server.createTask(pid);
+    var processes: trace.TraceProcesses = .empty;
+    defer processes.deinit(std.heap.page_allocator);
+    try processes.put(std.heap.page_allocator, pid, .{
+        .working_directory = try trace_paths.WorkingDirectory.init("/"),
+        .mach_space = server.space(pid),
+    });
+    const name = trace_mach.allocateLocalPort(pid, null, .{ .refs = 1 }, processes.getPtr(pid).?).?;
+    const id = server.registerThread(pid).?;
+    var message: [32]u8 align(8) = @splat(0x5a);
+    var area: Area.Area align(4096) = .{};
+    area.call = .mach_msg;
+    area.number = 47;
+    area.args = .{ @intFromPtr(&message), 0x1, 19 | (32 << 32), name, @as(u64, 4141) << 32, 0 };
+    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(memory.layout.wake), .wake = memory.layout.wake, .area_base = @intFromPtr(&area) };
+    const port = server.space(pid).?.local_ports.getPtr(name).?;
+    area.request = 1;
+    serve(&ctx, id);
+    try std.testing.expectEqual(@as(i64, 0), area.result);
+
+    // MACH_RCV_MSG with MACH_RCV_TIMEOUT and a timeout of 0.
+    var buffer: [64]u8 align(8) = @splat(0);
+    area.args = .{ @intFromPtr(&buffer), 0x102, 0, 0, 0, @as(u64, name) << 32 };
+    std.mem.writeInt(u64, area.data[0..8], buffer.len, .little);
+    std.mem.writeInt(u64, area.data[8..16], 0, .little);
+    area.request = 2;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.answered, area.status);
+    try std.testing.expectEqual(@as(i64, 0), area.result);
+    try std.testing.expectEqual(@as(u32, 32), std.mem.readInt(u32, buffer[4..8], .little));
+    try std.testing.expectEqual(name, std.mem.readInt(u32, buffer[12..16], .little));
+    try std.testing.expectEqual(@as(u32, 4141), std.mem.readInt(u32, buffer[20..24], .little));
+    try std.testing.expectEqualSlices(u8, message[24..32], buffer[24..32]);
+    try std.testing.expectEqual(@as(usize, 0), port.message_count);
+
+    area.request = 3;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.answered, area.status);
+    try std.testing.expectEqual(@as(i64, mach.receive_timed_out), area.result);
+
+    // Without MACH_RCV_TIMEOUT the receive waits, so the trap path must take it.
+    area.args[1] = 0x2;
+    area.request = 4;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.use_trap, area.status);
+}
+
+
 test "stop ends the server thread" {
     const memory = try TraceMemory.init(trace.scratch_slots);
     defer memory.deinit();

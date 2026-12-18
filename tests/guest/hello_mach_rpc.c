@@ -210,6 +210,8 @@ static void port_cases(const char *who)
 	check(mach_port_destroy(task, other) == KERN_SUCCESS, "destroy other");
 }
 
+static void receive_cases(const char *who);
+
 static uint64_t thread_slot;
 static int thread_failures;
 
@@ -219,6 +221,7 @@ static void *thread_main(void *unused)
 	int before = failures;
 	port_cases("thread");
 	send_cases("thread");
+	receive_cases("thread");
 	check_area("thread");
 	thread_slot = tsd_slot();
 	thread_failures = failures - before;
@@ -230,6 +233,7 @@ static void *thread_main(void *unused)
 static mach_port_t wake_port;
 static volatile int handled_count;
 static uint64_t spin_ticks;
+static uint64_t gap_ticks;
 static uint64_t delays[LATENCY_SENDS];
 static int delay_count;
 static int served_sends;
@@ -272,6 +276,7 @@ static void *latency_sender(void *unused)
 	(void)unused;
 	for (int i = 0; i < LATENCY_SENDS; i++) {
 		uint32_t status;
+		if (gap_ticks != 0) { uint64_t until = mach_absolute_time() + gap_ticks; while (mach_absolute_time() < until) {} }
 		if (send_stamp(wake_port, 4143, &status) != KERN_SUCCESS) break;
 		if (status == 0) served_sends++;
 		// Spin without a system call, so that no stop of this thread wakes the tracer.
@@ -336,6 +341,139 @@ static void send_time_case(void)
 	printf("send: median %llu us\n", (unsigned long long)(costs[count / 2] * timebase.numer / timebase.denom / 1000));
 }
 
+typedef struct {
+	mach_msg_header_t header;
+	mach_msg_body_t body;
+	mach_msg_ool_descriptor_t ool;
+} ool_message_t;
+
+static kern_return_t receive_status(receive_buffer_t *buffer, mach_msg_size_t size, mach_port_t port, mach_msg_option_t extra, uint32_t *status)
+{
+	memset(buffer, 0, sizeof *buffer);
+	uint32_t before = request_number();
+	kern_return_t kr = mach_msg(&buffer->header, MACH_RCV_MSG | MACH_RCV_TIMEOUT | extra, 0, size, port, 0, MACH_PORT_NULL);
+	*status = call_status(before);
+	return kr;
+}
+
+static kern_return_t send_body(mach_port_t port, mach_msg_id_t id, uint64_t body)
+{
+	simple_message_t message;
+	memset(&message, 0, sizeof message);
+	message.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+	message.header.msgh_size = sizeof message;
+	message.header.msgh_remote_port = port;
+	message.header.msgh_id = id;
+	message.body = body;
+	uint32_t status;
+	return send_only(&message.header, sizeof message, &status);
+}
+
+// Receives on receive rights and port sets of the own task. The server answers receives that find
+// a simple message or that do not wait (status 0), the trap path does the rest (status 1).
+static void receive_cases(const char *who)
+{
+	mach_port_t task = mach_task_self(), port = own_port();
+	report(who, "construct a port to receive on", port != MACH_PORT_NULL);
+	receive_buffer_t in;
+	uint32_t status;
+
+	report(who, "send a message to receive", send_body(port, 4151, 0x8877665544332211ULL) == KERN_SUCCESS);
+	mach_msg_option_t audit = MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0) | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT);
+	kern_return_t kr = receive_status(&in, sizeof in, port, audit, &status);
+	mach_msg_audit_trailer_t *trailer = (mach_msg_audit_trailer_t *)(in.bytes + ((in.header.msgh_size + 3) & ~3u));
+	printf("%s: receive %#x, status %u, bits %#x, size %u, local %#x, remote %#x, trailer size %u, pid %u\n", who, kr, status,
+	    in.header.msgh_bits, in.header.msgh_size, in.header.msgh_local_port, in.header.msgh_remote_port,
+	    trailer->msgh_trailer_size, trailer->msgh_audit.val[5]);
+	report(who, "receive a queued message", kr == KERN_SUCCESS);
+	report(who, "server answers the receive", status == 0);
+	report(who, "received header matches", in.header.msgh_id == 4151 && in.header.msgh_size == sizeof(simple_message_t) &&
+	    in.header.msgh_local_port == port && in.header.msgh_remote_port == MACH_PORT_NULL &&
+	    in.header.msgh_bits == MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND));
+	report(who, "received body matches", in.simple.body == 0x8877665544332211ULL);
+	report(who, "audit trailer names the sender", trailer->msgh_trailer_type == MACH_MSG_TRAILER_FORMAT_0 &&
+	    trailer->msgh_trailer_size == sizeof(mach_msg_audit_trailer_t) && trailer->msgh_audit.val[5] == (unsigned)getpid());
+
+	kr = receive_status(&in, sizeof in, port, 0, &status);
+	report(who, "receive with nothing queued times out", kr == MACH_RCV_TIMED_OUT);
+	report(who, "server answers the timed out receive", status == 0);
+
+	mach_port_t set = 0, first = own_port(), second = own_port();
+	report(who, "allocate a port set", mach_port_allocate(task, MACH_PORT_RIGHT_PORT_SET, &set) == KERN_SUCCESS);
+	report(who, "insert two members", mach_port_insert_member(task, first, set) == KERN_SUCCESS &&
+	    mach_port_insert_member(task, second, set) == KERN_SUCCESS);
+	report(who, "send to the second member", send_body(second, 4152, 52) == KERN_SUCCESS);
+	kr = receive_status(&in, sizeof in, set, 0, &status);
+	report(who, "receive on the set", kr == KERN_SUCCESS && in.header.msgh_id == 4152 && in.simple.body == 52);
+	report(who, "set receive names the member", in.header.msgh_local_port == second);
+	report(who, "server answers the set receive", status == 0);
+	kr = receive_status(&in, sizeof in, set, 0, &status);
+	report(who, "empty set receive times out", kr == MACH_RCV_TIMED_OUT && status == 0);
+	mach_port_destroy(task, set);
+	mach_port_destruct(task, first, -1, 0);
+	mach_port_destruct(task, second, -1, 0);
+
+	report(who, "send a message that does not fit", send_body(port, 4153, 53) == KERN_SUCCESS);
+	kr = receive_status(&in, sizeof(simple_message_t), port, MACH_RCV_LARGE, &status);
+	printf("%s: large receive %#x, status %u, size %u\n", who, kr, status, in.header.msgh_size);
+	report(who, "large receive reports the size", kr == MACH_RCV_TOO_LARGE && in.header.msgh_size == sizeof(simple_message_t));
+	report(who, "server answers the large receive", status == 0);
+	kr = receive_status(&in, sizeof in, port, 0, &status);
+	report(who, "large receive keeps the message", kr == KERN_SUCCESS && in.header.msgh_id == 4153 && in.simple.body == 53);
+	kr = receive_status(&in, sizeof(simple_message_t), port, 0, &status);
+	report(who, "small receive with nothing queued times out", kr == MACH_RCV_TIMED_OUT);
+	report(who, "send it again", send_body(port, 4153, 53) == KERN_SUCCESS);
+	kr = receive_status(&in, sizeof(simple_message_t), port, 0, &status);
+	printf("%s: small receive %#x, status %u\n", who, kr, status);
+	report(who, "small receive is too large", kr == MACH_RCV_TOO_LARGE);
+	report(who, "server answers the small receive", status == 0);
+	kr = receive_status(&in, sizeof in, port, 0, &status);
+	report(who, "small receive drops the message", kr == MACH_RCV_TIMED_OUT);
+
+	port_message_t complex;
+	memset(&complex, 0, sizeof complex);
+	complex.header.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+	complex.header.msgh_size = sizeof complex;
+	complex.header.msgh_remote_port = port;
+	complex.header.msgh_id = 4154;
+	complex.body.msgh_descriptor_count = 1;
+	complex.port.name = port;
+	complex.port.disposition = MACH_MSG_TYPE_MAKE_SEND;
+	complex.port.type = MACH_MSG_PORT_DESCRIPTOR;
+	report(who, "send a port descriptor", send_only(&complex.header, sizeof complex, &status) == KERN_SUCCESS);
+	kr = receive_status(&in, sizeof in, port, 0, &status);
+	report(who, "receive the port descriptor", kr == KERN_SUCCESS && in.header.msgh_id == 4154 &&
+	    (in.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 && in.complex.body.msgh_descriptor_count == 1 &&
+	    in.complex.port.name != MACH_PORT_NULL && in.complex.port.disposition == MACH_MSG_TYPE_PORT_SEND);
+	report(who, "trap path takes the port descriptor receive", status == 1);
+	if (kr == KERN_SUCCESS) mach_port_deallocate(task, in.complex.port.name);
+
+	static uint8_t region[64];
+	for (unsigned i = 0; i < sizeof region; i++) region[i] = (uint8_t)(i * 7 + 1);
+	ool_message_t ool;
+	memset(&ool, 0, sizeof ool);
+	ool.header.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+	ool.header.msgh_size = sizeof ool;
+	ool.header.msgh_remote_port = port;
+	ool.header.msgh_id = 4155;
+	ool.body.msgh_descriptor_count = 1;
+	ool.ool.address = region;
+	ool.ool.size = sizeof region;
+	ool.ool.copy = MACH_MSG_VIRTUAL_COPY;
+	ool.ool.deallocate = 0;
+	ool.ool.type = MACH_MSG_OOL_DESCRIPTOR;
+	report(who, "send out-of-line memory", send_only(&ool.header, sizeof ool, &status) == KERN_SUCCESS);
+	kr = receive_status(&in, sizeof in, port, 0, &status);
+	ool_message_t *got = (ool_message_t *)in.bytes;
+	report(who, "receive the out-of-line memory", kr == KERN_SUCCESS && got->header.msgh_id == 4155 &&
+	    got->body.msgh_descriptor_count == 1 && got->ool.size == sizeof region && got->ool.address != NULL &&
+	    memcmp(got->ool.address, region, sizeof region) == 0);
+	report(who, "trap path takes the out-of-line receive", status == 1);
+	if (kr == KERN_SUCCESS && got->ool.address != NULL) vm_deallocate(task, (vm_address_t)got->ool.address, got->ool.size);
+
+	report(who, "destruct the receive port", mach_port_destruct(task, port, -1, 0) == KERN_SUCCESS);
+}
+
 static mach_port_t blocked_port;
 static kern_return_t blocked_result;
 static mach_msg_id_t blocked_id;
@@ -370,6 +508,14 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	// Only the latency case, with any shim version, so that the trap path gives a baseline.
+	if (argc > 1 && strcmp(argv[1], "latency_gap") == 0) {
+		mach_timebase_info_data_t base;
+		mach_timebase_info(&base);
+		gap_ticks = 1000000ULL * base.denom / base.numer;
+		latency_case();
+		printf("latency done, failures %d\n", failures);
+		return failures != 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "latency") == 0) {
 		send_time_case();
 		latency_case();
@@ -377,7 +523,7 @@ int main(int argc, char **argv)
 		fflush(stdout);
 		return failures != 0;
 	}
-	if (brackish_shim_version != 8) {
+	if (brackish_shim_version != 9) {
 		printf("FAIL shim version %u\n", brackish_shim_version);
 		return 1;
 	}
@@ -393,6 +539,7 @@ int main(int argc, char **argv)
 	check_area("main");
 	port_cases("main");
 	send_cases("main");
+	receive_cases("main");
 	wake_case();
 	latency_case();
 	uint64_t main_slot = tsd_slot();
@@ -409,6 +556,7 @@ int main(int argc, char **argv)
 		int before = failures;
 		port_cases("child");
 		send_cases("child");
+		receive_cases("child");
 		check_area("child");
 		check(tsd_slot() != main_slot, "child registers again");
 		_exit(failures != before);

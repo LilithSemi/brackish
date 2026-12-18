@@ -35,8 +35,8 @@ const readGuest = trace_guest_memory.readGuest;
 const writeGuest = trace_guest_memory.writeGuest;
 const MachMapping = trace_mach.MachMapping;
 const MappedMemory = trace_mach.MappedMemory;
+const afterMachMessage = trace_mach.afterMachMessage;
 const builtinSendRefs = trace_mach.builtinSendRefs;
-const deliverReceiveNotifications = trace_mach.deliverReceiveNotifications;
 const machReceiveMappingArguments = trace_mach.machReceiveMappingArguments;
 const machWaitArguments = trace_mach.machWaitArguments;
 const receiveLocalMachMessage = trace_mach.receiveLocalMachMessage;
@@ -431,8 +431,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
                 resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) return .next_event else return err;
                 return .next_event;
             }
-            if (result == mach.receive_too_large or task_state.mach_space.?.notification_queue_full)
-                deliverReceiveNotifications(processes, mach_wake_words, result == mach.receive_too_large);
+            _ = afterMachMessage(task_state, result, processes, mach_wake_words);
             if (result == mach.receive_timed_out and monotonicTicks() < receive.deadline) {
                 const wait_args = machWaitArguments(stopped_pid, task_state, receive, scratch_address, &mach_wake_words[receive.slot]) orelse return error.GuestScratchUnavailable;
                 task_state.mach_space.?.trackReceiver(stopped_pid) catch return error.OutOfMemory;

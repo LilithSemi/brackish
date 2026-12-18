@@ -7,7 +7,7 @@ const darwin_signal = @import("darwin_signal");
 const darwin_stat = @import("darwin_stat");
 const linux = @import("std").os.linux;
 
-export const brackish_shim_version: u32 = 8;
+export const brackish_shim_version: u32 = 9;
 
 const commpage_end: usize = 0x0000000fffffc000;
 const int_max: usize = 0x7fffffff;
@@ -654,8 +654,9 @@ fn optionsAfterInterruption(option64: u64) u64 {
 /// The body of mach_msg2_internal in libsyscall, with a server call before the first trap.
 fn machMessage2(data: usize, option64: u64, bits_and_send_size: u64, remote_and_local: u64, voucher_and_id: u64, descriptors_and_receive_name: u64, receive_size_and_priority: u64, timeout: u64) c_int {
     const args: [8]usize = .{ data, option64 & ~(message_send_interrupt | message_receive_interrupt), bits_and_send_size, remote_and_local, voucher_and_id, descriptors_and_receive_name, receive_size_and_priority, timeout };
-    // The server answers only sends without a receive.
-    const served = if (option64 & (message_send | message_receive | message_vector) == message_send)
+    // The server answers only a send or a receive alone, without a vector.
+    const kind = option64 & (message_send | message_receive | message_vector);
+    const served = if (kind == message_send or kind == message_receive)
         serverCall(.mach_msg, mach_msg2_trap, args[0..6].*, args[6..8].*)
     else
         null;

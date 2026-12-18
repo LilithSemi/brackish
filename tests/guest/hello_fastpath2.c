@@ -302,7 +302,7 @@ static void clock_cases(void)
 
 int main(void)
 {
-	if (brackish_shim_version != 8) {
+	if (brackish_shim_version != 9) {
 		printf("FAIL shim not loaded\n");
 		return 1;
 	}

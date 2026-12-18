@@ -23,13 +23,13 @@ const resolveGuestPid = trace_events.resolveGuestPid;
 const readGuest = trace_guest_memory.readGuest;
 const writeGuest = trace_guest_memory.writeGuest;
 const MachMapping = trace_mach.MachMapping;
+const afterMachMessage = trace_mach.afterMachMessage;
 const allocateLocalPort = trace_mach.allocateLocalPort;
 const builtinSendModRefs = trace_mach.builtinSendModRefs;
 const builtinSendRefs = trace_mach.builtinSendRefs;
 const defer_mach_mapping = trace_mach.defer_mach_mapping;
 const defer_thread_stop = trace_mach.defer_thread_stop;
 const deliverPortNotifications = trace_mach.deliverPortNotifications;
-const deliverReceiveNotifications = trace_mach.deliverReceiveNotifications;
 const guestMachMessage = trace_mach.guestMachMessage;
 const guestMachPortAttributes = trace_mach.guestMachPortAttributes;
 const localMachPort = trace_mach.localMachPort;
@@ -311,8 +311,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
             parked_stops.* += 1;
             return .next_event;
         }
-        if (result == mach.receive_too_large or task_state.mach_space.?.notification_queue_full)
-            deliverReceiveNotifications(processes, mach_wake_words, result == mach.receive_too_large);
+        _ = afterMachMessage(task_state, result, processes, mach_wake_words);
         if (state.destroyed_semaphore) |name| {
             state.destroyed_semaphore = null;
             _ = wakeSemaphoreWaiters(processes, wake_words, .{ .task = state.thread_group orelse stopped_pid, .name = name }, 37, true, false); // KERN_TERMINATED

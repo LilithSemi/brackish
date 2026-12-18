@@ -1248,31 +1248,53 @@ fn machMessageArguments(pid: linux.pid_t, regs: Registers) ?[8]usize {
     return args;
 }
 
-fn beginMachReceive(pid: linux.pid_t, regs: *Registers, state: *TraceState, task_state: *TraceState, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, words: *[scratch_slots]u32, args: [8]usize, receive_size: u32) isize {
-    const msg2 = isMachMessage2(regs.*);
-    const name: u32 = @truncate(if (msg2) args[5] >> 32 else args[4]);
+const ReceiveStart = union(enum) {
+    done: isize,
+    /// The message has out-of-line memory and needs a host mapping of this length first.
+    map: usize,
+    /// Nothing is ready and the deadline is not yet.
+    wait,
+};
+
+/// Make the receive of a mach_msg call and take a message that is ready.
+fn startMachReceive(pid: linux.pid_t, task_state: *TraceState, args: [8]usize, msg2: bool, receive_size: u32, receive: *MachReceive) ReceiveStart {
     const now = monotonicTicks();
     const timeout: u64 = if (msg2) @as(u32, @truncate(args[7])) else @as(u32, @truncate(args[5]));
     const deadline = if (args[1] & 0x100 != 0) now +| (timeout * std.time.ns_per_ms) else std.math.maxInt(u64);
-    const trailer = mach.Trail.requested(args[1]) orelse return mach.invalid_data;
-    var receive: MachReceive = .{
-        .name = name,
+    receive.* = .{
+        .name = @truncate(if (msg2) args[5] >> 32 else args[4]),
         .address = args[0],
         .size = receive_size,
         .deadline = deadline,
-        .trailer = trailer,
+        .trailer = mach.Trail.requested(args[1]) orelse return .{ .done = mach.invalid_data },
         .large = args[1] & 4 != 0,
         .large_identity = args[1] & 8 != 0,
     };
-    const received = receiveLocalMachMessage(pid, task_state, receive);
-    if (received < 0) {
-        const length: usize = @intCast(-received);
-        state.mach_receive_mapping = .{ .receive = receive, .length = length };
-        setArguments(regs, machReceiveMappingArguments(length));
-        host_number.* = @backingInt(linux.SYS.mmap);
-        return 0;
+    const received = receiveLocalMachMessage(pid, task_state, receive.*);
+    if (received < 0) return .{ .map = @intCast(-received) };
+    if (received != mach.receive_timed_out or deadline == now) return .{ .done = received };
+    return .wait;
+}
+
+/// The work after a mach_msg call of the caller task. True when it delivered notifications.
+pub fn afterMachMessage(task_state: *TraceState, result: isize, processes: *TraceProcesses, words: *[scratch_slots]u32) bool {
+    if (result != mach.receive_too_large and !task_state.mach_space.?.notification_queue_full) return false;
+    deliverReceiveNotifications(processes, words, result == mach.receive_too_large);
+    return true;
+}
+
+fn beginMachReceive(pid: linux.pid_t, regs: *Registers, state: *TraceState, task_state: *TraceState, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, words: *[scratch_slots]u32, args: [8]usize, receive_size: u32) isize {
+    var receive: MachReceive = undefined;
+    switch (startMachReceive(pid, task_state, args, isMachMessage2(regs.*), receive_size, &receive)) {
+        .done => |result| return result,
+        .map => |length| {
+            state.mach_receive_mapping = .{ .receive = receive, .length = length };
+            setArguments(regs, machReceiveMappingArguments(length));
+            host_number.* = @backingInt(linux.SYS.mmap);
+            return 0;
+        },
+        .wait => {},
     }
-    if (received != mach.receive_timed_out or deadline == now) return received;
     var used: SlotMask = 0;
     var tasks = processes.valueIterator();
     while (tasks.next()) |thread| {
@@ -2552,16 +2574,54 @@ fn queueLocalSend(pid: linux.pid_t, task_state: *TraceState, task_pid: linux.pid
     return 0;
 }
 
+/// The message that a receive on `name` takes first, without the timer messages.
+fn firstQueuedMessage(task: *TraceState, name: u32, receiver: *mach.LocalPort) ?*const mach.LocalMessage {
+    if (receiver.kind != .set) return if (receiver.message_count != 0) &receiver.messages[receiver.message_head] else null;
+    for (task.mach_space.?.port_memberships.items) |link| {
+        if (link.set != name) continue;
+        const port = task.mach_space.?.local_ports.getPtr(link.port) orelse continue;
+        if (port.message_count != 0) return &port.messages[port.message_head];
+    }
+    return null;
+}
+
+/// Answer a receive on a port or port set of the caller task when it does not wait.
+/// A message with port rights or out-of-line memory uses the trap.
+fn serveMachReceive(pid: linux.pid_t, task_state: *TraceState, args: [8]usize, processes: *TraceProcesses, words: *[scratch_slots]u32, trace_wake: linux.fd_t) ?isize {
+    const name: u32 = @truncate(args[5] >> 32);
+    const receiver = task_state.mach_space.?.local_ports.getPtr(name) orelse return null;
+    if (receiver.kind != .receive and receiver.kind != .set) return null;
+    if (firstQueuedMessage(task_state, name, receiver)) |message| {
+        if (message.complex or message.descriptors != null or message.out_of_line != null) return null;
+    }
+    var receive: MachReceive = undefined;
+    const result = switch (startMachReceive(pid, task_state, args, true, @truncate(args[6]), &receive)) {
+        .done => |value| value,
+        .map => return null,
+        // A receive that must wait uses the trap.
+        .wait => return null,
+    };
+    // A notification can go to a port that a workqueue worker watches.
+    if (afterMachMessage(task_state, result, processes, words) and trace_wake >= 0) {
+        const increment: u64 = 1;
+        _ = linux.write(trace_wake, std.mem.asBytes(&increment), @sizeOf(u64));
+    }
+    return result;
+}
+
 /// Answer a mach_msg2_trap call on the Mach server thread. Null means use the trap.
-/// Only a simple send to a receive right of the same task that does not wait is answered here.
-/// `keychain_bootstrap` is the bootstrap registry when the host keychain is on. A served send
-/// to a port that a workqueue worker watches writes `trace_wake`, so the trace loop scans the sources.
+/// Only a simple send to a receive right of the same task and a receive of the same task that
+/// do not wait are answered here. `keychain_bootstrap` is the bootstrap registry when the host
+/// keychain is on. A served send to a port that a workqueue worker watches writes `trace_wake`,
+/// so the trace loop scans the sources.
 pub fn serveMachMessage(pid: linux.pid_t, state: *TraceState, task_state: *TraceState, args: [8]usize, processes: *TraceProcesses, words: *[scratch_slots]u32, keychain_bootstrap: ?*const BootstrapRegistry, trace_wake: linux.fd_t) ?isize {
     const message_vector: usize = 0x100000000;
     const options = args[1];
-    if (options & 3 != 1 or options & message_vector != 0) return null;
+    if (options & message_vector != 0 or task_state.mach_space == null) return null;
+    if (options & 3 == 2) return serveMachReceive(pid, task_state, args, processes, words, trace_wake);
+    if (options & 3 != 1) return null;
     if (@as(u32, @truncate(args[2])) & mach.LocalMessage.complex_bit != 0) return null;
-    const space = task_state.mach_space orelse return null;
+    const space = task_state.mach_space.?;
     const destination: u32 = @truncate(args[3]);
     if (destination == mach.host_port or destination == space.clock_port or !space.local_ports.contains(destination)) return null;
     const task_pid = state.thread_group orelse pid;
@@ -2585,8 +2645,7 @@ pub fn serveMachMessage(pid: linux.pid_t, state: *TraceState, task_state: *Trace
         .failed => |code| code,
         .wait => return null,
     };
-    if (result == mach.receive_too_large or task_state.mach_space.?.notification_queue_full)
-        deliverReceiveNotifications(processes, words, result == mach.receive_too_large);
+    _ = afterMachMessage(task_state, result, processes, words);
     if (result == 0 and trace_wake >= 0 and task_state.workqueue.watchesPort(space, owner.name)) {
         const increment: u64 = 1;
         _ = linux.write(trace_wake, std.mem.asBytes(&increment), @sizeOf(u64));
