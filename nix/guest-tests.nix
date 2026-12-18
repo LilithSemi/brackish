@@ -87,6 +87,7 @@ let
     "unix_bind_length"
     "hello_fair_many"
     "hello_workq_reuse"
+    "kevent_timer_threads"
   ];
   # They need a host device, so run.sh runs them only when BRACKISH_TEST_USB is set.
   usbTests = lib.optionals arm64 [

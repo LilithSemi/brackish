@@ -1092,7 +1092,7 @@ pub fn dispatch(ctx: *const SyscallContext, syscall_entry: *const SyscallEntry) 
                         break :open_call;
                     }
                     open_descriptor.* = @intCast(result);
-                    setArguments(regs, .{ 0, open_cookie.*, 0, 0, 0, 0 });
+                    setArguments(regs, .{ 0, open_cookie.*, descriptor_notification.call_marker, 0, 0, 0 });
                     state.restore_args = args;
                     open_cloexec.* = open_flags.CLOEXEC;
                     host_number.* = descriptor_notification.syscall_number;

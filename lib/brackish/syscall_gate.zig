@@ -117,7 +117,7 @@ const futex_at = fcntl_at + 3 + fcntl_commands.len;
 const allow_at = futex_at + 3 + futex_operations.len;
 const base_at = allow_at + 1;
 
-pub const filter_length = base_at + 4;
+pub const filter_length = base_at + 8;
 
 fn argument(index: usize, high: bool) u32 {
     return @intCast(args_offset + index * 8 + @as(usize, @intFromBool(high)) * 4);
@@ -146,8 +146,9 @@ fn checkCommands(program: []Instruction, at: usize, comptime commands: []const u
 /// statx at the gate takes a descriptor from 0 to INT_MAX, a null path and AT_EMPTY_PATH.
 /// fcntl at the gate takes the commands in `fcntl_commands`.
 /// futex at the gate takes the operations in `futex_operations`.
-/// `notify_number` is the one syscall that the notification filter decides.
-pub fn filter(comptime notify_number: u32) [filter_length]Instruction {
+/// `notify_number` with `marker` in argument 2 is the one syscall that the notification filter decides.
+/// A Darwin trap keeps the x8 of its caller, so x8 can hold `notify_number` by chance. Without the marker the call stops in the tracer.
+pub fn filter(comptime notify_number: u32, comptime marker: u64) [filter_length]Instruction {
     var program: [filter_length]Instruction = undefined;
     program[0] = .{ .code = load_word, .value = ip_offset };
     program[1] = equal(1, @truncate(gate_return), 2, base_at);
@@ -178,11 +179,18 @@ pub fn filter(comptime notify_number: u32) [filter_length]Instruction {
     checkCommands(&program, futex_at, &futex_operations);
     program[allow_at] = .{ .code = return_constant, .value = linux.SECCOMP.RET.ALLOW };
     program[base_at] = .{ .code = load_word, .value = nr_offset };
-    program[base_at + 1] = .{ .code = jump_equal, .no = 1, .value = notify_number };
-    program[base_at + 2] = .{ .code = return_constant, .value = linux.SECCOMP.RET.ALLOW };
-    program[base_at + 3] = .{ .code = return_constant, .value = linux.SECCOMP.RET.TRACE };
+    program[base_at + 1] = equal(base_at + 1, notify_number, base_at + 2, base_at + 7);
+    program[base_at + 2] = .{ .code = load_word, .value = argument(2, false) };
+    program[base_at + 3] = equal(base_at + 3, @truncate(marker), base_at + 4, base_at + 7);
+    program[base_at + 4] = .{ .code = load_word, .value = argument(2, true) };
+    program[base_at + 5] = equal(base_at + 5, @truncate(marker >> 32), base_at + 6, base_at + 7);
+    program[base_at + 6] = .{ .code = return_constant, .value = linux.SECCOMP.RET.ALLOW };
+    program[base_at + 7] = .{ .code = return_constant, .value = linux.SECCOMP.RET.TRACE };
     return program;
 }
+
+// The shim imports this file, so it cannot import descriptor_notification.zig. The tracer passes the real marker.
+const test_marker: u64 = 0x5a17_c0de_9b3e_4d21;
 
 fn run(program: []const Instruction, number: u32, pc: u64) u32 {
     return runWith(program, number, pc, .{ 0, 0, 0, 0, 0, 0 });
@@ -216,7 +224,7 @@ fn runWith(program: []const Instruction, number: u32, pc: u64, arguments: [6]u64
 }
 
 test "the filter allows only the listed calls at the gate" {
-    const program = filter(8193);
+    const program = filter(8193, test_marker);
     const allow = linux.SECCOMP.RET.ALLOW;
     const trace = linux.SECCOMP.RET.TRACE;
     for (allowed) |number| try std.testing.expectEqual(allow, run(&program, number, gate_return));
@@ -232,12 +240,25 @@ test "the filter allows only the listed calls at the gate" {
     try std.testing.expectEqual(trace, run(&program, 63, 0x1000)); // read elsewhere
     try std.testing.expectEqual(trace, run(&program, 63, gate_return + (1 << 32)));
     try std.testing.expectEqual(trace, run(&program, 63, gate_base));
-    try std.testing.expectEqual(allow, run(&program, 8193, 0x1000));
-    try std.testing.expectEqual(allow, run(&program, 8193, gate_return));
+    const marked: [6]u64 = .{ 0, 0x1729, test_marker, 0, 0, 0 };
+    try std.testing.expectEqual(allow, runWith(&program, 8193, 0x1000, marked));
+    try std.testing.expectEqual(allow, runWith(&program, 8193, gate_return, marked));
+}
+
+test "a trap with the notification number in x8 and no marker stops in the tracer" {
+    const program = filter(8193, test_marker);
+    const trace = linux.SECCOMP.RET.TRACE;
+    try std.testing.expectEqual(trace, run(&program, 8193, 0x1000));
+    try std.testing.expectEqual(trace, runWith(&program, 8193, 0x1000, .{ 3, 0x7000, 1, 0, 0, 0 }));
+    try std.testing.expectEqual(trace, runWith(&program, 8193, 0x1000, .{ 0, 0, test_marker & 0xffffffff, 0, 0, 0 }));
+    try std.testing.expectEqual(trace, runWith(&program, 8193, 0x1000, .{ 0, 0, test_marker & ~@as(u64, 0xffffffff), 0, 0, 0 }));
+    try std.testing.expectEqual(trace, runWith(&program, 8192, 0x1000, .{ 0, 0, test_marker, 0, 0, 0 }));
+    // On arm64 seccomp reads argument 0 from orig_x0, which a ptrace register write does not change on all kernels.
+    try std.testing.expectEqual(trace, runWith(&program, 8193, 0x1000, .{ test_marker, 0, 0, 0, 0, 0 }));
 }
 
 test "statx at the gate takes only a descriptor with an empty path" {
-    const program = filter(8193);
+    const program = filter(8193, test_marker);
     const allow = linux.SECCOMP.RET.ALLOW;
     const trace = linux.SECCOMP.RET.TRACE;
     const empty: [6]u64 = .{ 5, 0, at_empty_path, 0xfff, 0x1000, 0 };
@@ -267,7 +288,7 @@ test "statx at the gate takes only a descriptor with an empty path" {
 }
 
 test "fcntl at the gate takes only the descriptor flag reads" {
-    const program = filter(8193);
+    const program = filter(8193, test_marker);
     const allow = linux.SECCOMP.RET.ALLOW;
     const trace = linux.SECCOMP.RET.TRACE;
     for ([_]u64{ 1, 3 }) |command|
@@ -278,7 +299,7 @@ test "fcntl at the gate takes only the descriptor flag reads" {
 }
 
 test "futex at the gate takes only the wait and wake operations" {
-    const program = filter(8193);
+    const program = filter(8193, test_marker);
     const allow = linux.SECCOMP.RET.ALLOW;
     const trace = linux.SECCOMP.RET.TRACE;
     for ([_]u64{ 128, 129, 0, 1, 9 }) |operation|

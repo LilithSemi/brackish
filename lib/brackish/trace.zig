@@ -210,7 +210,7 @@ pub fn resumeToEntry(pid: linux.pid_t) !void {
 
 pub fn installArmTraceFilter() bool {
     const Program = extern struct { length: u16, instructions: [*]const syscall_gate.Instruction };
-    const instructions = syscall_gate.filter(descriptor_notification.syscall_number);
+    const instructions = syscall_gate.filter(descriptor_notification.syscall_number, descriptor_notification.call_marker);
     const program: Program = .{ .length = instructions.len, .instructions = &instructions };
     if (linux.errno(linux.prctl(38, 1, 0, 0, 0)) != .SUCCESS) return false; // PR_SET_NO_NEW_PRIVS
     return linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)) == .SUCCESS;

@@ -6,6 +6,10 @@ const seccomp = linux.SECCOMP;
 
 pub const Notification = seccomp.notif;
 pub const syscall_number = 8193;
+/// Argument 2 of the descriptor call. The filter sends the call to the listener only with this value.
+/// On arm64 seccomp reads argument 0 from orig_x0, and a ptrace register write does not change it on all kernels.
+/// Arguments 1 to 5 come from the registers that the tracer writes.
+pub const call_marker: u64 = 0x5a17_c0de_9b3e_4d21;
 
 pub fn receive(listener: linux.fd_t, notification: *Notification) linux.E {
     @memset(std.mem.asBytes(notification), 0);
@@ -46,7 +50,7 @@ const Rights = extern struct {
 
 // Only trusted bootstrap code owns the sending endpoint.
 pub fn announceListener(channel: linux.fd_t) bool {
-    const installed = installFilter(syscall_number);
+    const installed = installFilter(syscall_number, call_marker);
     const listener: linux.fd_t = if (linux.errno(installed) == .SUCCESS) @intCast(installed) else -1;
     defer if (listener >= 0) {
         _ = linux.close(listener);
@@ -148,12 +152,16 @@ pub fn complete(listener: linux.fd_t, task: linux.pid_t, cookie: usize, descript
     return error.DescriptorNotificationMissing;
 }
 
-fn installFilter(number: u32) usize {
+fn installFilter(number: u32, marker: u64) usize {
     const Instruction = extern struct { code: u16, yes: u8 = 0, no: u8 = 0, value: u32 };
     const Program = extern struct { length: u16, instructions: [*]const Instruction };
     const instructions = [_]Instruction{
         .{ .code = 0x20, .value = @offsetOf(seccomp.data, "nr") },
-        .{ .code = 0x15, .no = 1, .value = number },
+        .{ .code = 0x15, .no = 5, .value = number },
+        .{ .code = 0x20, .value = @offsetOf(seccomp.data, "arg2") },
+        .{ .code = 0x15, .no = 3, .value = @truncate(marker) },
+        .{ .code = 0x20, .value = @offsetOf(seccomp.data, "arg2") + 4 },
+        .{ .code = 0x15, .no = 1, .value = @truncate(marker >> 32) },
         .{ .code = 0x06, .value = seccomp.RET.USER_NOTIF },
         .{ .code = 0x06, .value = seccomp.RET.ALLOW },
     };
@@ -168,22 +176,28 @@ test "seccomp returns only the descriptor selected for the matching notification
         listener: std.atomic.Value(i32) = .init(0),
         file_ok: bool = false,
         error_ok: bool = false,
+        plain_ok: bool = false,
 
         fn run(self: *@This()) void {
-            const result = installFilter(@backingInt(linux.SYS.gettid));
+            const result = installFilter(@backingInt(linux.SYS.gettid), call_marker);
             if (linux.errno(result) != .SUCCESS) {
                 self.listener.store(-1, .release);
                 return;
             }
             self.listener.store(@intCast(result), .release);
-            const opened = linux.syscall0(.gettid);
+            const tid: usize = @intCast(linux.gettid());
+            const low = call_marker & 0xffffffff;
+            const high = call_marker & ~@as(u64, 0xffffffff);
+            self.plain_ok = linux.syscall3(.gettid, 0, 0, 0) == tid and linux.syscall3(.gettid, call_marker, 0, 0) == tid and
+                linux.syscall3(.gettid, 0, 0, low) == tid and linux.syscall3(.gettid, 0, 0, high) == tid;
+            const opened = linux.syscall3(.gettid, 0, 0, call_marker);
             if (linux.errno(opened) != .SUCCESS) return;
             const fd: linux.fd_t = @intCast(opened);
             defer _ = linux.close(fd);
             var bytes: [4]u8 = undefined;
             self.file_ok = linux.read(fd, &bytes, bytes.len) == bytes.len and
                 std.mem.eql(u8, &bytes, "kept") and linux.fcntl(fd, linux.F.GETFD, 0) == 1;
-            self.error_ok = linux.errno(linux.syscall0(.gettid)) == .PERM;
+            self.error_ok = linux.errno(linux.syscall3(.gettid, 0, 0, call_marker)) == .PERM;
         }
     };
 
@@ -219,6 +233,7 @@ test "seccomp returns only the descriptor selected for the matching notification
     joined = true;
     try std.testing.expect(worker.file_ok);
     try std.testing.expect(worker.error_ok);
+    try std.testing.expect(worker.plain_ok);
 }
 
 test "ptrace syscall rewrite reaches the descriptor listener" {
@@ -238,7 +253,8 @@ test "ptrace syscall rewrite reaches the descriptor listener" {
         _ = linux.close(handoff[1]);
         if (linux.errno(linux.ptrace(linux.PTRACE.TRACEME, 0, 0, 0, 0)) != .SUCCESS) linux.exit(2);
         _ = linux.kill(linux.getpid(), .STOP);
-        const installed = linux.syscall2(.gettid, 0, cookie);
+        // The tracer writes the marker. The child passes another value, as a guest does.
+        const installed = linux.syscall3(.gettid, 0, cookie, 0x1234);
         if (linux.errno(installed) != .SUCCESS or installed > std.math.maxInt(linux.fd_t)) linux.exit(3);
         var payload: [4]u8 = undefined;
         if (linux.read(@intCast(installed), &payload, payload.len) != payload.len or
@@ -266,7 +282,7 @@ test "ptrace syscall rewrite reaches the descriptor listener" {
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ptrace(linux.PTRACE.SYSCALL, child, 0, 0, 0)));
     try std.testing.expectEqual(child_result, linux.waitpid(child, &status, 0));
     try std.testing.expectEqual(@as(i32, 0x857f), status);
-    try rewriteSyscall(child, descriptor_call);
+    try rewriteSyscall(child, descriptor_call, call_marker);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ptrace(linux.PTRACE.SYSCALL, child, 0, 0, 0)));
     var fixture = std.testing.tmpDir(.{});
     defer fixture.cleanup();
@@ -284,19 +300,21 @@ test "ptrace syscall rewrite reaches the descriptor listener" {
     try std.testing.expectEqual(@as(i32, 0), status);
 }
 
-/// Change the syscall number of a tracee at its syscall entry stop.
-fn rewriteSyscall(child: linux.pid_t, number: u32) !void {
-    if (@import("builtin").cpu.arch == .aarch64) {
-        var value: i32 = @intCast(number);
-        var iov: std.posix.iovec = .{ .base = @ptrCast(&value), .len = @sizeOf(i32) };
-        if (linux.errno(linux.ptrace(linux.PTRACE.SETREGSET, child, 0x404, @intFromPtr(&iov), 0)) != .SUCCESS) // NT_ARM_SYSTEM_CALL
-            return error.TraceFailed;
-        return;
-    }
-    // orig_rax is word 15 of the x86_64 NT_PRSTATUS register set.
-    var regs: [27]usize = undefined;
-    var iov: std.posix.iovec = .{ .base = @ptrCast(&regs), .len = @sizeOf(@TypeOf(regs)) };
+/// Change the syscall number and argument 2 of a tracee at its syscall entry
+/// stop. The tracer writes the marker in the same way.
+fn rewriteSyscall(child: linux.pid_t, number: u32, marker: u64) !void {
+    // x2 is word 2 of the arm64 NT_PRSTATUS set. rdx is word 12 and orig_rax word 15 on x86_64.
+    const arm = @import("builtin").cpu.arch == .aarch64;
+    var regs: [34]usize = undefined;
+    const length: usize = if (arm) 34 * @sizeOf(usize) else 27 * @sizeOf(usize);
+    var iov: std.posix.iovec = .{ .base = @ptrCast(&regs), .len = length };
     if (linux.errno(linux.ptrace(linux.PTRACE.GETREGSET, child, 1, @intFromPtr(&iov), 0)) != .SUCCESS) return error.TraceFailed;
-    regs[15] = number;
+    regs[if (arm) 2 else 12] = marker;
+    if (!arm) regs[15] = number;
     if (linux.errno(linux.ptrace(linux.PTRACE.SETREGSET, child, 1, @intFromPtr(&iov), 0)) != .SUCCESS) return error.TraceFailed;
+    if (!arm) return;
+    var value: i32 = @intCast(number);
+    var call: std.posix.iovec = .{ .base = @ptrCast(&value), .len = @sizeOf(i32) };
+    if (linux.errno(linux.ptrace(linux.PTRACE.SETREGSET, child, 0x404, @intFromPtr(&call), 0)) != .SUCCESS) // NT_ARM_SYSTEM_CALL
+        return error.TraceFailed;
 }
