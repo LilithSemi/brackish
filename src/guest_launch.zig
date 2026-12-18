@@ -142,8 +142,12 @@ pub fn makeWorkspaceDirectoriesWritable(init: std.process.Init, path: []const u8
     }
 }
 
-/// Where the forked instance runs: a cgroup directory to start in and the CPUs it may use.
-pub const Placement = struct { cgroup_dir: ?linux.fd_t = null, cpus: ?linux.cpu_set_t = null };
+/// Where the forked instance runs: a cgroup directory to start in, the CPUs it may use and the shader cache to mount.
+pub const Placement = struct {
+    cgroup_dir: ?linux.fd_t = null,
+    cpus: ?linux.cpu_set_t = null,
+    shader_cache: ?brackish.shader_cache.Host = null,
+};
 
 pub const Child = struct {
     pid: linux.pid_t,
@@ -196,7 +200,7 @@ pub const Child = struct {
             const parent_death_signal = linux.prctl(1, @backingInt(linux.SIG.KILL), 0, 0, 0); // PR_SET_PDEATHSIG
             if (linux.errno(parent_death_signal) != .SUCCESS or linux.getppid() != parent)
                 linux.exit(125);
-            childMain(init, workspace.path, args, if (with_wayland) sockets[0] else null, framebuffer_fd, present_fd, flip_queue, job_channel);
+            childMain(init, workspace.path, args, if (with_wayland) sockets[0] else null, framebuffer_fd, present_fd, flip_queue, job_channel, placement.shader_cache);
         }
         if (with_wayland) _ = linux.close(sockets[0]);
         return .{ .pid = @intCast(result), .startup_socket = if (with_wayland) sockets[1] else null };
@@ -273,7 +277,7 @@ const StartupDescriptors = extern struct {
     fds: [2]linux.fd_t,
 };
 
-fn childMain(init: std.process.Init, workspace: [:0]const u8, args: []const [:0]const u8, startup_socket: ?linux.fd_t, framebuffer_fd: ?linux.fd_t, present_fd: ?linux.fd_t, flip_queue: ?*brackish.Framebuffer.FlipQueue, job_channel: ?linux.fd_t) noreturn {
+fn childMain(init: std.process.Init, workspace: [:0]const u8, args: []const [:0]const u8, startup_socket: ?linux.fd_t, framebuffer_fd: ?linux.fd_t, present_fd: ?linux.fd_t, flip_queue: ?*brackish.Framebuffer.FlipQueue, job_channel: ?linux.fd_t, shader_cache: ?brackish.shader_cache.Host) noreturn {
     var packet: [startup_packet_size]u8 = undefined;
     const offset: usize = if (framebuffer_fd != null) startup_geometry_size else 0;
     var flip_buffers: ?brackish.Framebuffer.FlipBuffers = null;
@@ -294,7 +298,7 @@ fn childMain(init: std.process.Init, workspace: [:0]const u8, args: []const [:0]
     const path = if (args.len > 1) args[1] else "/bin/sh";
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
-    const code = runOverlay(threaded.io(), arena.allocator(), workspace, args[0], path, args[@min(2, args.len)..], socket, init.environ_map, framebuffer_session, job_channel) catch |err| blk: {
+    const code = runOverlay(threaded.io(), arena.allocator(), workspace, args[0], path, args[@min(2, args.len)..], socket, init.environ_map, framebuffer_session, job_channel, shader_cache) catch |err| blk: {
         writeDiagnostic(threaded.io(), "brackish: {s}: {s}\n", .{ path, @errorName(err) });
         break :blk 1;
     };
@@ -377,7 +381,7 @@ fn isSocket(io: std.Io, path: []const u8) bool {
     return stat.kind == .unix_domain_socket;
 }
 
-fn runOverlay(io: std.Io, allocator: std.mem.Allocator, workspace: [:0]const u8, root: [:0]const u8, path: [:0]const u8, args: []const [:0]const u8, socket: ?[:0]const u8, env: *const std.process.Environ.Map, framebuffer_session: ?brackish.Framebuffer.Session, job_channel: ?linux.fd_t) !u8 {
+fn runOverlay(io: std.Io, allocator: std.mem.Allocator, workspace: [:0]const u8, root: [:0]const u8, path: [:0]const u8, args: []const [:0]const u8, socket: ?[:0]const u8, env: *const std.process.Environ.Map, framebuffer_session: ?brackish.Framebuffer.Session, job_channel: ?linux.fd_t, shader_cache: ?brackish.shader_cache.Host) !u8 {
     const account = try brackish.Account.fromEnvironment(allocator, env);
     if (account) |user| try user.stage(io, allocator, root, workspace);
     var environment = if (socket) |name|
@@ -398,6 +402,15 @@ fn runOverlay(io: std.Io, allocator: std.mem.Allocator, workspace: [:0]const u8,
     const audio = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ workspace, brackish.AudioOutput.socket_name }, 0);
     if (isSocket(io, audio)) try environment.mountAudio(audio);
     if (account) |user| try user.mountHome(environment.root.handle);
+    if (shader_cache) |cache| {
+        const outcome = brackish.shader_cache.mount(environment.root.handle, cache) catch |err| outcome: {
+            writeDiagnostic(io, "brackish: no shared shader cache: {s}\n", .{@errorName(err)});
+            break :outcome .no_compiler;
+        };
+        if (outcome == .mounted_read_only)
+            writeDiagnostic(io, "brackish: the shared shader cache is read-only, another instance writes it\n", .{});
+        _ = linux.close(cache.fd);
+    }
     // A launchd session starts its own resolver from its job configuration.
     const resolver = if (std.mem.eql(u8, path, resolver_path) or std.mem.eql(u8, path, "/sbin/launchd"))
         null

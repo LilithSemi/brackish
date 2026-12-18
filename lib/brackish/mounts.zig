@@ -53,7 +53,7 @@ test "volume prefix names the directory below /Users or /Volumes" {
     try std.testing.expect(volumePrefix("/UsersX/a") == null);
 }
 
-test "guest volumes keep the root, homes and volumes only" {
+test "guest volumes keep the root, homes and volumes only, not the shader cache" {
     const text =
         "1 0 0:1 / / rw - zfs zpool/root rw\n" ++
         "2933 1 0:2 / /i/root rw - overlay overlay rw\n" ++
@@ -62,7 +62,8 @@ test "guest volumes keep the root, homes and volumes only" {
         "2945 2933 0:5 / /i/root/Users/ross rw - zfs zpool/home rw\n" ++
         "2946 2945 0:6 / /i/root/Users/ross/.gvfs rw - fuse gvfsd-fuse rw\n" ++
         "2950 2933 0:7 / /i/root/Volumes/My\\040Disk rw - ext4 /dev/loop0 rw\n" ++
-        "2951 2933 0:8 / /i/root/Volumes/Data rw - ext4 /dev/loop1 rw\n";
+        "2951 2933 0:8 / /i/root/Volumes/Data rw - ext4 /dev/loop1 rw\n" ++
+        "2952 2933 0:9 /cache/mtlcompilerd/0a1b /i/root/private/var/db/mtlcompilerd/e6d0 rw - zfs zpool/home rw\n";
     var out: [8]Entry = undefined;
     const volumes = guestVolumes(text, "/i/root", &out);
     try std.testing.expectEqual(@as(usize, 3), volumes.len);

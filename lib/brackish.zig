@@ -14,6 +14,7 @@ pub const Usb = @import("brackish/Usb.zig");
 pub const Limits = @import("brackish/Limits.zig");
 pub const Cgroup = @import("brackish/Cgroup.zig");
 pub const VolumeSpec = @import("brackish/VolumeSpec.zig");
+pub const shader_cache = @import("brackish/shader_cache.zig");
 pub const exec_argv0 = @import("brackish/startup.zig").exec_argv0;
 pub const restoreExecTrace = @import("brackish/ExecHandoff.zig").restore;
 pub const enableTimestampCounter = @import("brackish/commpage.zig").enableTimestampCounter;
@@ -27,6 +28,7 @@ test {
     _ = Limits;
     _ = Cgroup;
     _ = VolumeSpec;
+    _ = shader_cache;
     _ = @import("brackish/tests.zig");
     _ = @import("brackish/ArmSha256.zig");
     _ = @import("brackish/Account.zig");

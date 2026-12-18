@@ -18,6 +18,7 @@ const Instance = struct {
     audio: ?linux.fd_t,
     limits: brackish.Limits,
     cgroup: cgroup_module.Cgroup,
+    shader_cache: ?linux.fd_t,
 
     fn deinit(self: *Instance) void {
         releaseUsb(self.jobs);
@@ -28,6 +29,7 @@ const Instance = struct {
             if (self.cgroup.failure() == null) break;
         }
         _ = linux.close(self.jobs);
+        if (self.shader_cache) |fd| _ = linux.close(fd);
         if (self.audio) |fd| {
             _ = linux.close(fd);
             _ = linux.unlinkat(self.workspace.lock, brackish.AudioOutput.socket_name, 0);
@@ -152,6 +154,7 @@ const Server = struct {
         while (instances.next()) |instance| {
             try inherited.appendSlice(allocator, &.{ instance.workspace.lock, instance.jobs });
             if (instance.audio) |fd| try inherited.append(allocator, fd);
+            if (instance.shader_cache) |fd| try inherited.append(allocator, fd);
             if (instance.cgroup.dirFd() >= 0) try inherited.append(allocator, instance.cgroup.dirFd());
         }
         const console = try checkedFd(linux.openat(workspace.lock, "console.log", .{
@@ -186,9 +189,14 @@ const Server = struct {
             return self.cgroupFailure(cgroup);
         }
         if (cgroup.support == .ok) try inherited.append(allocator, cgroup.dirFd());
+        const shader_cache = openShaderCache(self.folder, owned_root, client, console);
+        errdefer if (shader_cache) |cache| {
+            _ = linux.close(cache.fd);
+        };
         const placement: guest.Placement = .{
             .cgroup_dir = if (cgroup.support == .ok) cgroup.dirFd() else null,
             .cpus = limits.cpus,
+            .shader_cache = shader_cache,
         };
         var child = try guest.Child.startClosing(init, workspace, &.{ owned_root, "/sbin/launchd" }, false, null, null, null, inherited.items, self.child_signal_mask, channel[1], console, placement);
         errdefer child.deinit();
@@ -206,7 +214,7 @@ const Server = struct {
             reportConsole(workspace.lock);
             return error.InstanceStartupFailed;
         }
-        self.instances.putAssumeCapacity(owned_name, .{ .arena = arena, .workspace = workspace, .child = child, .root = owned_root, .jobs = channel[0], .audio = audio, .limits = limits, .cgroup = cgroup });
+        self.instances.putAssumeCapacity(owned_name, .{ .arena = arena, .workspace = workspace, .child = child, .root = owned_root, .jobs = channel[0], .audio = audio, .limits = limits, .cgroup = cgroup, .shader_cache = if (shader_cache) |cache| cache.fd else null });
     }
 
     fn generatedName(self: *Server, buffer: *[64]u8) ![]const u8 {
@@ -619,6 +627,29 @@ fn saveVolume(directory: linux.fd_t, line: []const u8) !void {
     var entry: [saved_volumes_capacity]u8 = undefined;
     const text = std.fmt.bufPrint(&entry, "{s}\n", .{line}) catch return error.VolumeListFull;
     if (linux.write(fd, text.ptr, text.len) != text.len) return error.VolumeListUnavailable;
+}
+
+/// Opens the shared shader cache of the caller and the image. On a failure the console gets one line and the instance
+/// starts without it.
+fn openShaderCache(folder: linux.fd_t, root: [:0]const u8, client: linux.fd_t, console: linux.fd_t) ?brackish.shader_cache.Host {
+    var line: [128]u8 = undefined;
+    const root_daemon = linux.geteuid() == 0;
+    // A root daemon keeps a cache for each caller. A user daemon uses its own IDs.
+    const ids: [2]u32 = if (root_daemon) ids: {
+        const peer = peerCredentials(client) orelse {
+            writeConsole(console, "brackish: no shared shader cache: DaemonAccessDenied\n");
+            return null;
+        };
+        break :ids .{ peer.uid, peer.gid };
+    } else .{ linux.geteuid(), linux.getegid() };
+    return brackish.shader_cache.open(folder, root, ids[0], ids[1], root_daemon) catch |err| {
+        writeConsole(console, std.fmt.bufPrint(&line, "brackish: no shared shader cache: {s}\n", .{@errorName(err)}) catch return null);
+        return null;
+    };
+}
+
+fn writeConsole(console: linux.fd_t, text: []const u8) void {
+    _ = linux.write(console, text.ptr, text.len);
 }
 
 fn sendConsole(io: std.Io, folder: std.Io.Dir, client: linux.fd_t, name: []const u8, header: bool) !void {

@@ -18,7 +18,7 @@ pub fn handle(job: JobChannel.Request, root: linux.fd_t) void {
     JobChannel.reply(client, "K");
 }
 
-const Source = struct {
+pub const Source = struct {
     fd: linux.fd_t,
     directory: bool,
 };
@@ -34,11 +34,11 @@ fn mount(job: JobChannel.Request, root: linux.fd_t) !void {
 
     const source = try reopenSource(job.descriptors[0]);
     defer _ = linux.close(source.fd);
-    try bind(root, source.fd, source.directory, guest_path, read_only);
+    try bind(root, source.fd, source.directory, guest_path, read_only, 0);
 }
 
 /// Binds the source over the guest destination. The destination is made when it is missing.
-pub fn bind(root: linux.fd_t, source: linux.fd_t, directory: bool, guest_path: [:0]const u8, read_only: bool) !void {
+pub fn bind(root: linux.fd_t, source: linux.fd_t, directory: bool, guest_path: [:0]const u8, read_only: bool, extra_attributes: u64) !void {
     const point = try openMountPoint(root, guest_path, directory);
     var from_buffer: [32]u8 = undefined;
     const from = std.fmt.bufPrintSentinel(&from_buffer, "/proc/self/fd/{d}", .{source}, 0) catch unreachable;
@@ -61,7 +61,7 @@ pub fn bind(root: linux.fd_t, source: linux.fd_t, directory: bool, guest_path: [
     defer _ = linux.close(mounted);
     // mount_setattr only adds flags, so the locked flags of the source stay, and AT_RECURSIVE covers the submounts.
     const nosuid_nodev = 0x2 | 0x4;
-    var attributes: MountAttributes = .{ .set = nosuid_nodev | @as(u64, if (read_only) 0x1 else 0) };
+    var attributes: MountAttributes = .{ .set = nosuid_nodev | extra_attributes | @as(u64, if (read_only) 0x1 else 0) };
     const result = linux.syscall5(.mount_setattr, @as(u32, @bitCast(mounted)), @intFromPtr(""), linux.AT.EMPTY_PATH | linux.AT.RECURSIVE, @intFromPtr(&attributes), @sizeOf(MountAttributes));
     if (linux.errno(result) != .SUCCESS) {
         var to_buffer: [32]u8 = undefined;
@@ -80,7 +80,7 @@ const MountAttributes = extern struct {
 };
 
 /// Opens the source again by its path in this namespace. A bind from the passed descriptor fails across namespaces.
-fn reopenSource(passed: linux.fd_t) !Source {
+pub fn reopenSource(passed: linux.fd_t) !Source {
     var link_buffer: [32]u8 = undefined;
     const link = std.fmt.bufPrintSentinel(&link_buffer, "/proc/self/fd/{d}", .{passed}, 0) catch unreachable;
     var path: [linux.PATH_MAX:0]u8 = undefined;
@@ -205,7 +205,7 @@ pub const Nullfs = struct {
         var guest_path: [parent.len + name_limit:0]u8 = undefined;
         @memcpy(guest_path[0..point.len], point);
         guest_path[point.len] = 0;
-        try bind(root, source, true, guest_path[0..point.len :0], true);
+        try bind(root, source, true, guest_path[0..point.len :0], true, 0);
         @memcpy(self.entries[free].bytes[0..point.len], point);
         self.entries[free].len = point.len;
     }
