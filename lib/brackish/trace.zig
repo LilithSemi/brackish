@@ -105,6 +105,7 @@ const removeBootstrapServices = trace_mach.removeBootstrapServices;
 const WorkingDirectory = trace_paths.WorkingDirectory;
 const readGuestPath = trace_paths.readGuestPath;
 const DesktopJob = trace_processes.DesktopJob;
+const FatalSignals = trace_processes.FatalSignals;
 const GuestSandbox = trace_processes.GuestSandbox;
 const GuestService = trace_processes.GuestService;
 const GuestSignal = trace_processes.GuestSignal;
@@ -116,6 +117,7 @@ const completeSpawn = trace_processes.completeSpawn;
 const darwinWaitSignal = trace_processes.darwinWaitSignal;
 const darwinWaitStatus = trace_processes.darwinWaitStatus;
 const dispatchJob = trace_processes.dispatchJob;
+const dropFatalSignals = trace_processes.dropFatalSignals;
 const guestProcessList = trace_processes.guestProcessList;
 const hostSignal = trace_processes.hostSignal;
 const instructionPointer = trace_processes.instructionPointer;
@@ -1750,7 +1752,7 @@ pub const SyscallContext = struct {
     framebuffer_session: ?Framebuffer.Session,
     keychain_host: ?SecretService.Host,
     keychain_job: *KeychainJob,
-    fatal_child_signals: *std.AutoHashMapUnmanaged(linux.pid_t, u8),
+    fatal_child_signals: *FatalSignals,
 };
 
 /// The decoded values of one syscall entry stop.
@@ -1881,7 +1883,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     var named_semaphores: NamedSemaphores = .{};
     var nullfs_mounts: volume_mount.Nullfs = .{};
     var signal_frames: std.AutoHashMapUnmanaged(linux.pid_t, std.ArrayList(GuestSignalFrame)) = .empty;
-    var fatal_child_signals: std.AutoHashMapUnmanaged(linux.pid_t, u8) = .empty;
+    var fatal_child_signals: FatalSignals = .empty;
     var unix_bindings: std.ArrayList(UnixBinding) = .empty;
     var x11_sockets: X11.Sockets = .{};
     defer x11_sockets.deinit();
@@ -2232,8 +2234,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             if (!exiting_thread) deliverPortNotifications(&processes, mach_wake_words);
             if (job_client) |fd| {
                 defer _ = linux.close(fd);
-                const code: u8 = if (fatal_child_signals.get(stopped_pid)) |fatal|
-                    128 + (fatal & 0x7f)
+                const code: u8 = if (fatal_child_signals.fetchRemove(stopped_pid)) |fatal|
+                    128 + (fatal.value.signal & 0x7f)
                 else if (signal == 0)
                     @truncate(status >> 8)
                 else
@@ -2243,7 +2245,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             if (stopped_pid == main_pid) {
                 child_alive = false;
                 if (powering_off) return .{ .exited = 0 };
-                if (fatal_child_signals.get(main_pid)) |fatal| return .{ .signaled = fatal };
+                if (fatal_child_signals.get(main_pid)) |fatal| return .{ .signaled = fatal.signal };
                 return if (signal == 0) .{ .exited = @truncate(status >> 8) } else .{ .signaled = signal & 0x7f };
             }
             continue;
@@ -2275,7 +2277,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             var exit_message: usize = 0;
             request(ptrace.GETEVENTMSG, stopped_pid, 0, @intFromPtr(&exit_message)) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
             const exit_status = if (fatal_child_signals.get(stopped_pid)) |fatal|
-                @as(u32, darwinWaitSignal(fatal))
+                @as(u32, darwinWaitSignal(fatal.signal))
             else
                 darwinWaitStatus(@truncate(exit_message));
             // A main pthread can exit independently of the process. Linux
@@ -2444,6 +2446,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             child_state.guest_init = false;
             child_state.namespace_pid = if (task_state.namespace_pid != null) guest_process.nestedPid(child) else null;
             _ = fatal_child_signals.remove(child);
+            // A new process can reuse the guest PID of a child that no wait collected.
+            if (child_state.namespace_pid) |guest| dropFatalSignals(&fatal_child_signals, guest);
             const stopped_early = processes.contains(child);
             if (stopped_early) {
                 try startForkChild(child, &child_state);
@@ -2838,7 +2842,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             // loop. Reaping only the leader can block behind stopped siblings.
             const group = state.thread_group orelse stopped_pid;
             const fatal = try fatal_child_signals.getOrPut(allocator, group);
-            if (!fatal.found_existing) fatal.value_ptr.* = stop_signal;
+            if (!fatal.found_existing) fatal.value_ptr.* = .{ .signal = stop_signal, .guest_pid = task_state.namespace_pid orelse group };
             _ = linux.kill(group, .KILL);
             continue;
         }

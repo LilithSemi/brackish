@@ -51,6 +51,7 @@ const GuestSignal = trace_processes.GuestSignal;
 const SpawnPlan = trace_processes.SpawnPlan;
 const darwinSignalMask = trace_processes.darwinSignalMask;
 const darwinWaitSignal = trace_processes.darwinWaitSignal;
+const fatalWaitKey = trace_processes.fatalWaitKey;
 const finishResourceUsage = trace_processes.finishResourceUsage;
 const finishWaitStatus = trace_processes.finishWaitStatus;
 const spawnResult = trace_processes.spawnResult;
@@ -728,8 +729,8 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             result = if (writeGuest(stopped_pid, message, bytes)) 0 else mach.invalid_data;
         }
         if (state.return_wait_status and result > 0) {
-            const fatal = fatal_child_signals.fetchRemove(@intCast(result));
-            if (args[1] != 0 and !finishWaitStatus(stopped_pid, args[1], if (fatal) |entry| entry.value else null))
+            const fatal = if (fatalWaitKey(fatal_child_signals, @intCast(result))) |child| fatal_child_signals.fetchRemove(child) else null;
+            if (args[1] != 0 and !finishWaitStatus(stopped_pid, args[1], if (fatal) |entry| entry.value.signal else null))
                 result = syscallError(.FAULT);
         }
         if (state.return_waitid_info and result == 0) {
@@ -738,16 +739,17 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
             const child = host.fields.common.first.piduid;
             if (child.pid != 0) {
                 const exited = host.code >= @backingInt(linux.CLD.EXITED) and host.code <= @backingInt(linux.CLD.DUMPED);
-                const fatal = if (exited) fatal_child_signals.get(child.pid) else null;
+                const fatal_key = if (exited) fatalWaitKey(fatal_child_signals, child.pid) else null;
+                const fatal = if (fatal_key) |key| fatal_child_signals.get(key).?.signal else null;
                 const child_status = host.fields.common.second.sigchld.status;
                 const child_info: DarwinFaultInfo = .{
                     .signo = @backingInt(GuestSignal.child),
                     .code = if (fatal != null) @backingInt(linux.CLD.KILLED) else host.code,
                     .pid = child.pid,
                     .uid = child.uid,
-                    .status = if (fatal) |sig| sig else if (host.code == @backingInt(linux.CLD.EXITED)) child_status else darwinWaitSignal(@truncate(@as(u32, @bitCast(child_status)))),
+                    .status = if (fatal) |sig| darwinWaitSignal(sig) else if (host.code == @backingInt(linux.CLD.EXITED)) child_status else darwinWaitSignal(@truncate(@as(u32, @bitCast(child_status)))),
                 };
-                if (exited and args[3] & 0x20 == 0 and args[2] != 0) _ = fatal_child_signals.remove(child.pid);
+                if (fatal_key != null and args[3] & 0x20 == 0 and args[2] != 0) _ = fatal_child_signals.remove(fatal_key.?);
                 if (!writeGuest(stopped_pid, args[2], std.mem.asBytes(&child_info))) result = syscallError(.FAULT);
             }
         }

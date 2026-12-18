@@ -315,6 +315,53 @@ pub fn darwinWaitStatus(status: u32) u32 {
     return (status & ~@as(u32, 0x7f)) | darwinWaitSignal(@truncate(status & 0x7f));
 }
 
+/// The guest signal that ended a process. Linux reports SIGKILL for it.
+pub const FatalSignal = struct {
+    signal: u8,
+    /// The PID that a guest wait returns. In the guest PID namespace it is not the host PID.
+    guest_pid: linux.pid_t,
+};
+
+/// Fatal guest signals by host PID.
+pub const FatalSignals = std.AutoHashMapUnmanaged(linux.pid_t, FatalSignal);
+
+/// Find the host PID of a child by the PID that a guest wait returned.
+pub fn fatalWaitKey(signals: *const FatalSignals, waited: linux.pid_t) ?linux.pid_t {
+    var entries = signals.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.guest_pid == waited) return entry.key_ptr.*;
+    }
+    return null;
+}
+
+/// Remove every fatal signal that a guest wait for this PID would find.
+pub fn dropFatalSignals(signals: *FatalSignals, guest_pid: linux.pid_t) void {
+    while (fatalWaitKey(signals, guest_pid)) |key| _ = signals.remove(key);
+}
+
+test "a reused guest PID drops every stale fatal signal" {
+    const allocator = std.testing.allocator;
+    var signals: FatalSignals = .empty;
+    defer signals.deinit(allocator);
+    try signals.put(allocator, 1431995, .{ .signal = @backingInt(linux.SIG.TRAP), .guest_pid = 173 });
+    try signals.put(allocator, 1432400, .{ .signal = @backingInt(linux.SIG.SEGV), .guest_pid = 173 });
+    try signals.put(allocator, 1432401, .{ .signal = @backingInt(linux.SIG.BUS), .guest_pid = 174 });
+    dropFatalSignals(&signals, 173);
+    try std.testing.expectEqual(@as(?linux.pid_t, null), fatalWaitKey(&signals, 173));
+    try std.testing.expectEqual(@as(?linux.pid_t, 1432401), fatalWaitKey(&signals, 174));
+}
+
+test "a wait in the guest PID namespace finds the fatal signal of its child" {
+    const allocator = std.testing.allocator;
+    var signals: FatalSignals = .empty;
+    defer signals.deinit(allocator);
+    try signals.put(allocator, 1431995, .{ .signal = @backingInt(linux.SIG.TRAP), .guest_pid = 173 });
+    try signals.put(allocator, 1432001, .{ .signal = @backingInt(linux.SIG.SEGV), .guest_pid = 1432001 });
+    try std.testing.expectEqual(@as(?linux.pid_t, 1431995), fatalWaitKey(&signals, 173));
+    try std.testing.expectEqual(@as(?linux.pid_t, 1432001), fatalWaitKey(&signals, 1432001));
+    try std.testing.expectEqual(@as(?linux.pid_t, null), fatalWaitKey(&signals, 1431995));
+}
+
 test "wait status preserves exits and translates Linux signal encodings" {
     const bus: u32 = @backingInt(linux.SIG.BUS);
     const stop: u32 = @backingInt(linux.SIG.STOP);
