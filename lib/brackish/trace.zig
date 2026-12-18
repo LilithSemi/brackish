@@ -1117,10 +1117,11 @@ const TraceStopNotification = struct {
         _ = linux.sigprocmask(linux.SIG.SETMASK, &self.previous, null);
     }
 
-    fn waitForStop(self: TraceStopNotification, interval: *linux.timespec, jobs: ?linux.fd_t, queue: *StopQueue) bool {
+    fn waitForStop(self: TraceStopNotification, interval: *linux.timespec, jobs: ?linux.fd_t, trace_wake: linux.fd_t, queue: *StopQueue) bool {
         var fds = [_]linux.pollfd{
             .{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 },
             .{ .fd = jobs orelse -1, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = trace_wake, .events = linux.POLL.IN, .revents = 0 },
         };
         if (linux.errno(linux.ppoll(&fds, fds.len, interval, null)) != .SUCCESS) return false;
         // A hint can go to another thread of the process, so every sleep needs a full wait afterwards.
@@ -1129,6 +1130,7 @@ const TraceStopNotification = struct {
             queue.hints.wake();
             if (queue.hints.take(self.fd, SignalfdReader{})) |pid| queue.hint_pid = pid;
         }
+        if (fds[2].revents != 0) drainTraceWake(trace_wake);
         return fds[1].revents != 0;
     }
 };
@@ -1459,7 +1461,7 @@ test "a workqueue scan is due after a batch of stops and the interval" {
     try std.testing.expect(queue.scanDue());
 }
 
-fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, jobs: ?linux.fd_t, queue: *StopQueue, workers: *trace_events.WorkerRegistry, mach_server: *MachServer) !?linux.pid_t {
+fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratch_slots]u32, deadline: ?u64, notification: ?TraceStopNotification, jobs: ?linux.fd_t, queue: *StopQueue, workers: *trace_events.WorkerRegistry, mach_server: *MachServer, trace_wake: linux.fd_t) !?linux.pid_t {
     // __WALL includes ptrace stops. __WNOTHREAD keeps the wait local to
     // this host thread when the library is used concurrently.
     // While an event worker is parked at syscall exit, check its event sources
@@ -1508,16 +1510,28 @@ fn nextTraceEvent(status: *i32, processes: *TraceProcesses, mach_words: *[scratc
                 mach_server.unlock();
                 defer mach_server.lock();
                 if (notification) |stop| {
-                    if (stop.waitForStop(&interval, jobs, queue)) return null;
-                } else if (jobs) |fd| {
-                    var fds = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-                    if (linux.ppoll(&fds, fds.len, &interval, null) == 1) return null;
-                } else _ = linux.nanosleep(&interval, null);
+                    if (stop.waitForStop(&interval, jobs, trace_wake, queue)) return null;
+                } else {
+                    var fds = [_]linux.pollfd{
+                        .{ .fd = jobs orelse -1, .events = linux.POLL.IN, .revents = 0 },
+                        .{ .fd = trace_wake, .events = linux.POLL.IN, .revents = 0 },
+                    };
+                    if (linux.errno(linux.ppoll(&fds, fds.len, &interval, null)) == .SUCCESS) {
+                        if (fds[1].revents != 0) drainTraceWake(trace_wake);
+                        if (fds[0].revents != 0) return null;
+                    }
+                }
             },
             .INTR => continue,
             else => return error.WaitFailed,
         }
     }
+}
+
+/// Clear the wake count that the Mach server wrote. The next turn of the loop scans the workqueue sources.
+fn drainTraceWake(trace_wake: linux.fd_t) void {
+    var count: u64 = 0;
+    _ = linux.read(trace_wake, std.mem.asBytes(&count), @sizeOf(u64));
 }
 
 fn isForkStop(status: u32) bool {
@@ -2029,7 +2043,19 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     defer if (desktop_job) |desktop| desktop.deinit();
     var polled_at: u64 = 0;
     var powering_off = false;
-    var rpc: mach_rpc.Context = .{ .server = &mach_server, .processes = &processes, .mach_words = mach_wake_words, .wake = wake_mapping };
+    // The Mach server writes it after a send that a parked workqueue worker can take.
+    const trace_wake_result = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (linux.errno(trace_wake_result) != .SUCCESS) return error.TraceWakeUnavailable;
+    const trace_wake: linux.fd_t = @intCast(trace_wake_result);
+    defer _ = linux.close(trace_wake);
+    var rpc: mach_rpc.Context = .{
+        .server = &mach_server,
+        .processes = &processes,
+        .mach_words = mach_wake_words,
+        .wake = wake_mapping,
+        .keychain_bootstrap = if (keychain_host != null) &bootstrap else null,
+        .trace_wake = trace_wake,
+    };
     const rpc_thread = try std.Thread.spawn(.{}, mach_rpc.run, .{&rpc});
     defer {
         mach_rpc.stop(&rpc);
@@ -2099,7 +2125,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             @min(reap_deadline orelse std.math.maxInt(u64), monotonicTicks() +| 20 * std.time.ns_per_ms)
         else
             reap_deadline;
-        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stop_queue, &workers, &mach_server)) orelse continue;
+        const stopped_pid = ready orelse (try nextTraceEvent(&raw_status, &processes, mach_wake_words, trace_deadline, notification, active_job_channel, &stop_queue, &workers, &mach_server, trace_wake)) orelse continue;
         const status: u32 = @bitCast(raw_status);
         const state = processes.getPtr(stopped_pid) orelse {
             // The automatically attached child can report its initial stop

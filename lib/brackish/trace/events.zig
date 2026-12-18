@@ -5,6 +5,7 @@ const linux = std.os.linux;
 const commpage = @import("../commpage.zig");
 const ptrace = linux.PTRACE;
 const mach = @import("../mach.zig");
+const TaskSpace = @import("../mach_server/TaskSpace.zig");
 const guest_process = @import("../process.zig");
 const trace = @import("../trace.zig");
 const trace_guest_memory = @import("guest_memory.zig");
@@ -202,6 +203,17 @@ pub const Workqueue = struct {
         };
         for (self.workloops.items) |slot| if (slot) |entry| {
             if (entry.enabled) return true;
+        };
+        return false;
+    }
+
+    /// True when an enabled Mach source of a workqueue worker waits for messages on `name`.
+    pub fn watchesPort(self: *const Workqueue, space: *const TaskSpace, name: u32) bool {
+        for (self.mach_events.items) |slot| if (slot) |entry| {
+            if (entry.enabled and space.portMatches(@truncate(entry.event.ident), name)) return true;
+        };
+        for (self.workloops.items) |slot| if (slot) |entry| {
+            if (entry.enabled and entry.event.filter == EventSource.mach_filter and space.portMatches(@truncate(entry.event.ident), name)) return true;
         };
         return false;
     }

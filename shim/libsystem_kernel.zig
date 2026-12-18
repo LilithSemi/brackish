@@ -7,7 +7,7 @@ const darwin_signal = @import("darwin_signal");
 const darwin_stat = @import("darwin_stat");
 const linux = @import("std").os.linux;
 
-export const brackish_shim_version: u32 = 7;
+export const brackish_shim_version: u32 = 8;
 
 const commpage_end: usize = 0x0000000fffffc000;
 const int_max: usize = 0x7fffffff;
@@ -337,7 +337,6 @@ const ClockTimeReply = extern struct {
     time: MachTimespec,
 };
 
-extern fn mach_msg(message: *anyopaque, option: c_int, send_size: u32, receive_size: u32, receive_name: u32, timeout: u32, notify: u32) c_int;
 extern fn mach_msg_destroy(header: *anyopaque) void;
 extern fn mig_get_reply_port() u32;
 extern fn mig_put_reply_port(port: u32) void;
@@ -362,7 +361,7 @@ fn clockTimeMessage(clock: u32, out: *MachTimespec) c_int {
     var message: Message align(8) = undefined;
     const port = mig_get_reply_port();
     message.request = .{ .bits = 19 | (21 << 8), .size = @sizeOf(ClockTimeRequest), .remote = clock, .local = port, .voucher = 0, .id = 1000 };
-    const status = mach_msg(&message, mach_send_msg | mach_rcv_msg, @sizeOf(ClockTimeRequest), @sizeOf(Message), port, 0, 0);
+    const status = mach_msg(@ptrCast(&message), mach_send_msg | mach_rcv_msg, @sizeOf(ClockTimeRequest), @sizeOf(Message), port, 0, 0);
     if (status != 0) {
         for (send_invalid_errors) |invalid| {
             if (status == invalid) {
@@ -451,15 +450,19 @@ const futex_wait_shared: usize = 0;
 const futex_wake_shared: usize = 1;
 
 /// Post a Mach call to the server and wait for its reply. Null means use the trap.
-fn serverCall(number: u32, args: [6]usize) ?i64 {
+/// `last` holds the arguments after the sixth.
+fn serverCall(call: area_layout.Call, number: u32, args: [6]usize, last: [2]usize) ?i64 {
     const area = ownArea() orelse return null;
-    // A signal handler that runs during a call uses the trap.
+    // A signal handler that runs during a call uses the trap. A handler that leaves with
+    // siglongjmp keeps busy set, and the thread then uses the trap for all calls.
     if (area.busy != 0) return null;
     area.busy = 1;
     defer area.busy = 0;
-    area.call = .port_trap;
+    area.call = call;
     area.number = number;
     for (args, 0..) |value, index| area.args[index] = value;
+    const data: *volatile [2]u64 = @ptrCast(@alignCast(&area.data));
+    for (last, 0..) |value, index| data[index] = value;
     const sequence = area.request +% 1;
     @atomicStore(u32, @volatileCast(&area.request), sequence, .release);
     const bit = @as(u64, 1) << @intCast(area.id % 64);
@@ -496,7 +499,7 @@ fn portMessage(routine: u32, task: u32, words: []const u32, out: ?*u32) c_int {
     message[5] = port_subsystem + routine;
     message[7] = 1;
     for (words, 0..) |value, index| message[8 + index] = value;
-    const status = mach_msg(&message, mach_send_msg | mach_rcv_msg, request_size, @sizeOf(@TypeOf(message)), port, 0, 0);
+    const status = mach_msg(@ptrCast(&message), mach_send_msg | mach_rcv_msg, request_size, @sizeOf(@TypeOf(message)), port, 0, 0);
     if (status != 0) {
         for (send_invalid_errors) |invalid| {
             if (status == invalid) {
@@ -524,49 +527,49 @@ fn portMessage(routine: u32, task: u32, words: []const u32, out: ?*u32) c_int {
 }
 
 export fn mach_port_allocate(task: u32, right: u32, name: *u32) c_int {
-    if (serverCall(16, .{ task, right, @intFromPtr(name), 0, 0, 0 })) |result| return @truncate(result);
+    if (serverCall(.port_trap, 16, .{ task, right, @intFromPtr(name), 0, 0, 0 }, @splat(0))) |result| return @truncate(result);
     const result = trapResult(machTrap4(16, task, right, @intFromPtr(name), 0));
     if (result == send_invalid_dest) return portMessage(4, task, &.{right}, name);
     return result;
 }
 
 export fn mach_port_deallocate(task: u32, name: u32) c_int {
-    if (serverCall(18, .{ task, name, 0, 0, 0, 0 })) |result| return @truncate(result);
+    if (serverCall(.port_trap, 18, .{ task, name, 0, 0, 0, 0 }, @splat(0))) |result| return @truncate(result);
     const result = trapResult(machTrap4(18, task, name, 0, 0));
     if (result == send_invalid_dest) return portMessage(6, task, &.{name}, null);
     return result;
 }
 
 export fn mach_port_mod_refs(task: u32, name: u32, right: u32, delta: c_int) c_int {
-    if (serverCall(19, .{ task, name, right, @as(u32, @bitCast(delta)), 0, 0 })) |result| return @truncate(result);
+    if (serverCall(.port_trap, 19, .{ task, name, right, @as(u32, @bitCast(delta)), 0, 0 }, @splat(0))) |result| return @truncate(result);
     const result = trapResult(machTrap4(19, task, name, right, @bitCast(@as(isize, delta))));
     if (result == send_invalid_dest) return portMessage(8, task, &.{ name, right, @bitCast(delta) }, null);
     return result;
 }
 
 export fn mach_port_move_member(task: u32, member: u32, after: u32) c_int {
-    if (serverCall(20, .{ task, member, after, 0, 0, 0 })) |result| return @truncate(result);
+    if (serverCall(.port_trap, 20, .{ task, member, after, 0, 0, 0 }, @splat(0))) |result| return @truncate(result);
     const result = trapResult(machTrap4(20, task, member, after, 0));
     if (result == send_invalid_dest) return portMessage(12, task, &.{ member, after }, null);
     return result;
 }
 
 export fn mach_port_insert_member(task: u32, name: u32, set: u32) c_int {
-    if (serverCall(22, .{ task, name, set, 0, 0, 0 })) |result| return @truncate(result);
+    if (serverCall(.port_trap, 22, .{ task, name, set, 0, 0, 0 }, @splat(0))) |result| return @truncate(result);
     const result = trapResult(machTrap4(22, task, name, set, 0));
     if (result == send_invalid_dest) return portMessage(26, task, &.{ name, set }, null);
     return result;
 }
 
 export fn mach_port_extract_member(task: u32, name: u32, set: u32) c_int {
-    if (serverCall(23, .{ task, name, set, 0, 0, 0 })) |result| return @truncate(result);
+    if (serverCall(.port_trap, 23, .{ task, name, set, 0, 0, 0 }, @splat(0))) |result| return @truncate(result);
     const result = trapResult(machTrap4(23, task, name, set, 0));
     if (result == send_invalid_dest) return portMessage(27, task, &.{ name, set }, null);
     return result;
 }
 
 export fn mach_port_construct(task: u32, options: *const [6]u32, context: u64, name: *u32) c_int {
-    if (serverCall(24, .{ task, @intFromPtr(options), context, @intFromPtr(name), 0, 0 })) |result| return @truncate(result);
+    if (serverCall(.port_trap, 24, .{ task, @intFromPtr(options), context, @intFromPtr(name), 0, 0 }, @splat(0))) |result| return @truncate(result);
     const result = trapResult(machTrap4(24, task, @intFromPtr(options), context, @intFromPtr(name)));
     if (result == send_invalid_dest) {
         const body: [8]u32 = options.* ++ .{ @as(u32, @truncate(context)), @as(u32, @truncate(context >> 32)) };
@@ -576,8 +579,141 @@ export fn mach_port_construct(task: u32, options: *const [6]u32, context: u64, n
 }
 
 export fn mach_port_destruct(task: u32, name: u32, delta: c_int, guard: u64) c_int {
-    if (serverCall(25, .{ task, name, @as(u32, @bitCast(delta)), guard, 0, 0 })) |result| return @truncate(result);
+    if (serverCall(.port_trap, 25, .{ task, name, @as(u32, @bitCast(delta)), guard, 0, 0 }, @splat(0))) |result| return @truncate(result);
     const result = trapResult(machTrap4(25, task, name, @bitCast(@as(isize, delta)), guard));
     if (result == send_invalid_dest) return portMessage(32, task, &.{ name, @bitCast(delta), @as(u32, @truncate(guard)), @as(u32, @truncate(guard >> 32)) }, null);
     return result;
+}
+
+const MessageHeader = extern struct {
+    bits: u32,
+    size: u32,
+    remote: u32,
+    local: u32,
+    voucher: u32,
+    id: i32,
+};
+
+const MessageVector = extern struct {
+    data: u64,
+    receive_address: u64,
+    send_size: u32,
+    receive_size: u32,
+};
+
+const message_send: u64 = 0x1;
+const message_receive: u64 = 0x2;
+const message_send_interrupt: u64 = 0x40;
+const message_receive_interrupt: u64 = 0x400;
+const message_receive_sync_wait: u64 = 0x4000;
+const message_vector: u64 = 0x100000000;
+const message_send_any: u64 = 0x800000000;
+const message_send_interrupted: c_int = 0x10000007;
+const message_receive_interrupted: c_int = 0x10004005;
+const mach_msg2_trap: usize = 47;
+
+/// mach_msg2_trap. The tracer can change any argument register, so all of them are outputs.
+fn machMessage2Trap(args: [8]usize) c_int {
+    var x1: usize = undefined;
+    var x2: usize = undefined;
+    var x3: usize = undefined;
+    var x4: usize = undefined;
+    var x5: usize = undefined;
+    var x6: usize = undefined;
+    var x7: usize = undefined;
+    var x16: usize = undefined;
+    const result = asm volatile ("svc #0x80"
+        : [ret] "={x0}" (-> usize),
+          [x1] "={x1}" (x1),
+          [x2] "={x2}" (x2),
+          [x3] "={x3}" (x3),
+          [x4] "={x4}" (x4),
+          [x5] "={x5}" (x5),
+          [x6] "={x6}" (x6),
+          [x7] "={x7}" (x7),
+          [x16] "={x16}" (x16),
+        : [number] "{x16}" (0 -% mach_msg2_trap),
+          [a0] "{x0}" (args[0]),
+          [a1] "{x1}" (args[1]),
+          [a2] "{x2}" (args[2]),
+          [a3] "{x3}" (args[3]),
+          [a4] "{x4}" (args[4]),
+          [a5] "{x5}" (args[5]),
+          [a6] "{x6}" (args[6]),
+          [a7] "{x7}" (args[7]),
+        : .{ .memory = true, .nzcv = true, .x8 = true });
+    return trapResult(result);
+}
+
+fn optionsAfterInterruption(option64: u64) u64 {
+    var options = option64;
+    if (options & message_send != 0 and options & message_receive != 0) options &= ~message_receive_sync_wait;
+    return options & ~(message_send_interrupt | message_receive_interrupt | message_send);
+}
+
+/// The body of mach_msg2_internal in libsyscall, with a server call before the first trap.
+fn machMessage2(data: usize, option64: u64, bits_and_send_size: u64, remote_and_local: u64, voucher_and_id: u64, descriptors_and_receive_name: u64, receive_size_and_priority: u64, timeout: u64) c_int {
+    const args: [8]usize = .{ data, option64 & ~(message_send_interrupt | message_receive_interrupt), bits_and_send_size, remote_and_local, voucher_and_id, descriptors_and_receive_name, receive_size_and_priority, timeout };
+    // The server answers only sends without a receive.
+    const served = if (option64 & (message_send | message_receive | message_vector) == message_send)
+        serverCall(.mach_msg, mach_msg2_trap, args[0..6].*, args[6..8].*)
+    else
+        null;
+    var result: c_int = if (served) |value| @truncate(value) else machMessage2Trap(args);
+    if (result == 0) return 0;
+    if (option64 & message_send_interrupt == 0) {
+        while (result == message_send_interrupted) result = machMessage2Trap(args);
+    }
+    if (option64 & message_receive_interrupt == 0) {
+        var retry = args;
+        retry[1] = optionsAfterInterruption(option64);
+        retry[2] = bits_and_send_size & 0xffffffff;
+        while (result == message_receive_interrupted) result = machMessage2Trap(retry);
+    }
+    return result;
+}
+
+export fn mach_msg2_internal(data: ?*anyopaque, option64: u64, bits_and_send_size: u64, remote_and_local: u64, voucher_and_id: u64, descriptors_and_receive_name: u64, receive_size_and_priority: u64, timeout: u64) c_int {
+    return machMessage2(@intFromPtr(data), option64, bits_and_send_size, remote_and_local, voucher_and_id, descriptors_and_receive_name, receive_size_and_priority, timeout);
+}
+
+fn pair(low: u32, high: u32) u64 {
+    return @as(u64, high) << 32 | low;
+}
+
+/// The inline mach_msg2 of the XNU message.h header.
+fn machMessage2Header(data: usize, option64: u64, header: MessageHeader, send_size: u32, receive_size: u32, receive_name: u32, timeout: u64, priority: u32) c_int {
+    const base: *const MessageHeader = if (option64 & message_vector != 0)
+        @ptrFromInt(@as(*const MessageVector, @ptrFromInt(data)).data)
+    else
+        @ptrFromInt(data);
+    const descriptors: u32 = if (option64 & message_send != 0 and base.bits & mach_msg_complex != 0)
+        @as(*const u32, @ptrFromInt(@intFromPtr(base) + @sizeOf(MessageHeader))).*
+    else
+        0;
+    return machMessage2(data, option64, pair(header.bits, send_size), pair(header.remote, header.local), pair(header.voucher, @bitCast(header.id)), pair(descriptors, receive_name), pair(receive_size, priority), timeout);
+}
+
+export fn mach_msg_overwrite(message: *MessageHeader, option: c_int, send_size: u32, receive_limit: u32, receive_name: u32, timeout: u32, notify: u32, receive_message: ?*MessageHeader, _: u32) c_int {
+    var option64: u64 = @bitCast(@as(i64, option));
+    var priority: u32 = 0;
+    var vectors: [2]MessageVector = undefined;
+    var aux: [128]u8 align(8) = undefined;
+    // A separate receive buffer needs the vector form.
+    if (option64 & message_receive != 0 and receive_message != null) {
+        option64 |= message_vector;
+        vectors[0] = .{ .data = @intFromPtr(message), .receive_address = @intFromPtr(receive_message), .send_size = send_size, .receive_size = receive_limit };
+        vectors[1] = .{ .data = @intFromPtr(&aux), .receive_address = 0, .send_size = 0, .receive_size = aux.len };
+    }
+    if (option64 & message_send != 0) priority = notify;
+    if (option64 & message_receive != 0 and option64 & message_send == 0 and option64 & message_receive_sync_wait != 0)
+        message.remote = notify;
+    option64 |= message_send_any;
+    if (option64 & message_vector != 0)
+        return machMessage2Header(@intFromPtr(&vectors), option64, message.*, 2, 2, receive_name, timeout, priority);
+    return machMessage2Header(@intFromPtr(message), option64, message.*, send_size, receive_limit, receive_name, timeout, priority);
+}
+
+export fn mach_msg(message: *MessageHeader, option: c_int, send_size: u32, receive_size: u32, receive_name: u32, timeout: u32, notify: u32) c_int {
+    return mach_msg_overwrite(message, option, send_size, receive_size, receive_name, timeout, notify, null, 0);
 }

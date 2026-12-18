@@ -9,6 +9,7 @@ const TraceMemory = @import("../TraceMemory.zig");
 const guest_memory = @import("guest_memory.zig");
 const mach = @import("../mach.zig");
 const mach_traps = @import("mach_traps.zig");
+const trace_mach = @import("mach.zig");
 const trace_paths = @import("paths.zig");
 const syscall_gate = @import("../syscall_gate.zig");
 
@@ -18,6 +19,10 @@ pub const Context = struct {
     mach_words: *[trace.scratch_slots]u32,
     wake: usize,
     area_base: usize = Area.base,
+    /// The bootstrap registry when the host keychain is on.
+    keychain_bootstrap: ?*const trace_mach.BootstrapRegistry = null,
+    /// An eventfd that ends the sleep of the trace loop, -1 for none.
+    trace_wake: linux.fd_t = -1,
     running: std.atomic.Value(bool) = .init(true),
 };
 
@@ -62,7 +67,7 @@ fn serve(ctx: *Context, id: usize) void {
     const head = std.mem.asBytes(&area)[0..Area.header_offset];
     if (!guest_memory.readGuest(tid, address, head)) return;
     if (area.request == area.reply) return;
-    const result = answer(ctx, tid, &area);
+    const result = answer(ctx, tid, address, &area);
     area.status = if (result != null) .answered else .use_trap;
     area.result = result orelse 0;
     const server_bytes = std.mem.asBytes(&area)[Area.server_offset..Area.header_offset];
@@ -75,20 +80,30 @@ fn serve(ctx: *Context, id: usize) void {
     _ = linux.futex_4arg(word, .{ .cmd = .WAKE, .private = false }, 1, null);
 }
 
-fn answer(ctx: *Context, tid: linux.pid_t, area: *const Area.Area) ?i64 {
-    if (area.call != .port_trap) return null;
+fn answer(ctx: *Context, tid: linux.pid_t, address: usize, area: *const Area.Area) ?i64 {
     const state = ctx.processes.getPtr(tid) orelse return null;
     const task_state = ctx.processes.getPtr(state.thread_group orelse tid) orelse return null;
     if (task_state.mach_space == null) return null;
+    const result = switch (area.call) {
+        .port_trap => portTrap(ctx, tid, state, task_state, area),
+        .mach_msg => message: {
+            var last: [2]u64 = undefined;
+            if (!guest_memory.readGuest(tid, address + Area.data_offset, std.mem.asBytes(&last))) return null;
+            break :message trace_mach.serveMachMessage(tid, state, task_state, area.args ++ last, ctx.processes, ctx.mach_words, ctx.keychain_bootstrap, ctx.trace_wake);
+        },
+        else => null,
+    };
+    if (task_state.mach_space.?.clock_slot_stale) {
+        task_state.mach_space.?.clock_slot_stale = false;
+        syscall_gate.publishClockPort(tid, 0);
+    }
+    return result;
+}
+
+fn portTrap(ctx: *Context, tid: linux.pid_t, state: *trace.TraceState, task_state: *trace.TraceState, area: *const Area.Area) ?isize {
     inline for (.{ 16, 18, 19, 20, 22, 23, 24, 25 }) |ordinal| {
-        if (area.number == ordinal) {
-            const result = mach_traps.ownTaskPortTrap(tid, state, task_state, trace.machNumber(ordinal), area.args, ctx.processes, ctx.mach_words);
-            if (task_state.mach_space.?.clock_slot_stale) {
-                task_state.mach_space.?.clock_slot_stale = false;
-                syscall_gate.publishClockPort(tid, 0);
-            }
-            return result;
-        }
+        if (area.number == ordinal)
+            return mach_traps.ownTaskPortTrap(tid, state, task_state, trace.machNumber(ordinal), area.args, ctx.processes, ctx.mach_words);
     }
     return null;
 }
@@ -120,6 +135,56 @@ test "the server answers an allocate call" {
     try std.testing.expectEqual(Area.Status.answered, area.status);
     try std.testing.expectEqual(@as(i64, 0), area.result);
     try std.testing.expect(name >= mach.local_port_base and name < mach.local_port_limit);
+}
+
+test "the server answers a send to an own port and leaves other sends to the trap" {
+    const memory = try TraceMemory.init(trace.scratch_slots);
+    defer memory.deinit();
+    var server = MachServer.init(std.heap.page_allocator);
+    defer server.deinit();
+    const pid = linux.gettid();
+    _ = try server.createTask(pid);
+    var processes: trace.TraceProcesses = .empty;
+    defer processes.deinit(std.heap.page_allocator);
+    try processes.put(std.heap.page_allocator, pid, .{
+        .working_directory = try trace_paths.WorkingDirectory.init("/"),
+        .mach_space = server.space(pid),
+    });
+    const name = trace_mach.allocateLocalPort(pid, null, .{ .refs = 1, .queue_limit = 1 }, processes.getPtr(pid).?).?;
+    const id = server.registerThread(pid).?;
+    var message: [32]u8 align(8) = @splat(0x5a);
+    var area: Area.Area align(4096) = .{};
+    area.call = .mach_msg;
+    area.number = 47;
+    // COPY_SEND, a 32 byte message, MACH_SEND_TIMEOUT with a timeout of 0.
+    area.args = .{ @intFromPtr(&message), 0x11, 19 | (32 << 32), name, @as(u64, 4141) << 32, 0 };
+    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(memory.layout.wake), .wake = memory.layout.wake, .area_base = @intFromPtr(&area) };
+    const port = server.space(pid).?.local_ports.getPtr(name).?;
+
+    area.request = 1;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.answered, area.status);
+    try std.testing.expectEqual(@as(i64, 0), area.result);
+    try std.testing.expectEqual(@as(usize, 1), port.message_count);
+
+    area.request = 2;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.answered, area.status);
+    try std.testing.expectEqual(@as(i64, 0x10000004), area.result);
+    try std.testing.expectEqual(@as(usize, 1), port.message_count);
+
+    // A full queue without a timeout waits, so the trap path must take it.
+    area.args[1] = 0x1;
+    area.request = 3;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.use_trap, area.status);
+
+    area.args[1] = 0x11;
+    area.args[2] |= mach.LocalMessage.complex_bit;
+    area.request = 4;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.use_trap, area.status);
+    try std.testing.expectEqual(@as(usize, 1), port.message_count);
 }
 
 test "stop ends the server thread" {
