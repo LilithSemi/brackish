@@ -22,8 +22,7 @@ pub const Call = struct {
         guest: []const u8,
         application: []const u8,
     ) !mach.LocalMessage {
-        const query = self.request.genericPassword() catch
-            return self.encodeReply(allocator, .{ .failure = -50 }); // errSecParam
+        const query = self.request.genericPassword() catch return self.unsupportedReply(allocator);
         const key: SecretService.Key = .{
             .guest = guest,
             .application = application,
@@ -74,6 +73,15 @@ pub const Call = struct {
         const sequence = std.mem.readInt(u64, payload[sequence_offset..][0..8], .little);
         if (sequence == 0) return error.InvalidMessage;
         return .{ .sequence = sequence, .request = try Request.parse(region.bytes) };
+    }
+
+    /// Answers a request that the host bridge cannot serve. The bridge keeps only
+    /// generic passwords, so a search or a delete of other items finds nothing.
+    pub fn unsupportedReply(self: Call, allocator: std.mem.Allocator) error{ OutOfMemory, ReplyTooLarge }!mach.LocalMessage {
+        return self.encodeReply(allocator, switch (self.request.operation) {
+            .copy_matching, .delete => item_not_found,
+            .add, .update => .{ .failure = -50 }, // errSecParam
+        });
     }
 
     pub fn encodeReply(self: Call, allocator: std.mem.Allocator, value: Reply) error{ OutOfMemory, ReplyTooLarge }!mach.LocalMessage {
@@ -139,4 +147,17 @@ test "Keychain reply carries the request sequence and one OOL payload" {
     try std.testing.expectEqual(data_offset, region.descriptor_offset);
     try std.testing.expectEqual(region.bytes.len, std.mem.readInt(u32, reply.payload[data_offset + 12 ..][0..4], .little));
     try std.testing.expectError(error.InvalidMessage, Call.decode(reply));
+}
+
+test "An unsupported search finds nothing and an unsupported add fails" {
+    const allocator = std.testing.allocator;
+    var call: Call = .{ .sequence = 7, .request = undefined };
+    for ([_]@TypeOf(call.request.operation){ .copy_matching, .delete, .add, .update }) |operation| {
+        call.request.operation = operation;
+        const reply = try call.unsupportedReply(allocator);
+        defer reply.deinit(allocator);
+        const expected = try call.encodeReply(allocator, if (operation == .copy_matching or operation == .delete) item_not_found else .{ .failure = -50 });
+        defer expected.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, expected.out_of_line.?[0].bytes, reply.out_of_line.?[0].bytes);
+    }
 }

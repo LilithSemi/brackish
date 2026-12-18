@@ -1786,27 +1786,33 @@ pub const KeychainJob = struct {
             else => log.print("Keychain: host request failed ({s})\n", .{@errorName(err)}),
         };
         const reply = result.message orelse return;
-        var delivered = false;
-        defer if (!delivered) reply.deinit(std.heap.page_allocator);
-        const task = processes.getPtr(self.recipient.task) orelse return;
-        if (task.task_generation != self.generation) return;
-        const space = task.mach_space orelse return;
-        const port = space.local_ports.getPtr(self.recipient.name) orelse return;
-        const identity = port.receiveIdentity(self.recipient);
-        if (port.kind != .receive or identity.task != self.identity.task or identity.name != self.identity.name or
-            port.message_count == mach.port_queue_limit_kernel) return;
-        const bytes = reply.out_of_line.?[0].bytes.len;
-        if (bytes > mach.port_out_of_line_capacity - port.out_of_line_bytes) return;
-        port.reserveMessage(std.heap.page_allocator) catch return;
-        port.messages[(port.message_head + port.message_count) % port.messages.len] = reply;
-        port.message_count += 1;
-        port.out_of_line_bytes += bytes;
-        delivered = true;
-        wakeMachReceivers(task, self.recipient.name, processes, words);
+        if (!queueKeychainMessage(processes, words, self.recipient, self.identity, self.generation, reply))
+            reply.deinit(std.heap.page_allocator);
     }
 };
 
-fn queueHostKeychainReply(pid: linux.pid_t, address: usize, sent_size: usize, id: u32, bits: u32, reply_identity: ?mach.Endpoint, reply_name: u32, task_pid: linux.pid_t, task: *TraceState, host: SecretService.Host, job: *KeychainJob, kernel_log: *sysctl.KernelMessages) ?isize {
+/// Puts a keychain reply on the reply port of the client. Returns false when the port is gone or full.
+fn queueKeychainMessage(processes: *TraceProcesses, words: *[scratch_slots]u32, recipient: mach.Endpoint, expected: mach.Endpoint, generation: u32, reply: mach.LocalMessage) bool {
+    const task = processes.getPtr(recipient.task) orelse return false;
+    if (task.task_generation != generation) return false;
+    const space = task.mach_space orelse return false;
+    const port = space.local_ports.getPtr(recipient.name) orelse return false;
+    const identity = port.receiveIdentity(recipient);
+    if (port.kind != .receive or identity.task != expected.task or identity.name != expected.name or
+        port.message_count == mach.port_queue_limit_kernel) return false;
+    const bytes = reply.out_of_line.?[0].bytes.len;
+    if (bytes > mach.port_out_of_line_capacity - port.out_of_line_bytes) return false;
+    port.reserveMessage(std.heap.page_allocator) catch return false;
+    port.messages[(port.message_head + port.message_count) % port.messages.len] = reply;
+    port.message_count += 1;
+    port.out_of_line_bytes += bytes;
+    wakeMachReceivers(task, recipient.name, processes, words);
+    return true;
+}
+
+/// Serves a message to the security service through the host bridge. With `bridge_only`
+/// the bridge is the only server, so it also answers requests it cannot serve.
+fn queueHostKeychainReply(pid: linux.pid_t, address: usize, sent_size: usize, id: u32, bits: u32, reply_identity: ?mach.Endpoint, reply_name: u32, task_pid: linux.pid_t, task: *TraceState, host: SecretService.Host, job: *KeychainJob, kernel_log: *sysctl.KernelMessages, bridge_only: bool, processes: *TraceProcesses, words: *[scratch_slots]u32) ?isize {
     const executable = task.executable_identity orelse return null;
     const target = reply_identity orelse return null;
     const port = task.mach_space.?.local_ports.getPtr(reply_name) orelse return null;
@@ -1828,18 +1834,28 @@ fn queueHostKeychainReply(pid: linux.pid_t, address: usize, sent_size: usize, id
         .reply_disposition = 0,
         .received_disposition = 17,
     }) catch return null;
-    _ = call.request.genericPassword() catch |err| {
+    const supported = if (call.request.genericPassword()) |_| true else |err| unsupported: {
         const persistent = ((call.request.query.find("r_PersistentRef") catch null) != null or
             (call.request.query.find("v_PersistentRef") catch null) != null);
         var names: [120]u8 = undefined;
         kernel_log.print("Keychain: pid {d} {s} not handled by host bridge ({s}{s}) query: {s}\n", .{
             task_pid, @tagName(call.request.operation), @errorName(err), if (persistent) ", persistent reference" else "", call.request.query.names(&names),
         });
-        return null;
+        break :unsupported false;
     };
+    if (!supported and !bridge_only) return null;
     if (task.guest_sandbox) |policy| {
         if (policy.named_mach.denies(secd_service, false, policy.mach_lookup_denied))
             return mach.invalid_destination;
+    }
+    // libxpc ignores a failed send and waits for the reply forever.
+    if (!supported) {
+        const reply = call.unsupportedReply(allocator) catch return mach.receive_vm_space;
+        if (!queueKeychainMessage(processes, words, .{ .task = task_pid, .name = reply_name }, target, task.task_generation, reply)) {
+            reply.deinit(allocator);
+            return 0x10000004; // MACH_SEND_TIMED_OUT
+        }
+        return 0;
     }
     if (job.future != null or port.message_count >= port.queue_limit) return 0x10000004; // MACH_SEND_TIMED_OUT
     job.recipient = .{ .task = task_pid, .name = reply_name };
@@ -2813,7 +2829,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
             const builtin_keychain = std.meta.eql(send.identity, host_keychain_endpoint);
             const registered_keychain = if (bootstrap.get(secd_service)) |service| std.meta.eql(send.identity, service) else false;
             if ((builtin_keychain or registered_keychain) and send.disposition() == 19 and message_id == 0) {
-                if (queueHostKeychainReply(pid, address, sent_size, 0, send.bits, send.reply_identity, send.reply_target, task_pid, task_state, host, keychain_job, kernel_log)) |result| {
+                if (queueHostKeychainReply(pid, address, sent_size, 0, send.bits, send.reply_identity, send.reply_target, task_pid, task_state, host, keychain_job, kernel_log, builtin_keychain, processes, wake_words)) |result| {
                     if (result != 0 or options & 3 == 1) return result;
                     return beginMachReceive(pid, regs, state, task_state, scratch_address, host_number, processes, wake_words, args, receive_size);
                 }
