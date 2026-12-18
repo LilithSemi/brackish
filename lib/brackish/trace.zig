@@ -734,6 +734,9 @@ comptime {
     std.debug.assert(@sizeOf(LinuxSemaphoreSet) == if (arm) 88 else 104);
 }
 
+/// A receive that waits in the shim on the reply word of its area.
+pub const ShimWait = struct { name: u32, area: u16 };
+
 pub const TraceState = struct {
     // Branch islands for patched instructions. Only the thread group leader uses it.
     islands: InstructionIslands.Table = .{},
@@ -836,6 +839,8 @@ pub const TraceState = struct {
     registered_ports: [3]RegisteredPort = @splat(.none),
     special_ports: [mach.special_port_slots]?mach.Endpoint = @splat(null),
     timer_wait: ?MachReceive = null,
+    /// A thread is a receiver of its task while `timer_wait` or `shim_wait` is set.
+    shim_wait: ?ShimWait = null,
     mach_send_wait: ?MachSendWait = null,
     mach_send_deadline: ?u64 = null,
     mach_receive_mapping: ?struct {
@@ -1773,7 +1778,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
     const wake_mapping = memory.layout.wake;
     const restorer = memory.layout.restorer;
     const wake_words: *[scratch_slots]u32 = @ptrFromInt(wake_mapping);
-    const mach_wake_words: *[scratch_slots]u32 = @ptrFromInt(wake_mapping + @sizeOf([scratch_slots]u32));
+    const mach_wake_words: *[scratch_slots]u32 = @ptrFromInt(TraceMemory.machWords(wake_mapping));
     const cond_wake_words: *[scratch_slots]u32 = @ptrFromInt(wake_mapping + 2 * @sizeOf([scratch_slots]u32));
     const workloop_wake_words: *[scratch_slots]u32 = @ptrFromInt(wake_mapping + 3 * @sizeOf([scratch_slots]u32));
     var descriptor_channel: [2]linux.fd_t = .{ -1, -1 };
@@ -2190,7 +2195,8 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
             deinitMachMemory(state, allocator);
             RegisteredPort.release(state.registered_ports);
             usb_host.releaseTask(stopped_pid);
-            if (state.timer_wait != null) {
+            if (state.timer_wait != null or state.shim_wait != null) {
+                state.shim_wait = null;
                 if (task_state.mach_space) |space| space.untrackReceiver(stopped_pid);
             }
             mach_server.removeTask(stopped_pid);
@@ -2422,6 +2428,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                 if (inherited.* == .memory) inherited.memory.name = 0;
             }
             child_state.timer_wait = null;
+            child_state.shim_wait = null;
             child_state.mach_mappings = .empty;
             errdefer MachMapping.deinit(&child_state.mach_mappings, allocator);
             for (task_state.mach_mappings.items) |mapping| {
@@ -2676,6 +2683,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         }
                         frame.applyMachineContext(stopped_pid);
                         frame.restore(stopped_pid) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
+                        if (frame.mach_area) |saved| mach_rpc.leaveSignalHandler(stopped_pid, state, task_state, saved);
                         state.event_batch = frame.event_batch;
                         resumeTracee(stopped_pid, state) catch |err| if (err == error.TraceeUnavailable) continue :trace_events else return err;
                         continue;
@@ -2756,6 +2764,7 @@ pub fn run(entry_point: usize, stack_pointer: usize, root_fd: linux.fd_t, sessio
                         },
                         else => return err,
                     };
+                    frame.mach_area = mach_rpc.enterSignalHandler(&mach_server, stopped_pid, state, task_state, mach_wake_words);
                     const saved = try signal_frames.getOrPut(allocator, stopped_pid);
                     if (!saved.found_existing) saved.value_ptr.* = .empty;
                     try saved.value_ptr.append(allocator, frame);

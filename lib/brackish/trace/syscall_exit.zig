@@ -419,7 +419,7 @@ pub fn finish(ctx: *const SyscallContext) !SyscallOutcome {
     }
     if (state.timer_wait) |receive| {
         state.timer_wait = null;
-        task_state.mach_space.?.untrackReceiver(stopped_pid);
+        if (state.shim_wait == null) task_state.mach_space.?.untrackReceiver(stopped_pid);
         if (result == 0 or result == syscallError(.AGAIN) or result == syscallError(.TIMEDOUT)) {
             result = receiveLocalMachMessage(stopped_pid, task_state, receive);
             if (result == mach.receive_invalid_name) result = mach.receive_port_died;

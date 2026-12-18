@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const JobChannel = @import("../JobChannel.zig");
 const MachServer = @import("../mach_server/MachServer.zig");
+const MachArea = @import("../mach_server/Area.zig");
 const ptrace = linux.PTRACE;
 const arm = builtin.cpu.arch == .aarch64;
 const darwin_signal = @import("../darwin_signal.zig");
@@ -594,11 +595,14 @@ pub const GuestSignalFrame = struct {
     event_batch: ?EventBatch = null,
     /// Guest address of the machine context a SA_SIGINFO handler may change.
     machine_address: usize = 0,
+    /// The request area of a thread that was in a Mach server call when the handler started.
+    mach_area: ?MachArea.Saved = null,
 
     pub fn capture(pid: linux.pid_t, signal: GuestSignal, action: GuestSignalAction, suspend_mask: ?linux.sigset_t) !GuestSignalFrame {
         var frame: GuestSignalFrame = undefined;
         frame.event_batch = null;
         frame.machine_address = 0;
+        frame.mach_area = null;
         try readRegisters(pid, &frame.regs);
         var iov: std.posix.iovec = .{ .base = &frame.floating_point, .len = frame.floating_point.len };
         try request(ptrace.GETREGSET, pid, floating_point_regset, @intFromPtr(&iov));

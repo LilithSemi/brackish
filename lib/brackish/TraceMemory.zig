@@ -7,6 +7,7 @@ const TraceMemory = @This();
 
 pub const max_slots = 512;
 const wake_word_groups = 6;
+const mach_group = 1;
 const reply_group = 4;
 const control_group = 5;
 
@@ -45,6 +46,16 @@ pub fn scratchSize() usize {
 
 fn wakeSize(slots: usize) usize {
     return std.mem.alignForward(usize, slots * wake_word_groups * @sizeOf(u32), std.heap.pageSize());
+}
+
+/// The wait words of Mach receives and sends.
+pub fn machWords(wake: usize) usize {
+    return wake + mach_group * max_slots * @sizeOf(u32);
+}
+
+/// The reply word of an area, found from the address of the Mach wait words.
+pub fn replyWordFromMachWords(mach_words: usize, id: usize) usize {
+    return replyWord(mach_words - machWords(0), id);
 }
 
 /// The word that the server changes after each reply to the thread with this id.

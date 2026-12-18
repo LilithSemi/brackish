@@ -6,8 +6,9 @@ const darwin_errno = @import("darwin_errno");
 const darwin_signal = @import("darwin_signal");
 const darwin_stat = @import("darwin_stat");
 const linux = @import("std").os.linux;
+const maxInt = @import("std").math.maxInt;
 
-export const brackish_shim_version: u32 = 9;
+export const brackish_shim_version: u32 = 10;
 
 const commpage_end: usize = 0x0000000fffffc000;
 const int_max: usize = 0x7fffffff;
@@ -32,6 +33,10 @@ fn linuxCall(number: usize, a: usize, b: usize, c: usize, d: usize) isize {
 }
 
 fn linuxCall5(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize) isize {
+    return linuxCall6(number, a, b, c, d, e, 0);
+}
+
+fn linuxCall6(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) isize {
     var second: usize = undefined;
     // The gate call changes x30. A function without other calls does not save it, so keep it in x17.
     return asm volatile ("mov x17, x30\n blr %[gate]\n mov x30, x17"
@@ -44,6 +49,7 @@ fn linuxCall5(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize) i
           [c] "{x2}" (c),
           [d] "{x3}" (d),
           [e] "{x4}" (e),
+          [f] "{x5}" (f),
         : .{ .x17 = true, .memory = true });
 }
 
@@ -448,21 +454,19 @@ fn ownArea() ?*volatile area_layout.Area {
 
 const futex_wait_shared: usize = 0;
 const futex_wake_shared: usize = 1;
+const futex_wait_bitset_shared: usize = 9;
 
-/// Post a Mach call to the server and wait for its reply. Null means use the trap.
-/// `last` holds the arguments after the sixth.
-fn serverCall(call: area_layout.Call, number: u32, args: [6]usize, last: [2]usize) ?i64 {
-    const area = ownArea() orelse return null;
-    // A signal handler that runs during a call uses the trap. A handler that leaves with
-    // siglongjmp keeps busy set, and the thread then uses the trap for all calls.
-    if (area.busy != 0) return null;
-    area.busy = 1;
-    defer area.busy = 0;
+const Reply = struct { status: area_layout.Status, result: i64 };
+
+/// Post a call in the own area and wait for the reply. The caller has set `busy`.
+/// A signal handler that starts during a call gets a free area from the tracer, and the tracer
+/// puts the area back when the handler returns.
+fn post(area: *volatile area_layout.Area, call: area_layout.Call, number: u32, args: [6]usize, data: [3]u64) Reply {
     area.call = call;
     area.number = number;
     for (args, 0..) |value, index| area.args[index] = value;
-    const data: *volatile [2]u64 = @ptrCast(@alignCast(&area.data));
-    for (last, 0..) |value, index| data[index] = value;
+    const words: *volatile [3]u64 = @ptrCast(@alignCast(&area.data));
+    for (data, 0..) |value, index| words[index] = value;
     const sequence = area.request +% 1;
     @atomicStore(u32, @volatileCast(&area.request), sequence, .release);
     const bit = @as(u64, 1) << @intCast(area.id % 64);
@@ -475,8 +479,72 @@ fn serverCall(call: area_layout.Call, number: u32, args: [6]usize, last: [2]usiz
         if (@atomicLoad(u32, @volatileCast(&area.reply), .acquire) == sequence) break;
         _ = linuxCall(98, area.reply_word, futex_wait_shared, seen, 0);
     }
-    if (area.status != .answered) return null;
-    return area.result;
+    return .{ .status = area.status, .result = area.result };
+}
+
+/// Post a Mach call to the server and wait for its reply. Null means use the trap.
+/// `last` holds the arguments after the sixth.
+fn serverCall(call: area_layout.Call, number: u32, args: [6]usize, last: [2]usize) ?i64 {
+    const area = ownArea() orelse return null;
+    // A call that finds the area busy uses the trap.
+    if (area.busy != 0) return null;
+    area.busy = 1;
+    defer area.busy = 0;
+    const reply = post(area, call, number, args, .{ last[0], last[1], 0 });
+    if (reply.status != .answered) return null;
+    return reply.result;
+}
+
+fn monotonicNow() u64 {
+    var now: linux.timespec = undefined;
+    if (linuxCall(113, @backingInt(linux.CLOCK.MONOTONIC), @intFromPtr(&now), 0, 0) != 0) return 0;
+    return @as(u64, @intCast(now.sec)) * 1_000_000_000 + @as(u64, @intCast(now.nsec));
+}
+
+/// A mach_msg2_trap receive through the server. When the server answers `wait`, the thread sleeps
+/// on its reply word until a waker changes it or the wake deadline passes, then posts again.
+/// Null means use the trap. Then the timeout in `args` is what is left of it.
+fn serverReceive(args: *[8]usize) ?i64 {
+    const area = ownArea() orelse return null;
+    if (area.busy != 0) return null;
+    area.busy = 1;
+    defer area.busy = 0;
+    area.abort = 0;
+    const reply_word: *u32 = @ptrFromInt(area.reply_word);
+    var deadline: u64 = 0;
+    while (true) {
+        const seen = @atomicLoad(u32, reply_word, .acquire);
+        const reply = post(area, .mach_msg, mach_msg2_trap, args[0..6].*, .{ args[6], args[7], deadline });
+        switch (reply.status) {
+            .answered => return reply.result,
+            .wait => {},
+            else => {
+                if (deadline != 0 and deadline != maxInt(u64) and args[1] & message_receive_timeout != 0) {
+                    const now = monotonicNow();
+                    const left = if (deadline > now) deadline - now else 0;
+                    args[7] = @min((left + 999_999) / 1_000_000, maxInt(u32));
+                }
+                return null;
+            },
+        }
+        const words: *volatile [4]u64 = @ptrCast(@alignCast(&area.data));
+        deadline = words[3];
+        if (area.abort == 0) {
+            var until: linux.timespec = undefined;
+            var timeout: usize = 0;
+            if (reply.result != maxInt(i64)) {
+                until = .{ .sec = @divTrunc(reply.result, 1_000_000_000), .nsec = @rem(reply.result, 1_000_000_000) };
+                timeout = @intFromPtr(&until);
+            }
+            _ = linuxCall6(98, area.reply_word, futex_wait_bitset_shared, seen +% 1, timeout, 0, maxInt(u32));
+            _ = @atomicLoad(u32, reply_word, .acquire);
+        }
+        if (area.abort != 0) {
+            area.abort = 0;
+            _ = post(area, .cancel_wait, 0, @splat(0), @splat(0));
+            return message_receive_interrupted;
+        }
+    }
 }
 
 const send_invalid_dest: c_int = 0x10000003;
@@ -605,6 +673,7 @@ const message_send: u64 = 0x1;
 const message_receive: u64 = 0x2;
 const message_send_interrupt: u64 = 0x40;
 const message_receive_interrupt: u64 = 0x400;
+const message_receive_timeout: u64 = 0x100;
 const message_receive_sync_wait: u64 = 0x4000;
 const message_vector: u64 = 0x100000000;
 const message_send_any: u64 = 0x800000000;
@@ -656,11 +725,15 @@ fn machMessage2(data: usize, option64: u64, bits_and_send_size: u64, remote_and_
     const args: [8]usize = .{ data, option64 & ~(message_send_interrupt | message_receive_interrupt), bits_and_send_size, remote_and_local, voucher_and_id, descriptors_and_receive_name, receive_size_and_priority, timeout };
     // The server answers only a send or a receive alone, without a vector.
     const kind = option64 & (message_send | message_receive | message_vector);
-    const served = if (kind == message_send or kind == message_receive)
+    // After a wait in the shim, the first trap gets the time that is left of the timeout.
+    var first = args;
+    const served = if (kind == message_send)
         serverCall(.mach_msg, mach_msg2_trap, args[0..6].*, args[6..8].*)
+    else if (kind == message_receive)
+        serverReceive(&first)
     else
         null;
-    var result: c_int = if (served) |value| @truncate(value) else machMessage2Trap(args);
+    var result: c_int = if (served) |value| @truncate(value) else machMessage2Trap(first);
     if (result == 0) return 0;
     if (option64 & message_send_interrupt == 0) {
         while (result == message_send_interrupted) result = machMessage2Trap(args);

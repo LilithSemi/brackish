@@ -88,7 +88,7 @@ int main(void) {
     errno = 0;
     if (read(queue, buffer, 1) != -1 || errno == 0) { printf("FAIL kqueue read\n"); return 1; }
     extern const unsigned int brackish_shim_version;
-    if (brackish_shim_version != 9) { printf("FAIL shim not loaded\n"); return 1; }
+    if (brackish_shim_version != 10) { printf("FAIL shim not loaded\n"); return 1; }
     pthread_t thread;
     pthread_create(&thread, NULL, waker, NULL);
     time_t start = time(NULL);

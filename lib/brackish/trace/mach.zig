@@ -28,6 +28,8 @@ const guestThreadId = @import("processes.zig").guestThreadId;
 const GuestPages = @import("../GuestPages.zig");
 const syscall_gate = @import("../syscall_gate.zig");
 const MachServer = @import("../mach_server/MachServer.zig");
+const Area = @import("../mach_server/Area.zig");
+const TraceMemory = @import("../TraceMemory.zig");
 
 const EventSource = trace_events.EventSource;
 const triggerEventSource = trace_events.triggerEventSource;
@@ -787,18 +789,22 @@ pub fn localMachPort(pid: linux.pid_t, group: linux.pid_t, number: usize, args: 
     return 0;
 }
 
-pub fn machWaitArguments(pid: linux.pid_t, task: *TraceState, receive: MachReceive, scratch_address: usize, word: *u32) ?[6]usize {
+/// The time a waiting receive must look again: its deadline or the first timer of the port or of a set member.
+fn machWakeDeadline(task: *TraceState, receive: MachReceive) u64 {
     var wake = receive.deadline;
-    if (task.mach_space.?.local_ports.getPtr(receive.name)) |receiver| {
-        if (receiver.deadline) |deadline| wake = @min(wake, deadline);
-        if (receiver.kind == .set) {
-            for (task.mach_space.?.port_memberships.items) |membership| {
-                if (membership.set != receive.name) continue;
-                const member = task.mach_space.?.local_ports.getPtr(membership.port) orelse continue;
-                if (member.deadline) |deadline| wake = @min(wake, deadline);
-            }
-        }
+    const receiver = task.mach_space.?.local_ports.getPtr(receive.name) orelse return wake;
+    if (receiver.deadline) |deadline| wake = @min(wake, deadline);
+    if (receiver.kind != .set) return wake;
+    for (task.mach_space.?.port_memberships.items) |membership| {
+        if (membership.set != receive.name) continue;
+        const member = task.mach_space.?.local_ports.getPtr(membership.port) orelse continue;
+        if (member.deadline) |deadline| wake = @min(wake, deadline);
     }
+    return wake;
+}
+
+pub fn machWaitArguments(pid: linux.pid_t, task: *TraceState, receive: MachReceive, scratch_address: usize, word: *u32) ?[6]usize {
+    const wake = machWakeDeadline(task, receive);
     var timeout: usize = 0;
     if (wake != std.math.maxInt(u64)) {
         const until: linux.kernel_timespec = .{ .sec = @intCast(wake / std.time.ns_per_s), .nsec = @intCast(wake % std.time.ns_per_s) };
@@ -860,13 +866,42 @@ pub fn wakeMachReceivers(task: *TraceState, member: u32, processes: *TraceProces
     }
     for (task.mach_space.?.mach_receivers.items) |pid| {
         const thread = processes.getPtr(pid) orelse continue;
-        std.debug.assert(thread.timer_wait != null);
-        const receive = thread.timer_wait orelse continue;
-        if (!task.mach_space.?.portMatches(receive.name, member)) continue;
-        const word = &words[receive.slot];
-        @atomicStore(u32, word, 1, .release);
-        _ = linux.futex_3arg(word, .{ .cmd = .WAKE, .private = false }, 1);
+        std.debug.assert(thread.timer_wait != null or thread.shim_wait != null);
+        if (thread.timer_wait) |receive| {
+            if (task.mach_space.?.portMatches(receive.name, member)) {
+                const word = &words[receive.slot];
+                @atomicStore(u32, word, 1, .release);
+                _ = linux.futex_3arg(word, .{ .cmd = .WAKE, .private = false }, 1);
+            }
+        }
+        if (thread.shim_wait) |wait| {
+            if (task.mach_space.?.portMatches(wait.name, member)) bumpReplyWord(words, wait.area);
+        }
     }
+}
+
+/// Change the reply word of an area and wake the thread that sleeps on it.
+pub fn bumpReplyWord(words: *[scratch_slots]u32, area: u16) void {
+    const word: *u32 = @ptrFromInt(TraceMemory.replyWordFromMachWords(@intFromPtr(words), area));
+    _ = @atomicRmw(u32, word, .Add, 1, .release);
+    _ = linux.futex_3arg(word, .{ .cmd = .WAKE, .private = false }, 1);
+}
+
+/// End the shim wait of a thread. The thread stays a receiver while it has a trap wait.
+pub fn endShimWait(pid: linux.pid_t, state: *TraceState, task_state: *TraceState) void {
+    if (state.shim_wait == null) return;
+    state.shim_wait = null;
+    if (state.timer_wait == null) task_state.mach_space.?.untrackReceiver(pid);
+}
+
+/// thread_abort for a thread in a shim wait. The shim sees `abort` when its sleep ends.
+fn abortShimWait(thread: linux.pid_t, target: *TraceState, task_state: *TraceState, words: *[scratch_slots]u32) void {
+    const area = target.shim_wait.?.area;
+    const one: u32 = 1;
+    _ = writeGuest(thread, Area.address(area) + Area.abort_offset, std.mem.asBytes(&one));
+    trace_guest_memory.fullFence();
+    endShimWait(thread, target, task_state);
+    bumpReplyWord(words, area);
 }
 
 pub fn sameEndpoint(a: mach.Endpoint, b: mach.Endpoint) bool {
@@ -1257,10 +1292,12 @@ const ReceiveStart = union(enum) {
 };
 
 /// Make the receive of a mach_msg call and take a message that is ready.
-fn startMachReceive(pid: linux.pid_t, task_state: *TraceState, args: [8]usize, msg2: bool, receive_size: u32, receive: *MachReceive) ReceiveStart {
+/// A `deadline_given` of 0 means the deadline comes from the timeout argument.
+fn startMachReceive(pid: linux.pid_t, task_state: *TraceState, args: [8]usize, msg2: bool, receive_size: u32, deadline_given: u64, receive: *MachReceive) ReceiveStart {
     const now = monotonicTicks();
     const timeout: u64 = if (msg2) @as(u32, @truncate(args[7])) else @as(u32, @truncate(args[5]));
-    const deadline = if (args[1] & 0x100 != 0) now +| (timeout * std.time.ns_per_ms) else std.math.maxInt(u64);
+    const computed = if (args[1] & 0x100 != 0) now +| (timeout * std.time.ns_per_ms) else std.math.maxInt(u64);
+    const deadline = if (deadline_given != 0) deadline_given else computed;
     receive.* = .{
         .name = @truncate(if (msg2) args[5] >> 32 else args[4]),
         .address = args[0],
@@ -1272,7 +1309,7 @@ fn startMachReceive(pid: linux.pid_t, task_state: *TraceState, args: [8]usize, m
     };
     const received = receiveLocalMachMessage(pid, task_state, receive.*);
     if (received < 0) return .{ .map = @intCast(-received) };
-    if (received != mach.receive_timed_out or deadline == now) return .{ .done = received };
+    if (received != mach.receive_timed_out or deadline <= now) return .{ .done = received };
     return .wait;
 }
 
@@ -1285,7 +1322,7 @@ pub fn afterMachMessage(task_state: *TraceState, result: isize, processes: *Trac
 
 fn beginMachReceive(pid: linux.pid_t, regs: *Registers, state: *TraceState, task_state: *TraceState, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, words: *[scratch_slots]u32, args: [8]usize, receive_size: u32) isize {
     var receive: MachReceive = undefined;
-    switch (startMachReceive(pid, task_state, args, isMachMessage2(regs.*), receive_size, &receive)) {
+    switch (startMachReceive(pid, task_state, args, isMachMessage2(regs.*), receive_size, 0, &receive)) {
         .done => |result| return result,
         .map => |length| {
             state.mach_receive_mapping = .{ .receive = receive, .length = length };
@@ -1877,7 +1914,7 @@ fn terminateMachThread(regs: *Registers, state: *TraceState, host_number: *i32, 
 /// thread_resume, thread_abort and thread_abort_safely on a thread of the
 /// caller's task. A message that must see the target stopped returns
 /// defer_thread_stop until the target stops.
-fn threadMessage(pid: linux.pid_t, state: *TraceState, processes: *TraceProcesses, task_pid: linux.pid_t, destination: u32, id: u32, address: usize, sent_size: u64, receive_size: u32) ?isize {
+fn threadMessage(pid: linux.pid_t, state: *TraceState, processes: *TraceProcesses, words: *[scratch_slots]u32, task_pid: linux.pid_t, destination: u32, id: u32, address: usize, sent_size: u64, receive_size: u32) ?isize {
     if (id != 3600 and id != thread_set_exception_ports_id and (id < 3603 or id > 3608)) return null;
     const waited = state.thread_stop_wait;
     state.thread_stop_wait = null;
@@ -1919,7 +1956,10 @@ fn threadMessage(pid: linux.pid_t, state: *TraceState, processes: *TraceProcesse
         },
         3607, 3608 => {
             // A blocked syscall ends with EINTR, or MACH_RCV_INTERRUPTED for mach_msg.
-            if (!self and target.pending) trace.request(linux.PTRACE.INTERRUPT, thread, 0, 0) catch {};
+            // A receive that waits in the shim sees `abort` in its area.
+            if (!self and target.shim_wait != null) {
+                abortShimWait(thread, target, processes.getPtr(task_pid) orelse state, words);
+            } else if (!self and target.pending) trace.request(linux.PTRACE.INTERRUPT, thread, 0, 0) catch {};
             return writeReplyCode(pid, address, receive_size, id, 0);
         },
         3606 => {
@@ -2585,72 +2625,94 @@ fn firstQueuedMessage(task: *TraceState, name: u32, receiver: *mach.LocalPort) ?
     return null;
 }
 
-/// Answer a receive on a port or port set of the caller task when it does not wait.
-/// A message with port rights or out-of-line memory uses the trap.
-fn serveMachReceive(pid: linux.pid_t, task_state: *TraceState, args: [8]usize, processes: *TraceProcesses, words: *[scratch_slots]u32, trace_wake: linux.fd_t) ?isize {
-    const name: u32 = @truncate(args[5] >> 32);
-    const receiver = task_state.mach_space.?.local_ports.getPtr(name) orelse return null;
-    if (receiver.kind != .receive and receiver.kind != .set) return null;
-    if (firstQueuedMessage(task_state, name, receiver)) |message| {
-        if (message.complex or message.descriptors != null or message.out_of_line != null) return null;
-    }
-    var receive: MachReceive = undefined;
-    const result = switch (startMachReceive(pid, task_state, args, true, @truncate(args[6]), &receive)) {
-        .done => |value| value,
-        .map => return null,
-        // A receive that must wait uses the trap.
-        .wait => return null,
-    };
-    // A notification can go to a port that a workqueue worker watches.
-    if (afterMachMessage(task_state, result, processes, words) and trace_wake >= 0) {
-        const increment: u64 = 1;
-        _ = linux.write(trace_wake, std.mem.asBytes(&increment), @sizeOf(u64));
-    }
-    return result;
+/// The answer of the Mach server to a mach_msg call.
+pub const Served = union(enum) {
+    trap,
+    done: isize,
+    /// The thread sleeps in the shim until `wake` or a wake of its reply word.
+    /// Then it posts the receive again with `deadline`.
+    wait: struct { wake: u64, deadline: u64 },
+};
+
+/// A receive post of a shim. `deadline` is 0 on the first post.
+pub const ShimReceive = struct { area: u16, deadline: u64 };
+
+fn writeTraceWake(trace_wake: linux.fd_t) void {
+    if (trace_wake < 0) return;
+    const increment: u64 = 1;
+    _ = linux.write(trace_wake, std.mem.asBytes(&increment), @sizeOf(u64));
 }
 
-/// Answer a mach_msg2_trap call on the Mach server thread. Null means use the trap.
-/// Only a simple send to a receive right of the same task and a receive of the same task that
-/// do not wait are answered here. `keychain_bootstrap` is the bootstrap registry when the host
-/// keychain is on. A served send to a port that a workqueue worker watches writes `trace_wake`,
-/// so the trace loop scans the sources.
-pub fn serveMachMessage(pid: linux.pid_t, state: *TraceState, task_state: *TraceState, args: [8]usize, processes: *TraceProcesses, words: *[scratch_slots]u32, keychain_bootstrap: ?*const BootstrapRegistry, trace_wake: linux.fd_t) ?isize {
+/// Answer a receive on a port or port set of the caller task. A receive that must wait makes the
+/// thread a receiver with a shim wait. A message with port rights or out-of-line memory uses the trap.
+fn serveMachReceive(pid: linux.pid_t, state: *TraceState, task_state: *TraceState, args: [8]usize, shim: ShimReceive, processes: *TraceProcesses, words: *[scratch_slots]u32, trace_wake: linux.fd_t) Served {
+    const name: u32 = @truncate(args[5] >> 32);
+    const continued = shim.deadline != 0;
+    const receiver = task_state.mach_space.?.local_ports.getPtr(name);
+    const receives = if (receiver) |port| port.kind == .receive or port.kind == .set else false;
+    // After a wait, a name that is gone gives MACH_RCV_PORT_DIED below, as on the trap path.
+    if (!receives and !continued) return .trap;
+    if (receives) {
+        if (firstQueuedMessage(task_state, name, receiver.?)) |message| {
+            if (message.complex or message.descriptors != null or message.out_of_line != null) return .trap;
+        }
+    }
+    var receive: MachReceive = undefined;
+    var result = switch (startMachReceive(pid, task_state, args, true, @truncate(args[6]), shim.deadline, &receive)) {
+        .done => |value| value,
+        .map => return .trap,
+        .wait => {
+            task_state.mach_space.?.trackReceiver(pid) catch return .trap;
+            state.shim_wait = .{ .name = receive.name, .area = shim.area };
+            if (afterMachMessage(task_state, mach.receive_timed_out, processes, words)) writeTraceWake(trace_wake);
+            return .{ .wait = .{ .wake = machWakeDeadline(task_state, receive), .deadline = receive.deadline } };
+        },
+    };
+    if (continued and result == mach.receive_invalid_name) result = mach.receive_port_died;
+    // A notification can go to a port that a workqueue worker watches.
+    if (afterMachMessage(task_state, result, processes, words)) writeTraceWake(trace_wake);
+    return .{ .done = result };
+}
+
+/// Answer a mach_msg2_trap call on the Mach server thread.
+/// Only a simple send to a receive right of the same task and a receive of the same task are
+/// answered here. `keychain_bootstrap` is the bootstrap registry when the host keychain is on.
+/// A served send to a port that a workqueue worker watches, and a served receive that sends
+/// notifications, write `trace_wake`, so the trace loop scans the sources.
+pub fn serveMachMessage(pid: linux.pid_t, state: *TraceState, task_state: *TraceState, args: [8]usize, shim: ShimReceive, processes: *TraceProcesses, words: *[scratch_slots]u32, keychain_bootstrap: ?*const BootstrapRegistry, trace_wake: linux.fd_t) Served {
     const message_vector: usize = 0x100000000;
     const options = args[1];
-    if (options & message_vector != 0 or task_state.mach_space == null) return null;
-    if (options & 3 == 2) return serveMachReceive(pid, task_state, args, processes, words, trace_wake);
-    if (options & 3 != 1) return null;
-    if (@as(u32, @truncate(args[2])) & mach.LocalMessage.complex_bit != 0) return null;
+    if (options & message_vector != 0 or task_state.mach_space == null) return .trap;
+    if (options & 3 == 2) return serveMachReceive(pid, state, task_state, args, shim, processes, words, trace_wake);
+    if (options & 3 != 1) return .trap;
+    if (@as(u32, @truncate(args[2])) & mach.LocalMessage.complex_bit != 0) return .trap;
     const space = task_state.mach_space.?;
     const destination: u32 = @truncate(args[3]);
-    if (destination == mach.host_port or destination == space.clock_port or !space.local_ports.contains(destination)) return null;
+    if (destination == mach.host_port or destination == space.clock_port or !space.local_ports.contains(destination)) return .trap;
     const task_pid = state.thread_group orelse pid;
     const send = switch (checkLocalSend(task_state, task_pid, args, null)) {
         .send => |value| value,
-        .failed => |code| return code,
+        .failed => |code| return .{ .done = code },
     };
     // Exception replies and the built-in keychain endpoint have task 0.
-    if (send.identity.task == 0) return null;
+    if (send.identity.task == 0) return .trap;
     if (keychain_bootstrap) |registry| {
         if (registry.get(secd_service)) |service| {
-            if (std.meta.eql(send.identity, service) and send.disposition() == 19 and send.message_id == 0) return null;
+            if (std.meta.eql(send.identity, service) and send.disposition() == 19 and send.message_id == 0) return .trap;
         }
     }
-    const owner = machReceiveOwner(processes, send.identity) orelse return null;
-    if (owner.task != task_pid) return null;
-    const port = space.local_ports.getPtr(owner.name) orelse return null;
-    if (port.message_count >= send.queueLimit(port) and (options & 0x10 == 0 or send.timeout != 0)) return null;
+    const owner = machReceiveOwner(processes, send.identity) orelse return .trap;
+    if (owner.task != task_pid) return .trap;
+    const port = space.local_ports.getPtr(owner.name) orelse return .trap;
+    if (port.message_count >= send.queueLimit(port) and (options & 0x10 == 0 or send.timeout != 0)) return .trap;
     const result = switch (routeLocalSend(task_state, send, null, processes)) {
         .queue => |target| queueLocalSend(pid, task_state, task_pid, send, target.port, target.endpoint, null, processes, words),
         .failed => |code| code,
-        .wait => return null,
+        .wait => return .trap,
     };
     _ = afterMachMessage(task_state, result, processes, words);
-    if (result == 0 and trace_wake >= 0 and task_state.workqueue.watchesPort(space, owner.name)) {
-        const increment: u64 = 1;
-        _ = linux.write(trace_wake, std.mem.asBytes(&increment), @sizeOf(u64));
-    }
-    return result;
+    if (result == 0 and task_state.workqueue.watchesPort(space, owner.name)) writeTraceWake(trace_wake);
+    return .{ .done = result };
 }
 
 pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t, root_fd: linux.fd_t, state: *TraceState, task_state: *TraceState, siblings: *const cpu.Siblings, scratch_address: usize, host_number: *i32, processes: *TraceProcesses, wake_words: *[scratch_slots]u32, bootstrap: *BootstrapRegistry, framebuffer_session: ?Framebuffer.Session, gpu_devices: []const filesystem.RenderDevice, usb: *trace_usb.Host, config_pid: ?linux.pid_t, notify_pid: ?linux.pid_t, kernel_log: *sysctl.KernelMessages, keychain_host: ?SecretService.Host, keychain_job: *KeychainJob) isize {
@@ -2683,7 +2745,7 @@ pub fn guestMachMessage(pid: linux.pid_t, regs: *Registers, session: linux.pid_t
         if (destination == state.thread_port_name and id == 3600)
             return terminateMachThread(regs, state, host_number, sent_size);
         if ((destination >= thread_port_base and destination < thread_port_limit) or destination == mach.thread_port) {
-            if (threadMessage(pid, state, processes, task_pid, destination, id, address, sent_size, receive_size)) |result| return result;
+            if (threadMessage(pid, state, processes, wake_words, task_pid, destination, id, address, sent_size, receive_size)) |result| return result;
         }
         if (trace_foreign_task.message(.{
             .pid = pid,

@@ -6,6 +6,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -504,6 +505,267 @@ static void wake_case(void)
 	mach_port_destruct(mach_task_self(), blocked_port, -1, 0);
 }
 
+// The mk_timer calls of libsystem_kernel. The SDK has no header for them.
+extern mach_port_name_t mk_timer_create(void);
+extern kern_return_t mk_timer_destroy(mach_port_name_t name);
+extern kern_return_t mk_timer_arm(mach_port_name_t name, uint64_t expire_time);
+
+static uint64_t milliseconds(void)
+{
+	mach_timebase_info_data_t timebase;
+	mach_timebase_info(&timebase);
+	return mach_absolute_time() * timebase.numer / timebase.denom / 1000000;
+}
+
+typedef struct {
+	mach_port_t port;
+	mach_msg_option_t extra;
+	mach_msg_timeout_t timeout;
+	int jump;
+	kern_return_t result;
+	uint32_t status;
+	mach_msg_id_t id;
+	mach_port_t local;
+	uint64_t body;
+	uint64_t elapsed;
+	volatile int started;
+	volatile int jumped;
+} block_t;
+
+static sigjmp_buf block_jump;
+static volatile int alarm_count;
+static volatile kern_return_t alarm_call;
+
+static void alarm_handler(int signal)
+{
+	(void)signal;
+	// A port call in the handler uses the area of a thread that waits in a receive.
+	mach_port_t port = 0;
+	alarm_call = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port);
+	if (alarm_call == KERN_SUCCESS) mach_port_destroy(mach_task_self(), port);
+	alarm_count++;
+}
+
+static void jump_handler(int signal)
+{
+	(void)signal;
+	siglongjmp(block_jump, 1);
+}
+
+static void *block_receiver(void *argument)
+{
+	block_t *block = argument;
+	receive_buffer_t in;
+	memset(&in, 0, sizeof in);
+	if (block->jump && sigsetjmp(block_jump, 1) != 0) {
+		// The same thread waits again. A served answer shows that the area is free.
+		__atomic_store_n(&block->jumped, 1, __ATOMIC_RELEASE);
+		memset(&in, 0, sizeof in);
+		uint32_t again = request_number();
+		block->result = mach_msg(&in.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof in, block->port, 2000, MACH_PORT_NULL);
+		block->status = call_status(again);
+		block->id = in.header.msgh_id;
+		return NULL;
+	}
+	uint32_t before = request_number();
+	uint64_t start = milliseconds();
+	__atomic_store_n(&block->started, 1, __ATOMIC_RELEASE);
+	block->result = mach_msg(&in.header, MACH_RCV_MSG | block->extra, 0, sizeof in, block->port, block->timeout, MACH_PORT_NULL);
+	block->status = call_status(before);
+	block->elapsed = milliseconds() - start;
+	block->id = in.header.msgh_id;
+	block->local = in.header.msgh_local_port;
+	block->body = in.simple.body;
+	return NULL;
+}
+
+static pthread_t start_receiver(block_t *block)
+{
+	pthread_t thread;
+	block->started = 0;
+	check(pthread_create(&thread, NULL, block_receiver, block) == 0, "create a blocked receiver");
+	while (!__atomic_load_n(&block->started, __ATOMIC_ACQUIRE)) usleep(1000);
+	usleep(100000);
+	return thread;
+}
+
+typedef struct {
+	mach_port_t port;
+	kern_return_t result;
+} sender_t;
+
+static void *blocked_sender(void *argument)
+{
+	sender_t *sender = argument;
+	simple_message_t message;
+	memset(&message, 0, sizeof message);
+	message.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+	message.header.msgh_size = sizeof message;
+	message.header.msgh_remote_port = sender->port;
+	message.header.msgh_id = 4172;
+	sender->result = mach_msg(&message.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof message, 0, MACH_PORT_NULL, 2000, MACH_PORT_NULL);
+	return NULL;
+}
+
+// Receives that wait. The server answers the wait and the shim sleeps until a message or a deadline.
+static void block_cases(void)
+{
+	mach_port_t task = mach_task_self();
+	block_t block;
+	receive_buffer_t in;
+	uint32_t status;
+
+	memset(&block, 0, sizeof block);
+	block.port = own_port();
+	pthread_t thread = start_receiver(&block);
+	check(send_body(block.port, 4161, 61) == KERN_SUCCESS, "send to a blocked receiver");
+	pthread_join(thread, NULL);
+	printf("blocked receive %#x, status %u, id %d\n", block.result, block.status, block.id);
+	check(block.result == KERN_SUCCESS && block.id == 4161 && block.body == 61, "blocked receive gets the message");
+	check(block.status == 0, "server answers the blocked receive");
+
+	memset(&in, 0, sizeof in);
+	uint32_t before = request_number();
+	uint64_t start = milliseconds();
+	kern_return_t kr = mach_msg(&in.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof in, block.port, 200, MACH_PORT_NULL);
+	uint64_t elapsed = milliseconds() - start;
+	status = call_status(before);
+	printf("timed receive %#x after %llu ms, status %u\n", kr, (unsigned long long)elapsed, status);
+	check(kr == MACH_RCV_TIMED_OUT && elapsed >= 180 && elapsed <= 400, "receive with a 200 ms timeout times out");
+	check(status == 0, "server answers the timed out wait");
+
+	mach_port_t set = 0, first = own_port(), second = own_port();
+	check(mach_port_allocate(task, MACH_PORT_RIGHT_PORT_SET, &set) == KERN_SUCCESS &&
+	    mach_port_insert_member(task, first, set) == KERN_SUCCESS && mach_port_insert_member(task, second, set) == KERN_SUCCESS,
+	    "make a set to wait on");
+	memset(&block, 0, sizeof block);
+	block.port = set;
+	thread = start_receiver(&block);
+	check(send_body(second, 4162, 62) == KERN_SUCCESS, "send to a member of a waited set");
+	pthread_join(thread, NULL);
+	check(block.result == KERN_SUCCESS && block.id == 4162 && block.local == second, "blocked set receive gets the member message");
+	check(block.status == 0, "server answers the blocked set receive");
+
+	mach_port_t timer = mk_timer_create();
+	check(timer != MACH_PORT_NULL && mach_port_insert_member(task, timer, set) == KERN_SUCCESS, "put a timer in the set");
+	mach_timebase_info_data_t timebase;
+	mach_timebase_info(&timebase);
+	start = milliseconds();
+	check(mk_timer_arm(timer, mach_absolute_time() + 100000000ULL * timebase.denom / timebase.numer) == KERN_SUCCESS, "arm the timer");
+	memset(&in, 0, sizeof in);
+	before = request_number();
+	kr = mach_msg(&in.header, MACH_RCV_MSG, 0, sizeof in, set, 0, MACH_PORT_NULL);
+	elapsed = milliseconds() - start;
+	status = call_status(before);
+	printf("timer receive %#x after %llu ms, local %#x, status %u\n", kr, (unsigned long long)elapsed, in.header.msgh_local_port, status);
+	check(kr == KERN_SUCCESS && in.header.msgh_local_port == timer && elapsed >= 80 && elapsed <= 1000, "timer wakes a blocked set receive");
+	check(status == 0, "server answers the timer receive");
+	mk_timer_destroy(timer);
+	mach_port_destroy(task, set);
+	mach_port_destruct(task, first, -1, 0);
+	mach_port_destruct(task, second, -1, 0);
+
+	memset(&block, 0, sizeof block);
+	block.port = own_port();
+	block.extra = MACH_RCV_INTERRUPT;
+	thread = start_receiver(&block);
+	mach_port_t thread_port = pthread_mach_thread_np(thread);
+	check(thread_abort(thread_port) == KERN_SUCCESS, "abort a blocked receiver");
+	pthread_join(thread, NULL);
+	printf("aborted receive %#x, status %u\n", block.result, block.status);
+	check(block.result == MACH_RCV_INTERRUPTED, "abort interrupts a receive with MACH_RCV_INTERRUPT");
+
+	mach_port_t port = block.port;
+	memset(&block, 0, sizeof block);
+	block.port = port;
+	thread = start_receiver(&block);
+	check(thread_abort(pthread_mach_thread_np(thread)) == KERN_SUCCESS, "abort a plain blocked receiver");
+	usleep(100000);
+	check(send_body(port, 4163, 63) == KERN_SUCCESS, "send after the abort");
+	pthread_join(thread, NULL);
+	check(block.result == KERN_SUCCESS && block.id == 4163, "plain receive retries after the abort");
+
+	struct sigaction action;
+	memset(&action, 0, sizeof action);
+	action.sa_handler = alarm_handler;
+	sigaction(SIGALRM, &action, NULL);
+	memset(&block, 0, sizeof block);
+	block.port = port;
+	thread = start_receiver(&block);
+	pthread_kill(thread, SIGALRM);
+	usleep(100000);
+	check(send_body(port, 4164, 64) == KERN_SUCCESS, "send after the signal");
+	pthread_join(thread, NULL);
+	printf("receive after a signal %#x, status %u, handler runs %d, handler call %#x\n", block.result, block.status, alarm_count, alarm_call);
+	check(alarm_count == 1 && alarm_call == KERN_SUCCESS, "signal handler runs during a blocked receive");
+	check(block.result == KERN_SUCCESS && block.id == 4164, "receive gets its message after the signal");
+	check(block.status == 0, "server answers the receive after the signal");
+
+	action.sa_handler = jump_handler;
+	sigaction(SIGALRM, &action, NULL);
+	memset(&block, 0, sizeof block);
+	block.port = port;
+	block.jump = 1;
+	thread = start_receiver(&block);
+	pthread_kill(thread, SIGALRM);
+	for (int i = 0; i < 2000 && !__atomic_load_n(&block.jumped, __ATOMIC_ACQUIRE); i++) usleep(1000);
+	check(block.jumped, "siglongjmp leaves a blocked receive");
+	usleep(100000);
+	check(send_body(port, 4165, 65) == KERN_SUCCESS, "send after the siglongjmp");
+	pthread_join(thread, NULL);
+	action.sa_handler = SIG_DFL;
+	sigaction(SIGALRM, &action, NULL);
+	printf("receive after siglongjmp %#x, status %u\n", block.result, block.status);
+	check(block.result == KERN_SUCCESS && block.id == 4165, "receive after the siglongjmp gets its message");
+	check(block.status == 0, "server answers the receive after the siglongjmp");
+	mach_port_destruct(task, port, -1, 0);
+
+	// A served receive makes room in a full queue and wakes a waiting sender.
+	mach_port_options_t options;
+	memset(&options, 0, sizeof options);
+	options.flags = MPO_INSERT_SEND_RIGHT | MPO_QLIMIT;
+	options.mpl.mpl_qlimit = 1;
+	port = 0;
+	check(mach_port_construct(task, &options, 0, &port) == KERN_SUCCESS, "construct a port with one slot");
+	check(send_body(port, 4171, 71) == KERN_SUCCESS, "fill the queue");
+	sender_t sender = { .port = port };
+	pthread_t sending;
+	check(pthread_create(&sending, NULL, blocked_sender, &sender) == 0, "create a blocked sender");
+	usleep(100000);
+	kr = receive_status(&in, sizeof in, port, 0, &status);
+	check(kr == KERN_SUCCESS && in.header.msgh_id == 4171 && status == 0, "served receive takes the first message");
+	pthread_join(sending, NULL);
+	printf("blocked send %#x\n", sender.result);
+	check(sender.result == KERN_SUCCESS, "served receive wakes the waiting sender");
+	kr = receive_status(&in, sizeof in, port, 0, &status);
+	check(kr == KERN_SUCCESS && in.header.msgh_id == 4172, "receive the message of the woken sender");
+	mach_port_destruct(task, port, -1, 0);
+
+	// A served receive drops a message that holds the only send right of a port, which then has no senders.
+	mach_port_t watched = 0, notices = own_port(), previous = MACH_PORT_NULL;
+	port = own_port();
+	check(mach_port_allocate(task, MACH_PORT_RIGHT_RECEIVE, &watched) == KERN_SUCCESS, "allocate a watched port");
+	check(mach_port_request_notification(task, watched, MACH_NOTIFY_NO_SENDERS, 0, notices, MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous) == KERN_SUCCESS,
+	    "request a no-senders notification");
+	simple_message_t message;
+	memset(&message, 0, sizeof message);
+	message.header.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND);
+	message.header.msgh_size = sizeof message;
+	message.header.msgh_remote_port = port;
+	message.header.msgh_local_port = watched;
+	message.header.msgh_id = 4173;
+	check(send_only(&message.header, sizeof message, &status) == KERN_SUCCESS, "send a message with a send right");
+	kr = receive_status(&in, sizeof(simple_message_t), port, 0, &status);
+	printf("dropping receive %#x, status %u\n", kr, status);
+	check(kr == MACH_RCV_TOO_LARGE && status == 0, "served receive drops the message");
+	kr = receive_status(&in, sizeof in, notices, 0, &status);
+	printf("notice receive %#x, id %d\n", kr, in.header.msgh_id);
+	check(kr == KERN_SUCCESS && in.header.msgh_id == MACH_NOTIFY_NO_SENDERS, "the drop sends a no-senders notification");
+	mach_port_destruct(task, port, -1, 0);
+	mach_port_destroy(task, watched);
+	mach_port_destruct(task, notices, -1, 0);
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -523,7 +785,7 @@ int main(int argc, char **argv)
 		fflush(stdout);
 		return failures != 0;
 	}
-	if (brackish_shim_version != 9) {
+	if (brackish_shim_version != 10) {
 		printf("FAIL shim version %u\n", brackish_shim_version);
 		return 1;
 	}
@@ -541,6 +803,7 @@ int main(int argc, char **argv)
 	send_cases("main");
 	receive_cases("main");
 	wake_case();
+	block_cases();
 	latency_case();
 	uint64_t main_slot = tsd_slot();
 

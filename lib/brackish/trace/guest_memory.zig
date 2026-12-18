@@ -44,3 +44,12 @@ pub fn writeGuestForced(pid: linux.pid_t, address: usize, bytes: []const u8) boo
     defer _ = linux.close(fd);
     return linux.pwrite(fd, bytes.ptr, bytes.len, @intCast(address)) == bytes.len;
 }
+
+/// Order guest memory writes before the stores that follow, such as a reply word change.
+pub fn fullFence() void {
+    switch (@import("builtin").cpu.arch) {
+        .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
+        .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
+        else => @compileError("no fence for this architecture"),
+    }
+}

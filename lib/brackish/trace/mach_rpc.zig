@@ -50,13 +50,7 @@ pub fn stop(ctx: *Context) void {
     _ = linux.futex_4arg(doorbell, .{ .cmd = .WAKE, .private = false }, std.math.maxInt(i32), null);
 }
 
-fn fullFence() void {
-    switch (builtin.cpu.arch) {
-        .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
-        .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
-        else => @compileError("no fence for this architecture"),
-    }
-}
+const Reply = struct { status: Area.Status, result: i64, deadline: u64 = 0 };
 
 fn serve(ctx: *Context, id: usize) void {
     ctx.server.lock();
@@ -67,37 +61,45 @@ fn serve(ctx: *Context, id: usize) void {
     const head = std.mem.asBytes(&area)[0..Area.header_offset];
     if (!guest_memory.readGuest(tid, address, head)) return;
     if (area.request == area.reply) return;
-    const result = answer(ctx, tid, address, &area);
-    area.status = if (result != null) .answered else .use_trap;
-    area.result = result orelse 0;
+    const reply = answer(ctx, @intCast(id), tid, address, &area);
+    area.status = reply.status;
+    area.result = reply.result;
+    if (reply.status == .wait and !guest_memory.writeGuest(tid, address + Area.deadline_offset, std.mem.asBytes(&reply.deadline))) return;
     const server_bytes = std.mem.asBytes(&area)[Area.server_offset..Area.header_offset];
     if (!guest_memory.writeGuest(tid, address + Area.server_offset, server_bytes)) return;
-    // The reply number must become visible after the status and the result.
-    fullFence();
+    // The reply number must become visible after the status, the result and the deadline.
+    guest_memory.fullFence();
     if (!guest_memory.writeGuest(tid, address + Area.reply_offset, std.mem.asBytes(&area.request))) return;
-    const word: *u32 = @ptrFromInt(TraceMemory.replyWord(ctx.wake, id));
-    _ = @atomicRmw(u32, word, .Add, 1, .release);
-    _ = linux.futex_4arg(word, .{ .cmd = .WAKE, .private = false }, 1, null);
+    trace_mach.bumpReplyWord(ctx.mach_words, @intCast(id));
 }
 
-fn answer(ctx: *Context, tid: linux.pid_t, address: usize, area: *const Area.Area) ?i64 {
-    const state = ctx.processes.getPtr(tid) orelse return null;
-    const task_state = ctx.processes.getPtr(state.thread_group orelse tid) orelse return null;
-    if (task_state.mach_space == null) return null;
-    const result = switch (area.call) {
-        .port_trap => portTrap(ctx, tid, state, task_state, area),
+fn answer(ctx: *Context, id: u16, tid: linux.pid_t, address: usize, area: *const Area.Area) Reply {
+    const use_trap: Reply = .{ .status = .use_trap, .result = 0 };
+    const state = ctx.processes.getPtr(tid) orelse return use_trap;
+    const task_state = ctx.processes.getPtr(state.thread_group orelse tid) orelse return use_trap;
+    if (task_state.mach_space == null) return use_trap;
+    // A thread that posts a call does not wait in a receive.
+    trace_mach.endShimWait(tid, state, task_state);
+    const reply: Reply = switch (area.call) {
+        .port_trap => if (portTrap(ctx, tid, state, task_state, area)) |result| .{ .status = .answered, .result = result } else use_trap,
         .mach_msg => message: {
-            var last: [2]u64 = undefined;
-            if (!guest_memory.readGuest(tid, address + Area.data_offset, std.mem.asBytes(&last))) return null;
-            break :message trace_mach.serveMachMessage(tid, state, task_state, area.args ++ last, ctx.processes, ctx.mach_words, ctx.keychain_bootstrap, ctx.trace_wake);
+            var last: [3]u64 = undefined;
+            if (!guest_memory.readGuest(tid, address + Area.data_offset, std.mem.asBytes(&last))) return use_trap;
+            const shim: trace_mach.ShimReceive = .{ .area = id, .deadline = last[2] };
+            break :message switch (trace_mach.serveMachMessage(tid, state, task_state, area.args ++ last[0..2].*, shim, ctx.processes, ctx.mach_words, ctx.keychain_bootstrap, ctx.trace_wake)) {
+                .trap => use_trap,
+                .done => |result| .{ .status = .answered, .result = result },
+                .wait => |wait| .{ .status = .wait, .result = @intCast(@min(wait.wake, std.math.maxInt(i64))), .deadline = wait.deadline },
+            };
         },
-        else => null,
+        .cancel_wait => .{ .status = .answered, .result = 0 },
+        else => use_trap,
     };
     if (task_state.mach_space.?.clock_slot_stale) {
         task_state.mach_space.?.clock_slot_stale = false;
         syscall_gate.publishClockPort(tid, 0);
     }
-    return result;
+    return reply;
 }
 
 fn portTrap(ctx: *Context, tid: linux.pid_t, state: *trace.TraceState, task_state: *trace.TraceState, area: *const Area.Area) ?isize {
@@ -106,6 +108,46 @@ fn portTrap(ctx: *Context, tid: linux.pid_t, state: *trace.TraceState, task_stat
             return mach_traps.ownTaskPortTrap(tid, state, task_state, trace.machNumber(ordinal), area.args, ctx.processes, ctx.mach_words);
     }
     return null;
+}
+
+/// Prepare the area of a thread for a signal handler. The caller holds the server lock.
+/// A posted call gets the use_trap answer, so the server writes nothing into the frame of a call
+/// that the handler leaves with siglongjmp. A shim wait ends. When the thread is in a call, the
+/// area is saved and freed for the handler, and the result goes back at the handler return.
+pub fn enterSignalHandler(server: *MachServer, pid: linux.pid_t, state: *trace.TraceState, task_state: *trace.TraceState, words: *[trace.scratch_slots]u32) ?Area.Saved {
+    const id = server.areaOf(pid) orelse return null;
+    const address = Area.address(id);
+    const waited = state.shim_wait != null;
+    if (task_state.mach_space != null) trace_mach.endShimWait(pid, state, task_state);
+    // A futex wait that restarts after the handler sees a new value and returns.
+    defer if (waited) trace_mach.bumpReplyWord(words, id);
+    var area: Area.Area = undefined;
+    const head = std.mem.asBytes(&area)[0..Area.header_offset];
+    if (!guest_memory.readGuest(pid, address, head) or area.busy == 0) return null;
+    if (area.request != area.reply) {
+        area.status = .use_trap;
+        area.result = 0;
+        if (!guest_memory.writeGuest(pid, address + Area.server_offset, std.mem.asBytes(&area)[Area.server_offset..Area.header_offset])) return null;
+        guest_memory.fullFence();
+        area.reply = area.request;
+        if (!guest_memory.writeGuest(pid, address + Area.reply_offset, std.mem.asBytes(&area.reply))) return null;
+        trace_mach.bumpReplyWord(words, id);
+    }
+    var saved: Area.Saved = .{ .id = id, .head = head.*, .tail = undefined };
+    if (!guest_memory.readGuest(pid, address + Area.abort_offset, &saved.tail)) return null;
+    // A receive that waits in the shim then gives MACH_RCV_INTERRUPTED, as a trap receive does.
+    if (area.call == .mach_msg) std.mem.writeInt(u32, saved.tail[0..4], 1, .little);
+    const free: u32 = 0;
+    if (!guest_memory.writeGuest(pid, address + @offsetOf(Area.Area, "busy"), std.mem.asBytes(&free))) return null;
+    return saved;
+}
+
+/// Put back the area that `enterSignalHandler` saved, when the handler returns.
+pub fn leaveSignalHandler(pid: linux.pid_t, state: *trace.TraceState, task_state: *trace.TraceState, saved: Area.Saved) void {
+    if (task_state.mach_space != null) trace_mach.endShimWait(pid, state, task_state);
+    const address = Area.address(saved.id);
+    _ = guest_memory.writeGuest(pid, address, &saved.head);
+    _ = guest_memory.writeGuest(pid, address + Area.abort_offset, &saved.tail);
 }
 
 test "the server answers an allocate call" {
@@ -129,7 +171,7 @@ test "the server answers an allocate call" {
     area.number = 16;
     area.args = .{ mach.task_port, 1, @intFromPtr(&name), 0, 0, 0 };
     area.request = 1;
-    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(memory.layout.wake), .wake = memory.layout.wake, .area_base = @intFromPtr(&area) };
+    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(TraceMemory.machWords(memory.layout.wake)), .wake = memory.layout.wake, .area_base = @intFromPtr(&area) };
     serve(&ctx, id);
     try std.testing.expectEqual(area.request, area.reply);
     try std.testing.expectEqual(Area.Status.answered, area.status);
@@ -158,7 +200,7 @@ test "the server answers a send to an own port and leaves other sends to the tra
     area.number = 47;
     // COPY_SEND, a 32 byte message, MACH_SEND_TIMEOUT with a timeout of 0.
     area.args = .{ @intFromPtr(&message), 0x11, 19 | (32 << 32), name, @as(u64, 4141) << 32, 0 };
-    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(memory.layout.wake), .wake = memory.layout.wake, .area_base = @intFromPtr(&area) };
+    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(TraceMemory.machWords(memory.layout.wake)), .wake = memory.layout.wake, .area_base = @intFromPtr(&area) };
     const port = server.space(pid).?.local_ports.getPtr(name).?;
 
     area.request = 1;
@@ -187,7 +229,7 @@ test "the server answers a send to an own port and leaves other sends to the tra
     try std.testing.expectEqual(@as(usize, 1), port.message_count);
 }
 
-test "the server answers a receive that does not wait and leaves a wait to the trap" {
+test "the server answers a receive that does not wait" {
     const memory = try TraceMemory.init(trace.scratch_slots);
     defer memory.deinit();
     var server = MachServer.init(std.heap.page_allocator);
@@ -207,7 +249,7 @@ test "the server answers a receive that does not wait and leaves a wait to the t
     area.call = .mach_msg;
     area.number = 47;
     area.args = .{ @intFromPtr(&message), 0x1, 19 | (32 << 32), name, @as(u64, 4141) << 32, 0 };
-    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(memory.layout.wake), .wake = memory.layout.wake, .area_base = @intFromPtr(&area) };
+    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(TraceMemory.machWords(memory.layout.wake)), .wake = memory.layout.wake, .area_base = @intFromPtr(&area) };
     const port = server.space(pid).?.local_ports.getPtr(name).?;
     area.request = 1;
     serve(&ctx, id);
@@ -232,14 +274,82 @@ test "the server answers a receive that does not wait and leaves a wait to the t
     serve(&ctx, id);
     try std.testing.expectEqual(Area.Status.answered, area.status);
     try std.testing.expectEqual(@as(i64, mach.receive_timed_out), area.result);
-
-    // Without MACH_RCV_TIMEOUT the receive waits, so the trap path must take it.
-    area.args[1] = 0x2;
-    area.request = 4;
-    serve(&ctx, id);
-    try std.testing.expectEqual(Area.Status.use_trap, area.status);
 }
 
+test "a receive that must wait gets a wait answer and a send wakes it" {
+    const memory = try TraceMemory.init(trace.scratch_slots);
+    defer memory.deinit();
+    var server = MachServer.init(std.heap.page_allocator);
+    defer server.deinit();
+    const pid = linux.gettid();
+    _ = try server.createTask(pid);
+    var processes: trace.TraceProcesses = .empty;
+    defer processes.deinit(std.heap.page_allocator);
+    try processes.put(std.heap.page_allocator, pid, .{
+        .working_directory = try trace_paths.WorkingDirectory.init("/"),
+        .mach_space = server.space(pid),
+    });
+    const state = processes.getPtr(pid).?;
+    const name = trace_mach.allocateLocalPort(pid, null, .{ .refs = 1 }, state).?;
+    const id = server.registerThread(pid).?;
+    var area: Area.Area align(4096) = .{};
+    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(TraceMemory.machWords(memory.layout.wake)), .wake = memory.layout.wake, .area_base = @intFromPtr(&area) };
+    const word: *u32 = @ptrFromInt(TraceMemory.replyWord(memory.layout.wake, id));
+
+    // MACH_RCV_MSG without a timeout on an empty port.
+    var buffer: [64]u8 align(8) = @splat(0);
+    area.call = .mach_msg;
+    area.number = 47;
+    area.args = .{ @intFromPtr(&buffer), 0x2, 0, 0, 0, @as(u64, name) << 32 };
+    std.mem.writeInt(u64, area.data[0..8], buffer.len, .little);
+    area.request = 1;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.wait, area.status);
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), area.result);
+    const deadline = std.mem.readInt(u64, area.data[24..32], .little);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), deadline);
+    try std.testing.expectEqual(@as(u32, 1), word.*);
+    try std.testing.expectEqual(@as(?trace.ShimWait, .{ .name = name, .area = id }), state.shim_wait);
+    try std.testing.expectEqual(@as(usize, 1), server.space(pid).?.mach_receivers.items.len);
+
+    // A send through the shared send path changes the reply word of the waiting thread.
+    var message: [32]u8 align(8) = @splat(0x5a);
+    const send_args: [8]usize = .{ @intFromPtr(&message), 0x11, 19 | (32 << 32), name, @as(u64, 4141) << 32, 0, 0, 0 };
+    const sent = trace_mach.serveMachMessage(pid, state, state, send_args, .{ .area = id, .deadline = 0 }, &processes, ctx.mach_words, null, -1);
+    try std.testing.expectEqual(trace_mach.Served{ .done = 0 }, sent);
+    try std.testing.expectEqual(@as(u32, 2), word.*);
+
+    // The shim posts again with the deadline and gets the message.
+    std.mem.writeInt(u64, area.data[16..24], deadline, .little);
+    area.request = 2;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.answered, area.status);
+    try std.testing.expectEqual(@as(i64, 0), area.result);
+    try std.testing.expectEqual(@as(u32, 4141), std.mem.readInt(u32, buffer[20..24], .little));
+    try std.testing.expectEqual(@as(?trace.ShimWait, null), state.shim_wait);
+    try std.testing.expectEqual(@as(usize, 0), server.space(pid).?.mach_receivers.items.len);
+
+    // A deadline that has passed gives MACH_RCV_TIMED_OUT.
+    area.args[1] = 0x102;
+    std.mem.writeInt(u64, area.data[16..24], 1, .little);
+    area.request = 3;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.answered, area.status);
+    try std.testing.expectEqual(@as(i64, mach.receive_timed_out), area.result);
+
+    // A cancel ends a wait.
+    area.args[1] = 0x2;
+    std.mem.writeInt(u64, area.data[16..24], 0, .little);
+    area.request = 4;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.wait, area.status);
+    area.call = .cancel_wait;
+    area.request = 5;
+    serve(&ctx, id);
+    try std.testing.expectEqual(Area.Status.answered, area.status);
+    try std.testing.expectEqual(@as(?trace.ShimWait, null), state.shim_wait);
+    try std.testing.expectEqual(@as(usize, 0), server.space(pid).?.mach_receivers.items.len);
+}
 
 test "stop ends the server thread" {
     const memory = try TraceMemory.init(trace.scratch_slots);
@@ -247,7 +357,7 @@ test "stop ends the server thread" {
     var server = MachServer.init(std.testing.allocator);
     defer server.deinit();
     var processes: trace.TraceProcesses = .empty;
-    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(memory.layout.wake), .wake = memory.layout.wake };
+    var ctx: Context = .{ .server = &server, .processes = &processes, .mach_words = @ptrFromInt(TraceMemory.machWords(memory.layout.wake)), .wake = memory.layout.wake };
     const thread = try std.Thread.spawn(.{}, run, .{&ctx});
     stop(&ctx);
     thread.join();

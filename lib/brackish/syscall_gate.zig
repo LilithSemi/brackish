@@ -105,9 +105,9 @@ const sys_statx = 291;
 const at_empty_path = 0x1000;
 /// F_GETFD and F_GETFL. F_SETFD stays with the tracer, which keeps guarded descriptors.
 const fcntl_commands = [_]u32{ 1, 3 };
-/// FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE, FUTEX_WAIT and FUTEX_WAKE.
+/// FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE, FUTEX_WAIT, FUTEX_WAKE and FUTEX_WAIT_BITSET.
 /// The shared forms serve the wake memfd that the tracer maps in each task.
-const futex_operations = [_]u32{ 128, 129, 0, 1 };
+const futex_operations = [_]u32{ 128, 129, 0, 1, 9 };
 
 const dispatch_at = 5 + allowed.len;
 const statx_at = dispatch_at + 4;
@@ -281,9 +281,9 @@ test "futex at the gate takes only the wait and wake operations" {
     const program = filter(8193);
     const allow = linux.SECCOMP.RET.ALLOW;
     const trace = linux.SECCOMP.RET.TRACE;
-    for ([_]u64{ 128, 129, 0, 1 }) |operation|
+    for ([_]u64{ 128, 129, 0, 1, 9 }) |operation|
         try std.testing.expectEqual(allow, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
-    // FUTEX_REQUEUE, FUTEX_LOCK_PI, FUTEX_WAKE_OP and wide operations
-    for ([_]u64{ 3, 6, 130, 1 << 32 | 128, 1 << 32 | 129, 1 << 32 }) |operation| try std.testing.expectEqual(trace, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
+    // FUTEX_REQUEUE, FUTEX_LOCK_PI, FUTEX_WAKE_OP, private forms other than wait and wake, and wide operations
+    for ([_]u64{ 3, 6, 130, 137, 138, 131, 1 << 32 | 128, 1 << 32 | 129, 1 << 32 | 9, 1 << 32 }) |operation| try std.testing.expectEqual(trace, runWith(&program, sys_futex, gate_return, .{ 0x1000, operation, 0, 0, 0, 0 }));
     try std.testing.expectEqual(trace, runWith(&program, sys_futex, 0x1000, .{ 0x1000, 128, 0, 0, 0, 0 }));
 }
